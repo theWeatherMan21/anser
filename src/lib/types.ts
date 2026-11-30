@@ -338,6 +338,7 @@ export interface Preferences {
   readingCacheDays?: number;
   readingCacheLimitMb?: number;
   englishQuoteHeader?: boolean;
+  folderOrder?: Record<string, string[]>;
 }
 export interface NetworkProxy {
   name: string;

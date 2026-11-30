@@ -459,6 +459,9 @@ pub struct Preferences {
     pub reading_cache_limit_mb: u64,
     #[serde(default)]
     pub english_quote_header: bool,
+    /// 每个账号自定义的文件夹顺序（文件夹 name，服务器 wire 名）。
+    #[serde(default)]
+    pub folder_order: std::collections::HashMap<String, Vec<String>>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -473,6 +476,7 @@ impl Default for Preferences {
             reading_cache_days: default_reading_cache_days(),
             reading_cache_limit_mb: default_reading_cache_limit_mb(),
             english_quote_header: false,
+            folder_order: std::collections::HashMap::new(),
         }
     }
 }

@@ -433,11 +433,31 @@ export default function App({
     [englishQuoteHeader, setEnglishQuoteHeader] = useState(false),
     [savingQuotePreference, setSavingQuotePreference] = useState(false);
   const aiPreference = useAiPreference(demo);
+  const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>(
+    {},
+  );
   const showWorkbenchRef = useRef(showWorkbench);
   const taskPanelExpansion = useRef(new Map<string, boolean>());
   showWorkbenchRef.current = showWorkbench;
   const theme = useTheme();
   const dark = theme.dark;
+  // 侧边栏文件夹顺序：拖完立刻生效，再异步落盘到 preferences。
+  const saveFolderOrder = (accountId: string, names: string[]) => {
+    setFolderOrder((current) => ({ ...current, [accountId]: names }));
+    void (async () => {
+      try {
+        const preferences = await call<Preferences>("get_preferences");
+        await call("save_preferences", {
+          preferences: {
+            ...preferences,
+            folderOrder: { ...(preferences.folderOrder ?? {}), [accountId]: names },
+          },
+        });
+      } catch (error) {
+        toast.error(String(error));
+      }
+    })();
+  };
   useEffect(() => {
     let live = true;
     void call<Preferences>("get_preferences")
@@ -445,6 +465,7 @@ export default function App({
         if (!live) return;
         setShowWorkbench(preferences.showWorkbench ?? true);
         setEnglishQuoteHeader(preferences.englishQuoteHeader ?? false);
+        setFolderOrder(preferences.folderOrder ?? {});
         setWorkbenchPreferenceReady(true);
       })
       .catch((error) => {
@@ -3141,6 +3162,10 @@ export default function App({
                                 ) : (
                                   <RemoteFolderList
                                     folders={foldersForAccount}
+                                    order={folderOrder[a.id] ?? []}
+                                    onReorder={(names) =>
+                                      saveFolderOrder(a.id, names)
+                                    }
                                     selected={
                                       query.accountId === a.id
                                         ? query.remoteFolder || ""

@@ -5490,7 +5490,39 @@ body.account-dragging * {
 .remote-folder-children {
   padding-left: 16px;
 }
+
+/* 侧边栏文件夹拖动重排 */
+.remote-folder-tree.is-dragging {
+  user-select: none;
+}
+.remote-folder-row.is-dragging {
+  opacity: 0.4;
+}
+.remote-folder-row.drop-before::after,
+.remote-folder-row.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.remote-folder-row.drop-before::after {
+  top: -1px;
+}
+.remote-folder-row.drop-after::after {
+  bottom: -1px;
+}
+.remote-folder-row[data-folder-reorder="true"] .folder-item {
+  cursor: grab;
+}
+.remote-folder-tree.is-dragging .folder-item {
+  cursor: grabbing;
+}
 .remote-folder-row {
+  position: relative;
   display: flex;
   align-items: center;
   min-width: 0;

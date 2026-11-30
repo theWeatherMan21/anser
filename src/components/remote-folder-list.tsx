@@ -1,5 +1,13 @@
 import { t, useLanguage } from "@/lib/i18n";
-import { Fragment, memo, useEffect, useMemo, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import {
+  Fragment,
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Archive,
   AlertCircle,
@@ -31,6 +39,8 @@ import {
 } from "./ui/collapsible";
 import {
   remoteFolderTree,
+  sortFoldersByOrder,
+  moveFolderInOrder,
   localizedFolderLabel,
   sidebarFolderError,
   type FolderNode,
@@ -49,6 +59,8 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   onMarkRead,
   onRenameFolder,
   onDeleteFolder,
+  order = [],
+  onReorder,
 }: {
   folders: RemoteFolder[];
   selected: string;
@@ -66,9 +78,100 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   ) => void;
   onRenameFolder?: (folder: RemoteFolder) => void;
   onDeleteFolder?: (folder: RemoteFolder) => void;
+  order?: string[];
+  onReorder?: (names: string[]) => void;
 }) {
   const language = useLanguage();
-  const tree = useMemo(() => remoteFolderTree(folders), [folders, language]);
+
+  const ordered = useMemo(
+    () => sortFoldersByOrder(folders, order),
+    [folders, order],
+  );
+  const tree = useMemo(() => remoteFolderTree(ordered), [ordered, language]);
+
+  const [dragPath, setDragPath] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<{
+    path: string;
+    place: "before" | "after";
+  } | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const pending = useRef<{ path: string; parent: string; y: number } | null>(
+    null,
+  );
+  const active = useRef<string | null>(null);
+  const dropAtRef = useRef<{ path: string; place: "before" | "after" } | null>(
+    null,
+  );
+  const suppressClick = useRef(false);
+
+  // 按住文件夹拖动 4px 后进入拖拽：只允许在同一层里换位置。
+  const beginDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!onReorder || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || target.closest("[data-no-drag]")) return;
+    const row = target.closest<HTMLElement>(".remote-folder-row");
+    if (!row || row.dataset.folderReorder !== "true") return;
+    pending.current = {
+      path: row.dataset.folderPath ?? "",
+      parent: row.dataset.folderParent ?? "",
+      y: event.clientY,
+    };
+  };
+
+  useEffect(() => {
+    const move = (event: PointerEvent) => {
+      const start = pending.current;
+      if (!start) return;
+      if (!active.current) {
+        if (Math.abs(event.clientY - start.y) < 4) return;
+        active.current = start.path;
+        setDragPath(start.path);
+      }
+      const host = hostRef.current;
+      if (!host) return;
+      const rows = [...host.querySelectorAll<HTMLElement>(".remote-folder-row")]
+        .filter(
+          (row) =>
+            (row.dataset.folderParent ?? "") === start.parent &&
+            row.dataset.folderPath !== start.path,
+        );
+      let hit: { path: string; place: "before" | "after" } | null = null;
+      for (const row of rows) {
+        const box = row.getBoundingClientRect();
+        if (event.clientY < box.top + box.height / 2) {
+          hit = { path: row.dataset.folderPath ?? "", place: "before" };
+          break;
+        }
+        hit = { path: row.dataset.folderPath ?? "", place: "after" };
+      }
+      dropAtRef.current = hit;
+      setDropAt(hit);
+    };
+    const up = () => {
+      const start = pending.current;
+      const dragged = active.current;
+      const drop = dropAtRef.current;
+      pending.current = null;
+      active.current = null;
+      dropAtRef.current = null;
+      setDragPath(null);
+      setDropAt(null);
+      if (!start) return;
+      // 拖过一次就不再当成点击，避免松手顺带切到别的文件夹。
+      suppressClick.current = !!dragged;
+      if (!dragged || !drop || !onReorder) return;
+      const next = moveFolderInOrder(tree, dragged, drop.path, drop.place);
+      if (next) onReorder(next);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, [tree, onReorder]);
   const hasFlagged = folders.some((folder) =>
     folder.roles?.includes("flagged"),
   );
@@ -106,12 +209,25 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   );
   const hasInbox = tree.some((node) => node.folder?.roles?.includes("inbox"));
   return (
-    <div className="remote-folder-tree">
+    <div
+      className={`remote-folder-tree${dragPath ? " is-dragging" : ""}`}
+      ref={hostRef}
+      onPointerDown={beginDrag}
+      onClickCapture={(event) => {
+        if (!suppressClick.current) return;
+        suppressClick.current = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
       {!hasInbox && starred}
       {tree.map((node) => (
         <Fragment key={node.key}>
           <FolderBranch
             node={node}
+            parentPath=""
+            dragPath={dragPath}
+            dropAt={dropAt}
             selected={selected}
             selectedTree={selectedTree}
             unread={unread}
@@ -132,6 +248,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
 
 function FolderBranch({
   node,
+  parentPath,
+  dragPath,
+  dropAt,
   selected,
   selectedTree,
   unread,
@@ -144,6 +263,9 @@ function FolderBranch({
   onDeleteFolder,
 }: {
   node: FolderNode;
+  parentPath: string;
+  dragPath: string | null;
+  dropAt: { path: string; place: "before" | "after" } | null;
   selected: string;
   selectedTree: boolean;
   unread: Record<string, { direct: number; tree: number }>;
@@ -207,8 +329,15 @@ function FolderBranch({
   useEffect(() => {
     if (activePath) setOpen(true);
   }, [activePath]);
+  const dropClass =
+    dropAt?.path === node.path ? ` drop-${dropAt.place}` : "";
   const row = (
-    <div className="remote-folder-row">
+    <div
+      className={`remote-folder-row${dragPath === node.path ? " is-dragging" : ""}${dropClass}`}
+      data-folder-path={node.path}
+      data-folder-parent={parentPath}
+      data-folder-reorder={node.folder ? "true" : undefined}
+    >
       {hasChildren ? (
         <CollapsibleTrigger asChild>
           <Button
@@ -311,6 +440,9 @@ function FolderBranch({
         {node.children.map((child) => (
           <FolderBranch
             key={child.key}
+            parentPath={node.path}
+            dragPath={dragPath}
+            dropAt={dropAt}
             node={child}
             selected={selected}
             selectedTree={selectedTree}

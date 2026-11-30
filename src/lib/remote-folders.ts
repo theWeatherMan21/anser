@@ -176,3 +176,72 @@ export function localizedFolderLabel(
     (folder?.name.toUpperCase() === "INBOX" ? "inbox" : "");
   return role && labels[role] ? t(labels[role]) : label;
 }
+
+// 侧边栏文件夹顺序（爹地 11-30 要求可以拖动重排）：order 是用户拖出来的
+// 文件夹名序列，没排过序的文件夹保持服务器原始顺序排在后面。
+export function sortFoldersByOrder(
+  folders: RemoteFolder[],
+  order: string[] = [],
+): RemoteFolder[] {
+  if (!order.length) return folders;
+  const rank = new Map(order.map((name, index) => [name, index]));
+  const fallback = Number.MAX_SAFE_INTEGER;
+  return [...folders].sort(
+    (a, b) => (rank.get(a.name) ?? fallback) - (rank.get(b.name) ?? fallback),
+  );
+}
+
+function sameParentList(
+  nodes: FolderNode[],
+  from: string,
+  to: string,
+): FolderNode[] | null {
+  if (nodes.some((node) => node.path === from) && nodes.some((node) => node.path === to))
+    return nodes;
+  for (const node of nodes) {
+    const found = node.children.length
+      ? sameParentList(node.children, from, to)
+      : null;
+    if (found) return found;
+  }
+  return null;
+}
+
+function folderNameOf(tree: FolderNode[], path: string): string | null {
+  const walk = (nodes: FolderNode[]): string | null => {
+    for (const node of nodes) {
+      if (node.path === path) return node.folder?.name ?? null;
+      const found = walk(node.children);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(tree);
+}
+
+// 把 from 挪到 to 的前面/后面，返回完整的文件夹名序列（同父才允许，跨层不动）。
+export function moveFolderInOrder(
+  tree: FolderNode[],
+  from: string,
+  to: string,
+  place: "before" | "after",
+): string[] | null {
+  if (from === to) return null;
+  if (!sameParentList(tree, from, to)) return null;
+  const names: string[] = [];
+  const walk = (nodes: FolderNode[]) => {
+    for (const node of nodes) {
+      if (node.folder) names.push(node.folder.name);
+      walk(node.children);
+    }
+  };
+  walk(tree);
+  const fromName = folderNameOf(tree, from);
+  const toName = folderNameOf(tree, to);
+  if (!fromName || !toName) return null;
+  const rest = names.filter((name) => name !== fromName);
+  const index = rest.indexOf(toName);
+  if (index < 0) return null;
+  rest.splice(place === "before" ? index : index + 1, 0, fromName);
+  return rest;
+}

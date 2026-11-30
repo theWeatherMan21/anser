@@ -320,3 +320,52 @@ it("does not offer mark-as-read for inbox, sent, or drafts folders", async () =>
   await act(async () => root.unmount());
   host.remove();
 });
+
+it("拖动文件夹换位置：松手触发重排，并且不会顺带切换文件夹", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onSelect = vi.fn();
+  const onReorder = vi.fn();
+  const folders: RemoteFolder[] = ["Alpha", "Beta", "Gamma"].map((name) => ({
+    accountId: "a",
+    name,
+    displayName: name,
+    delimiter: null,
+    selectable: true,
+  }));
+  await act(async () =>
+    root.render(
+      <RemoteFolderList
+        folders={folders}
+        selected=""
+        onSelect={onSelect}
+        order={[]}
+        onReorder={onReorder}
+      />,
+    ),
+  );
+  const rows = [...host.querySelectorAll<HTMLElement>(".remote-folder-row")];
+  expect(rows).toHaveLength(3);
+  // jsdom 没有布局，手动给每行 24px 高，方便命中判定。
+  rows.forEach((row, index) => {
+    row.getBoundingClientRect = () =>
+      ({ top: index * 24, height: 24, bottom: index * 24 + 24 }) as DOMRect;
+  });
+  const fire = (type: string, node: Element, clientY: number) =>
+    act(async () => {
+      node.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, button: 0, clientY }),
+      );
+    });
+  // 按住第一行往下拖到第三行上半部 → 插到 Gamma 前面。
+  await fire("pointerdown", rows[0].querySelector(".folder-item")!, 12);
+  await fire("pointermove", rows[0], 40);
+  await fire("pointermove", rows[0], 50);
+  await fire("pointerup", rows[0], 50);
+  expect(onReorder).toHaveBeenCalledWith(["Beta", "Alpha", "Gamma"]);
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => root.unmount());
+  host.remove();
+});

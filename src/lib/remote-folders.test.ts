@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  moveFolderInOrder,
   remoteFolderTree,
   sidebarAccountError,
   sidebarFolderError,
+  sortFoldersByOrder,
 } from "./remote-folders";
 import type { Account, RemoteFolder } from "./types";
 const folder = (
@@ -155,4 +157,36 @@ it("suppresses known grouping failures without hiding other account failures", (
   expect(sidebarAccountError({ ...gmail, error: "连接已断开" }, [root])).toBe(
     "连接已断开",
   );
+});
+
+describe("侧边栏文件夹拖动排序", () => {
+  const list = ["INBOX", "Jevon", "Teemo", "SOA"].map((name) => folder(name, null));
+
+  it("按用户拖出来的顺序排，没排过的保持服务器原序排在后面", () => {
+    const sorted = sortFoldersByOrder(list, ["Teemo", "INBOX"]);
+    expect(sorted.map((f) => f.name)).toEqual(["Teemo", "INBOX", "Jevon", "SOA"]);
+  });
+
+  it("把一封文件夹挪到另一封前面/后面", () => {
+    const tree = remoteFolderTree(list);
+    expect(moveFolderInOrder(tree, "SOA", "Jevon", "before")).toEqual([
+      "INBOX",
+      "SOA",
+      "Jevon",
+      "Teemo",
+    ]);
+    expect(moveFolderInOrder(tree, "SOA", "Jevon", "after")).toEqual([
+      "INBOX",
+      "Jevon",
+      "SOA",
+      "Teemo",
+    ]);
+  });
+
+  it("跨层级或原地不动时不改顺序", () => {
+    const nested = [folder("A"), folder("A/B"), folder("C")];
+    const tree = remoteFolderTree(nested);
+    expect(moveFolderInOrder(tree, "A", "A/B", "after")).toBeNull();
+    expect(moveFolderInOrder(tree, "C", "C", "after")).toBeNull();
+  });
 });
