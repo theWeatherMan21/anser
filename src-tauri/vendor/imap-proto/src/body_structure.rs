@@ -104,7 +104,10 @@ named!(body_param<BodyParams>, alt!(
     map!(parenthesized_nonempty_list!(do_parse!(
         key: string_utf8 >>
         tag!(" ") >>
-        val: map_res!(string, |bytes| body_param_text(key, bytes)) >>
+        // Some servers (Coremail-backed 163/Aliyun mailboxes) emit a NIL
+        // parameter value, e.g. ("uniqueid" NIL). Treat only NIL as an absent
+        // value so the key survives and the response still parses.
+        val: map_res!(alt!(string | map!(nil, |_| &b""[..])), |bytes| body_param_text(key, bytes)) >>
         ((key, val))
     )), Option::from)
 ));
@@ -516,6 +519,24 @@ mod tests {
                 );
                 assert_eq!(other.transfer_encoding, ContentEncoding::Base64);
                 assert_eq!(other.octets, 77638);
+            }
+        );
+    }
+
+    #[test]
+    fn test_body_param_nil_value_parses_as_empty() {
+        // Coremail-backed servers emit ("uniqueid" NIL) inside a disposition
+        // parameter list; the part must still parse instead of failing the FETCH.
+        let body_str = r#"("image" "png" ("name" "downloadex.png") NIL NIL "base64" 14344 NIL ("inline" ("filename" "downloadex.png" "uniqueid" NIL)) NIL)"#;
+
+        assert_matches!(
+            body(body_str.as_bytes()),
+            Ok((_, BodyStructure::Basic { common, .. })) => {
+                let disposition = common.disposition.expect("disposition parsed");
+                assert_eq!(disposition.ty, "inline");
+                let params = disposition.params.expect("params parsed");
+                assert!(params.contains(&("filename", "downloadex.png")));
+                assert!(params.contains(&("uniqueid", "")));
             }
         );
     }
