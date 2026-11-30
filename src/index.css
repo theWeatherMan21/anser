@@ -863,22 +863,30 @@ kbd {
 .mail-row-main {
   flex: 1;
   min-width: 0;
-  padding: 17px 19px 17px 0;
+  /* Mail 风格：发件人 / 主题 / 正文预览三块，行高随预览行数走 */
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 11px 16px 12px 0;
   text-align: left;
   background: none;
   border: 0;
 }
 .row-top {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 4px;
-  gap: 8px;
+  align-items: center;
+  margin-bottom: 1px;
+  gap: 6px;
+  min-width: 0;
+}
+.row-top .row-spacer {
+  flex: 1;
 }
 .sender-name {
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--foreground);
   font-weight: 500;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -900,6 +908,9 @@ kbd {
   white-space: nowrap;
 }
 .row-subject {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 13px;
   color: var(--foreground);
   white-space: nowrap;
@@ -928,19 +939,35 @@ kbd {
   flex-shrink: 0;
 }
 .row-subject-text {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mail-row-main > p {
+.mail-row-main > p,
+.mail-row-main > .row-preview {
   font-size: 12px;
   line-height: 1.5;
   color: var(--muted);
+  margin-top: 2px;
+  /* 正文预览最多 4 行，超出截断 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-top: 4px;
+  white-space: normal;
+  word-break: break-word;
+}
+.unread .sender-name {
+  font-weight: 700;
+}
+.row-unread-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .row-meta {
   display: flex;
@@ -978,10 +1005,13 @@ kbd {
 }
 .mail-row-tags {
   display: inline-flex;
+  flex: 0 0 auto;
+  margin-left: 6px;
+  vertical-align: middle;
   align-items: center;
   gap: 3px;
   min-width: 0;
-  max-width: 128px;
+  max-width: 108px;
   padding: 1px 5px;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -5181,18 +5211,23 @@ kbd {
 .new-conversation-mail {
   position: absolute;
   right: 20px;
-  bottom: 64px;
+  bottom: 132px;
   box-shadow: var(--floating-pill-shadow);
   z-index: 2;
 }
-/* 右下角常驻：一键跳到对话里最新的那封回复。 */
-.reader-jump-latest {
+/* 右下角常驻：上一封 / 跳到最新 / 下一封，都是对齐到那一封的头部。 */
+.reader-jump-controls {
   position: absolute;
   right: 20px;
   bottom: 16px;
   z-index: 3;
-  width: 36px;
-  height: 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.reader-jump-latest {
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
   box-shadow: var(--floating-pill-shadow);
   background: var(--card);

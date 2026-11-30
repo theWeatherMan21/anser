@@ -4485,12 +4485,42 @@ export default function App({
                                 onClick={() => void openMail(m)}
                               >
                                 <div className="row-top">
+                                  {!m.isRead && !isNonUnreadMail(m) ? (
+                                    <i
+                                      className="row-unread-dot"
+                                      aria-label={t("reader.unread")}
+                                      title={t("reader.unread")}
+                                    />
+                                  ) : (
+                                    <span
+                                      className={`mini-dot color-${
+                                        Math.max(
+                                          0,
+                                          data.accounts.findIndex(
+                                            (a) => a.id === m.accountId,
+                                          ),
+                                        ) % 4
+                                      }`}
+                                      aria-hidden="true"
+                                      title={t("account.colorIndicator")}
+                                    />
+                                  )}
                                   <span
                                     className="sender-name"
                                     title={senderName(m.sender)}
                                   >
                                     {senderName(m.sender)}
                                   </span>
+                                  <span className="row-spacer" />
+                                  {m.starred && (
+                                    <Star size={13} className="star-on" />
+                                  )}
+                                  {m.hasAttachments && (
+                                    <Paperclip
+                                      className="size-3 shrink-0"
+                                      aria-label={t("common.attachments")}
+                                    />
+                                  )}
                                   <time
                                     dateTime={m.date}
                                     title={formatMailTime(m.date)}
@@ -4499,64 +4529,12 @@ export default function App({
                                   </time>
                                 </div>
                                 <div className="row-subject">
-                                  {!m.isRead && !isNonUnreadMail(m) && (
-                                    <i
-                                      aria-label={t("reader.unread")}
-                                      title={t("reader.unread")}
-                                    />
-                                  )}
                                   <span
                                     className="row-subject-text"
                                     title={m.subject}
                                   >
                                     {m.subject}
                                   </span>
-                                  {grouped &&
-                                    (m.conversationCount || 0) > 1 && (
-                                      <Badge
-                                        variant="outline"
-                                        className="conversation-count"
-                                        aria-label={t(
-                                          "mail.list.messagesConversation",
-                                          { value0: m.conversationCount },
-                                        )}
-                                      >
-                                        {m.conversationCount}
-                                      </Badge>
-                                    )}
-                                </div>
-                                {m.preview && (
-                                  <p title={m.preview}>{m.preview}</p>
-                                )}
-                                <div className="row-meta">
-                                  <span
-                                    className={`mini-dot color-${
-                                      Math.max(
-                                        0,
-                                        data.accounts.findIndex(
-                                          (a) => a.id === m.accountId,
-                                        ),
-                                      ) % 4
-                                    }`}
-                                    aria-hidden="true"
-                                    title={t("account.colorIndicator")}
-                                  />
-                                  <span
-                                    title={
-                                      data.accounts.find(
-                                        (a) => a.id === m.accountId,
-                                      )?.name || t("common.removedAccount")
-                                    }
-                                  >
-                                    {data.accounts.find(
-                                      (a) => a.id === m.accountId,
-                                    )?.name || t("common.removedAccount")}
-                                  </span>
-                                  {m.localFolder !== "全部存档" && (
-                                    <small title={m.localFolder}>
-                                      {m.localFolder}
-                                    </small>
-                                  )}
                                   {!!m.tags?.length && (
                                     <span
                                       className="mail-row-tags"
@@ -4572,17 +4550,25 @@ export default function App({
                                       )}
                                     </span>
                                   )}
-                                  <span className="row-spacer" />
-                                  {m.starred && (
-                                    <Star size={13} className="star-on" />
-                                  )}
-                                  {m.hasAttachments && (
-                                    <Paperclip
-                                      className="size-3 shrink-0"
-                                      aria-label={t("common.attachments")}
-                                    />
-                                  )}
+                                  {grouped &&
+                                    (m.conversationCount || 0) > 1 && (
+                                      <Badge
+                                        variant="outline"
+                                        className="conversation-count"
+                                        aria-label={t(
+                                          "mail.list.messagesConversation",
+                                          { value0: m.conversationCount },
+                                        )}
+                                      >
+                                        {m.conversationCount}
+                                      </Badge>
+                                    )}
                                 </div>
+                                {m.preview && (
+                                  <p className="row-preview" title={m.preview}>
+                                    {m.preview}
+                                  </p>
+                                )}
                               </Button>
                             </div>
                           </ContextMenuTrigger>

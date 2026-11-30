@@ -1464,6 +1464,8 @@
   "reader.conversation.messagesReceived": "Messages received",
   "reader.conversation.newMessagesView": "New messages · View",
   "reader.conversation.jumpToLatest": "Jump to the latest reply",
+  "reader.conversation.previousMessage": "Previous message",
+  "reader.conversation.nextMessage": "Next message",
   "reader.conversation.originalAccountPausedRemoved": "The original account is paused or removed. Enable it to reply.",
   "reader.conversation.reloadConversation": "Reload conversation",
   "reader.conversation.reply": "Reply to",

@@ -271,7 +271,7 @@ it("places reported-only attachment guidance before the message body", async () 
   expect(notice?.nextElementSibling?.textContent).toBe(mail.body);
 });
 
-it("跳转按钮把对话滚到最新的那一封", async () => {
+it("右下角三个按钮：上一封 / 最新 / 下一封", async () => {
   backend.call.mockImplementation((command: string) => {
     if (command === "mail_conversation")
       return Promise.resolve([
@@ -307,17 +307,16 @@ it("跳转按钮把对话滚到最新的那一封", async () => {
   await act(async () => {
     await Promise.resolve();
   });
-  const jump = host.querySelector<HTMLButtonElement>(".reader-jump-latest")!;
-  expect(jump).not.toBeNull();
-  expect(jump.getAttribute("aria-label")).toContain("最新");
-  const scroll = scrollRef.current!;
-  Object.defineProperties(scroll, {
-    scrollHeight: { value: 4000, configurable: true },
-    clientHeight: { value: 500, configurable: true },
-  });
-  scroll.scrollTop = 0;
-  const scrollTo = vi.fn();
-  Object.defineProperty(scroll, "scrollTo", { value: scrollTo, configurable: true });
-  await act(async () => jump.click());
-  expect(scrollTo).toHaveBeenCalledWith(0, 4000);
+  const controls = host.querySelector<HTMLElement>(".reader-jump-controls")!;
+  expect(controls).not.toBeNull();
+  const buttons = [...controls.querySelectorAll<HTMLButtonElement>("button")];
+  expect(buttons).toHaveLength(3);
+  expect(buttons[0].getAttribute("aria-label")).toContain("上一封");
+  expect(buttons[1].getAttribute("aria-label")).toContain("最新");
+  expect(buttons[2].getAttribute("aria-label")).toContain("下一封");
+  // 三个按钮都能点（jsdom 没有真实布局，只校验不抛错、不离开对话）。
+  await act(async () => buttons[0].click());
+  await act(async () => buttons[1].click());
+  await act(async () => buttons[2].click());
+  expect(host.querySelector(".reader-jump-controls")).not.toBeNull();
 });

@@ -12,6 +12,8 @@ import {
 import {
   ArrowDown,
   ArrowDownToLine,
+  ChevronDown,
+  ChevronUp,
   MoreHorizontal,
   Reply,
   ReplyAll,
@@ -722,6 +724,35 @@ export function ConversationReader({
     pinned.current = true;
     setNewBelow(false);
   }, [scrollRef]);
+  // 把某一封的「头部」对齐到阅读区顶端：三个按钮和打开邮件都用它。
+  const jumpTo = useCallback(
+    (id: string) => {
+      const scroll = scrollRef.current;
+      const content = stream.current;
+      if (!scroll || !content) return false;
+      const turn = [
+        ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
+      ].find((element) => element.dataset.mailId === id);
+      if (!turn) return false;
+      scroll.scrollTop +=
+        turn.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      anchoring.current = false;
+      automaticScrollTop.current = scroll.scrollTop;
+      pinned.current = false;
+      setReadingId(id);
+      return true;
+    },
+    [scrollRef],
+  );
+  const step = useCallback(
+    (delta: number) => {
+      const index = messages.findIndex((m) => m.id === readingId);
+      const next = index < 0 ? messages.length - 1 : index + delta;
+      const target = messages[Math.min(Math.max(next, 0), messages.length - 1)];
+      if (target) jumpTo(target.id);
+    },
+    [messages, readingId, jumpTo],
+  );
   useEffect(() => {
     // 切换邮件：先只留下当前这封，别让上一封的线程在首帧闪一下。
     setMessages([selected.mail]);
@@ -739,6 +770,11 @@ export function ConversationReader({
         if (!live) return;
         setMessages(list.length ? list : [selected.mail]);
         setLoadedThread(selected.mail.id);
+        // 打开邮件就停在最新那封的最上方（等这一帧的 turn 落位后再对齐）。
+        requestAnimationFrame(() => {
+          const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
+          if (!jumpTo(newestId)) requestAnimationFrame(() => jumpTo(newestId));
+        });
         setError("");
         if (
           newest.current &&
@@ -1023,16 +1059,40 @@ export function ConversationReader({
           </Button>
         )}
         {!showSingle && (
-          <Button
-            variant="secondary"
-            size="icon"
-            className="reader-jump-latest"
-            onClick={bottom}
-            title={t("reader.conversation.jumpToLatest")}
-            aria-label={t("reader.conversation.jumpToLatest")}
-          >
-            <ArrowDown className="size-4" />
-          </Button>
+          <div className="reader-jump-controls">
+            <Button
+              variant="secondary"
+              size="icon"
+              className="reader-jump-latest"
+              onClick={() => step(-1)}
+              title={t("reader.conversation.previousMessage")}
+              aria-label={t("reader.conversation.previousMessage")}
+            >
+              <ChevronUp className="size-4" />
+            </Button>
+            <Button
+              variant="secondary"
+              size="icon"
+              className="reader-jump-latest"
+              onClick={() =>
+                jumpTo(messages[messages.length - 1]?.id ?? selected.mail.id)
+              }
+              title={t("reader.conversation.jumpToLatest")}
+              aria-label={t("reader.conversation.jumpToLatest")}
+            >
+              <ArrowDown className="size-4" />
+            </Button>
+            <Button
+              variant="secondary"
+              size="icon"
+              className="reader-jump-latest"
+              onClick={() => step(1)}
+              title={t("reader.conversation.nextMessage")}
+              aria-label={t("reader.conversation.nextMessage")}
+            >
+              <ChevronDown className="size-4" />
+            </Button>
+          </div>
         )}
       </MailSummaryLayer>
       {!showSingle && targetDetail && !editorOpen && !selected.mail.trashed && (

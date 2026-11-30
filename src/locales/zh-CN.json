@@ -1464,6 +1464,8 @@
   "reader.conversation.messagesReceived": "收到的邮件",
   "reader.conversation.newMessagesView": "有新邮件 · 查看",
   "reader.conversation.jumpToLatest": "跳到最新回复",
+  "reader.conversation.previousMessage": "上一封邮件",
+  "reader.conversation.nextMessage": "下一封邮件",
   "reader.conversation.originalAccountPausedRemoved": "原账号已暂停或移除，启用账号后可回复。",
   "reader.conversation.reloadConversation": "重新加载对话",
   "reader.conversation.reply": "回复给",
