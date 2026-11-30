@@ -22,8 +22,10 @@ const composePalette = {
 };
 
 const palette = (dark: boolean) => composePalette[dark ? "dark" : "light"];
+// Mail composes in Helvetica Neue 14pt; keep that family first and fall back to
+// the system stack on machines without it, then to Segoe UI on Windows.
 const bodyFont =
-  "-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',Arial,sans-serif";
+  "'Helvetica Neue',-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',Arial,sans-serif";
 const codeFont = "SFMono-Regular,Menlo,Consolas,monospace";
 const headings = ":is(h1,h2,h3,h4,h5,h6)";
 const task = 'li[data-type="taskItem"]';

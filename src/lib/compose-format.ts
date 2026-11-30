@@ -378,7 +378,7 @@ function authoredContent(
   if (visual) styleComposeCanvas(content, dark);
   else {
     content.style.fontFamily ||=
-      "-apple-system,BlinkMacSystemFont,Arial,sans-serif";
+      "'Helvetica Neue',-apple-system,BlinkMacSystemFont,Arial,sans-serif";
     content.style.fontSize ||= "14px";
     content.style.lineHeight ||= "1.7";
     content.style.color ||= "#242424";
