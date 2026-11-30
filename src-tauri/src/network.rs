@@ -1425,6 +1425,12 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     && reason != "只读下载已取消"
                     && !account_stopped(store, a)
                 {
+                    // 首次失败后先自动重试（300ms 冷却 × 10），全失败才记录并通知。
+                    if auto_retry_uid(store, a, &folder, &failure_key, uid).is_ok() {
+                        let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
+                        updated();
+                        return Ok(1);
+                    }
                     let envelope = fetch_uid_envelope(a, &folder, uid);
                     let _ = store.record_sync_failure(
                         &a.id,
@@ -3252,8 +3258,16 @@ mod tests {
             if mode != "network-failure" {
                 gate.notify();
             }
-            let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(started.elapsed() < Duration::from_secs(2));
+            // 拉取失败现在会先自动重试 10 次（每次 300ms 冷却），结果窗口要放长。
+            let wait = if mode == "network-failure" {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(2)
+            };
+            let result = done_rx.recv_timeout(wait).unwrap();
+            if mode != "network-failure" {
+                assert!(started.elapsed() < Duration::from_secs(2));
+            }
             if mode == "network-failure" {
                 assert!(result.is_err());
                 assert!(!control.stopped());
@@ -5165,27 +5179,16 @@ pub fn resolve_sync_failure_header_only(
     Ok(())
 }
 
-pub fn retry_sync_failure(
+/// 拉取单封邮件并写入本地库；不抢文件夹闸门，供同步循环内部自动重试使用。
+fn fetch_and_ingest_uid(
     store: &Store,
     a: &Account,
     folder: &str,
     remote_id: &str,
     uid: u32,
 ) -> Result<()> {
-    if a.protocol != "imap" {
-        return Err("仅 IMAP 账号支持单封重试".into());
-    }
-    let gate = crate::sync_control::folder_gate(&store.root, &a.id, folder)?;
-    let _guard = gate
-        .try_lock()
-        .map_err(|_| "该文件夹正在收取邮件，请稍后重试")?;
     let secret = auth::credentials(a)?;
     let full = store.should_save_folder(a, folder)?;
-    let stage = if full {
-        format!("下载 UID {uid} 的完整邮件")
-    } else {
-        format!("下载 UID {uid} 的邮件头与结构")
-    };
     let fetched = guard_imap(|| {
         let mut session = imap_session(a, &secret)?;
         let mailbox = examine_verified(&mut session, folder)?;
@@ -5211,25 +5214,7 @@ pub fn retry_sync_failure(
     });
     let fetched = match fetched {
         Ok(data) => data,
-        Err(reason) => {
-            let envelope = fetch_uid_envelope(a, folder, uid);
-            let _ = store.record_sync_failure(
-                &a.id,
-                folder,
-                remote_id,
-                uid,
-                &stage,
-                &reason,
-                envelope.as_ref(),
-            );
-            return Err(crate::sync_failures::format_uid_failure_message(
-                folder,
-                uid,
-                &stage,
-                &reason,
-                envelope.as_ref(),
-            ));
-        }
+        Err(reason) => return Err(reason),
     };
     let parsed = if full {
         parse_full_fetch(&fetched, uid)
@@ -5238,25 +5223,7 @@ pub fn retry_sync_failure(
     };
     let (raw, size, read) = match parsed {
         Ok(parts) => parts,
-        Err(reason) => {
-            let envelope = fetch_uid_envelope(a, folder, uid);
-            let _ = store.record_sync_failure(
-                &a.id,
-                folder,
-                remote_id,
-                uid,
-                &stage,
-                &reason,
-                envelope.as_ref(),
-            );
-            return Err(crate::sync_failures::format_uid_failure_message(
-                folder,
-                uid,
-                &stage,
-                &reason,
-                envelope.as_ref(),
-            ));
-        }
+        Err(reason) => return Err(reason),
     };
     let flags = remote_flags(&fetched)?
         .into_iter()
@@ -5292,12 +5259,89 @@ pub fn retry_sync_failure(
         store.set_server_date(&a.id, folder, &source_remote, &date)?;
     }
     store.clear_sync_failure(&a.id, folder, remote_id)?;
-    store.clear_account_error_if_no_failures(&a.id)?;
-    store.log(&format!(
-        "文件夹「{}」UID {uid} 重试收取成功",
-        crate::remote::display_name(folder)
-    ))?;
     Ok(())
+}
+
+/// 单封邮件拉取失败后的自动重试：每次 300ms 冷却，最多 10 次。
+/// 成功即返回 Ok，调用方不再记录失败、也不弹通知。
+const AUTO_RETRY_ATTEMPTS: usize = 10;
+const AUTO_RETRY_DELAY_MS: u64 = 300;
+
+pub(crate) fn auto_retry_uid(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    remote_id: &str,
+    uid: u32,
+) -> Result<()> {
+    let mut last = String::from("未知错误");
+    for attempt in 1..=AUTO_RETRY_ATTEMPTS {
+        std::thread::sleep(std::time::Duration::from_millis(AUTO_RETRY_DELAY_MS));
+        if account_stopped(store, a) {
+            return Err("账号已暂停或配置已修改，自动重试已停止".into());
+        }
+        match fetch_and_ingest_uid(store, a, folder, remote_id, uid) {
+            Ok(()) => {
+                let _ = store.log(&format!(
+                    "文件夹「{}」UID {uid} 首次拉取失败，第 {attempt} 次自动重试成功",
+                    crate::remote::display_name(folder)
+                ));
+                return Ok(());
+            }
+            Err(reason) => last = reason,
+        }
+    }
+    Err(last)
+}
+
+pub fn retry_sync_failure(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    remote_id: &str,
+    uid: u32,
+) -> Result<()> {
+    if a.protocol != "imap" {
+        return Err("仅 IMAP 账号支持单封重试".into());
+    }
+    let gate = crate::sync_control::folder_gate(&store.root, &a.id, folder)?;
+    let _guard = gate
+        .try_lock()
+        .map_err(|_| "该文件夹正在收取邮件，请稍后重试")?;
+    match fetch_and_ingest_uid(store, a, folder, remote_id, uid) {
+        Ok(()) => {
+            store.clear_account_error_if_no_failures(&a.id)?;
+            store.log(&format!(
+                "文件夹「{}」UID {uid} 重试收取成功",
+                crate::remote::display_name(folder)
+            ))?;
+            Ok(())
+        }
+        Err(reason) => {
+            let stage = if store.should_save_folder(a, folder)? {
+                format!("下载 UID {uid} 的完整邮件")
+            } else {
+                format!("下载 UID {uid} 的邮件头与结构")
+            };
+            let envelope = fetch_uid_envelope(a, folder, uid);
+            let _ = store.record_sync_failure(
+                &a.id,
+                folder,
+                remote_id,
+                uid,
+                &stage,
+                &reason,
+                envelope.as_ref(),
+            );
+            Err(crate::sync_failures::format_uid_failure_message(
+                folder,
+                uid,
+                &stage,
+                &reason,
+                envelope.as_ref(),
+            ))
+        }
+    }
 }
 
 fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {

@@ -53,7 +53,13 @@ pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS sync_failures_account_status
             ON sync_failures(account_id, status, failed_at);",
     )
-    .map_err(err)
+    .map_err(err)?;
+    // 老库补列：通知只对“重试 10 次仍失败”的记录弹一次。
+    let _ = db.execute(
+        "ALTER TABLE sync_failures ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    Ok(())
 }
 
 pub fn format_size_label(bytes: u64) -> String {
@@ -137,6 +143,7 @@ impl Store {
                stage=excluded.stage,
                reason=excluded.reason,
                status='failed',
+               notified=0,
                failed_at=excluded.failed_at",
             params![
                 account_id,
@@ -249,6 +256,40 @@ impl Store {
         .optional()
         .map_err(err)?
         .ok_or_else(|| "未找到对应的邮件收取异常记录".into())
+    }
+
+    /// 取出尚未通知过的失败记录并标记为已通知，供同步结束时弹一次系统通知。
+    pub(crate) fn take_unnotified_sync_failures(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<SyncFailure>> {
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let rows: Vec<SyncFailure> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT f.account_id, COALESCE(json_extract(a.data,'$.email'),''), f.folder,
+                            f.remote_id, f.uid, f.subject, f.sender, f.date, f.size,
+                            f.stage, f.reason, f.status, f.failed_at
+                     FROM sync_failures f
+                     LEFT JOIN accounts a ON a.id=f.account_id
+                     WHERE f.account_id=?1 AND f.notified=0 AND f.status='failed'",
+                )
+                .map_err(err)?;
+            let rows = stmt.query_map(params![account_id], decode_row).map_err(err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        };
+        if !rows.is_empty() {
+            tx.execute(
+                "UPDATE sync_failures SET notified=1 WHERE account_id=?1 AND notified=0",
+                params![account_id],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(rows)
     }
 
     pub fn sync_failures(&self) -> Result<Vec<SyncFailure>> {
@@ -408,6 +449,28 @@ mod tests {
             last_sync: None,
             error: Some("文件夹「收件箱」邮件「合同」（UID 42）失败：连接超时".into()),
         }
+    }
+
+    #[test]
+    fn notifies_each_failure_once_until_it_recurs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf()).unwrap();
+        let account = test_account();
+        store.save_account(&account).unwrap();
+
+        store
+            .record_sync_failure(&account.id, "INBOX", "2:7", 7, "下载完整邮件", "Connection Lost", None)
+            .unwrap();
+        let first = store.take_unnotified_sync_failures(&account.id).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].uid, 7);
+        // 同一次失败只通知一次。
+        assert!(store.take_unnotified_sync_failures(&account.id).unwrap().is_empty());
+        // 再次失败重新排队通知。
+        store
+            .record_sync_failure(&account.id, "INBOX", "2:7", 7, "下载完整邮件", "Connection Lost", None)
+            .unwrap();
+        assert_eq!(store.take_unnotified_sync_failures(&account.id).unwrap().len(), 1);
     }
 
     #[test]

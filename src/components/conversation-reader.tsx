@@ -427,7 +427,7 @@ function QuickReply({
     const recipients = replyRecipients(
       target,
       [target.mail.accountEmail, ...accounts.map((a) => a.email)],
-      false,
+      true,
       account.email,
     );
     void call<Compose[]>("list_drafts")

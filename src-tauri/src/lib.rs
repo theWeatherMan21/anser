@@ -1257,6 +1257,31 @@ fn sync_scope(
         Err(error) => {
             account.error = Some(error.clone());
             let _ = store.log(&format!("{} {}失败：{}", account.email, scope, error));
+            // 单封邮件重试 10 次仍失败时，同步结束时弹一次系统通知。
+            if let Ok(failures) = store.take_unnotified_sync_failures(&account.id) {
+                if !failures.is_empty() {
+                    let body = if failures.len() == 1 {
+                        let f = &failures[0];
+                        let name = if f.subject.trim().is_empty() {
+                            format!("UID {}", f.uid)
+                        } else {
+                            format!("「{}」", f.subject.trim())
+                        };
+                        format!(
+                            "{}：{} 自动重试 10 次仍失败（{}），可在「设置 → 后台任务 → 邮件收取异常」重试或跳过",
+                            crate::remote::display_name(&f.folder),
+                            name,
+                            f.reason
+                        )
+                    } else {
+                        format!(
+                            "{} 封邮件自动重试 10 次仍失败，可在「设置 → 后台任务 → 邮件收取异常」重试或跳过",
+                            failures.len()
+                        )
+                    };
+                    let _ = notifications::show(app, "邮件收取异常", &body);
+                }
+            }
         }
     }
     store.save_sync_status(&account)?;
