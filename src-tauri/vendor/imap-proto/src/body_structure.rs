@@ -260,8 +260,40 @@ named!(body_type_multipart<BodyStructure>, do_parse!(
     })
 ));
 
+// RFC 3501 makes body-fld-type mandatory, but Aliyun enterprise mail returns
+// `NIL NIL` for parts that carry no Content-Type header. Those parts are
+// attachments whose real type is absent; per RFC 2045 section 5.2 the default
+// is application/octet-stream. Mapping only this absent value keeps every
+// quoted type, literal and framing rule intact while letting one malformed
+// part stop failing the whole FETCH response.
+named!(body_type_untyped<BodyStructure>, do_parse!(
+    tag_no_case!("NIL NIL ") >>
+    fields: body_fields >>
+    ext: body_ext_1part >>
+    (BodyStructure::Basic {
+        common: BodyContentCommon {
+            ty: ContentType {
+                ty: "APPLICATION",
+                subtype: "OCTET-STREAM",
+                params: fields.param,
+            },
+            disposition: ext.disposition,
+            language: ext.language,
+            location: ext.location,
+        },
+        other: BodyContentSinglePart {
+            id: fields.id,
+            md5: ext.md5,
+            octets: fields.octets,
+            description: fields.description,
+            transfer_encoding: fields.transfer_encoding,
+        },
+        extension: ext.extension,
+    })
+));
+
 named!(pub(crate) body<BodyStructure>, paren_delimited!(
-    alt!(body_type_text | body_type_message | body_type_basic | body_type_multipart)
+    alt!(body_type_text | body_type_message | body_type_untyped | body_type_basic | body_type_multipart)
 ));
 
 named!(pub(crate) msg_att_body_structure<AttributeValue>, do_parse!(
@@ -463,6 +495,28 @@ mod tests {
         assert_matches!(
             body(body_str.as_bytes()),
             Ok((_, BodyStructure::Message { .. }))
+        );
+    }
+
+    #[test]
+    fn test_body_structure_missing_type_defaults_to_octet_stream() {
+        // Aliyun enterprise mail returns NIL NIL for parts without a
+        // Content-Type header; RFC 2045 section 5.2 defaults those to
+        // application/octet-stream. One such part must not fail the response.
+        let body_str = r#"(NIL NIL ("name" "attachment.unknown") NIL NIL "base64" 77638 NIL NIL NIL)"#;
+
+        assert_matches!(
+            body(body_str.as_bytes()),
+            Ok((_, BodyStructure::Basic { common, other, .. })) => {
+                assert_eq!(common.ty.ty, "APPLICATION");
+                assert_eq!(common.ty.subtype, "OCTET-STREAM");
+                assert_eq!(
+                    common.ty.params,
+                    Some(vec![("name", "attachment.unknown")])
+                );
+                assert_eq!(other.transfer_encoding, ContentEncoding::Base64);
+                assert_eq!(other.octets, 77638);
+            }
         );
     }
 
