@@ -696,6 +696,10 @@ export function ConversationReader({
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [newBelow, setNewBelow] = useState(false);
+  const [loadedThread, setLoadedThread] = useState("");
+  // 只有「当前正在读的那一封」才在工具栏出翻译按钮：视口里占比最大的那封，
+  // 或用户点过的那封。
+  const [readingId, setReadingId] = useState(selected.mail.id);
   const [replying, setReplying] = useState(false);
   const replyTarget = useRef("");
   const stream = useRef<HTMLDivElement>(null);
@@ -719,12 +723,22 @@ export function ConversationReader({
     setNewBelow(false);
   }, [scrollRef]);
   useEffect(() => {
+    // 切换邮件：先只留下当前这封，别让上一封的线程在首帧闪一下。
+    setMessages([selected.mail]);
+    setDetails((current) => ({ ...current, [selected.mail.id]: selected }));
+    setLoadedThread("");
+    setReadingId(selected.mail.id);
+    anchoring.current = true;
+    pinned.current = true;
+  }, [selected.mail.id]);
+  useEffect(() => {
     let live = true;
     if (singleMessage) return;
     void call<Mail[]>("mail_conversation", { id: selected.mail.id })
       .then((list) => {
         if (!live) return;
-        setMessages(list);
+        setMessages(list.length ? list : [selected.mail]);
+        setLoadedThread(selected.mail.id);
         setError("");
         if (
           newest.current &&
@@ -831,6 +845,46 @@ export function ConversationReader({
       (selected.mail.conversationCount || 1) === 1 &&
       !selected.mail.inReplyTo?.length &&
       !selected.mail.references?.length);
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || showSingle || typeof IntersectionObserver === "undefined")
+      return;
+    const turns = Array.from(
+      root.querySelectorAll<HTMLElement>("article[data-mail-id]"),
+    );
+    if (!turns.length) return;
+    const ratios = new Map<string, number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.mailId;
+          if (id) ratios.set(id, entry.intersectionRatio);
+        }
+        let best = "";
+        let bestRatio = 0;
+        for (const [id, ratio] of ratios) {
+          if (ratio > bestRatio) {
+            best = id;
+            bestRatio = ratio;
+          }
+        }
+        if (best) setReadingId(best);
+      },
+      { root, threshold: [0, 0.15, 0.35, 0.55, 0.75, 1] },
+    );
+    turns.forEach((turn) => observer.observe(turn));
+    const clicked = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      const turn = target?.closest<HTMLElement>("article[data-mail-id]");
+      const id = turn?.dataset.mailId;
+      if (id) setReadingId(id);
+    };
+    root.addEventListener("pointerdown", clicked, true);
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("pointerdown", clicked, true);
+    };
+  }, [messages, showSingle, scrollRef, selected.mail.id]);
   return (
     <>
       <MailSummaryLayer>
@@ -905,10 +959,17 @@ export function ConversationReader({
               ref={stream}
             >
               <div className="conversation-start">
-                <Badge variant="secondary">
-                  {messages.length}
-                  {t("reader.conversation.messagesConversation")}
-                </Badge>
+                {loadedThread === selected.mail.id ? (
+                  <Badge variant="secondary">
+                    {messages.length}
+                    {t("reader.conversation.messagesConversation")}
+                  </Badge>
+                ) : (
+                  <span
+                    className="conversation-start-skeleton"
+                    aria-hidden="true"
+                  />
+                )}
                 <span>{t("reader.conversation.chronologicalOrder")}</span>
               </div>
               {error && (
@@ -940,7 +1001,9 @@ export function ConversationReader({
                   onComposeAddress={onComposeAddress}
                   onAddContact={onAddContact}
                   onLoaded={loaded}
-                  translationActions={translationActions}
+                  translationActions={
+                    mail.id === readingId ? translationActions : null
+                  }
                   subjectContainer={subjectContainer}
                   onAddWorkItem={onAddWorkItem}
                 />
@@ -957,6 +1020,18 @@ export function ConversationReader({
           >
             <ArrowDown size={14} />
             {t("reader.conversation.newMessagesView")}
+          </Button>
+        )}
+        {!showSingle && (
+          <Button
+            variant="secondary"
+            size="icon"
+            className="reader-jump-latest"
+            onClick={bottom}
+            title={t("reader.conversation.jumpToLatest")}
+            aria-label={t("reader.conversation.jumpToLatest")}
+          >
+            <ArrowDown className="size-4" />
           </Button>
         )}
       </MailSummaryLayer>

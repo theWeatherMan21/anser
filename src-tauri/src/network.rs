@@ -1050,14 +1050,27 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             // must not become the INBOX session that receives notifications.
             let listened =
                 folder.name.eq_ignore_ascii_case("INBOX") && crate::realtime::inbox_watched(&a.id);
-            only.is_some()
-                || (!listened
-                    && (saved_folders.contains(&folder.name)
-                        || !crate::remote::excluded_from_auto_sync(folder)))
+            // 爹地 11-30 明确：所有文件夹都要收，不再挑着收。
+            only.is_some() || !listened || saved_folders.contains(&folder.name)
         })
         .map(|folder| folder.name.clone())
         .collect::<Vec<_>>();
     folders.sort_by_key(|f| !f.eq_ignore_ascii_case("INBOX"));
+    // 整轮收取按上次收完的位置轮转：大文件夹不会每轮从头吃掉全部时间，
+    // 排在后面的文件夹也不会永远轮不到（此前 Poland/Marketing 一直 0 封）。
+    let cursor_key = format!("sync-cursor:{}", a.id);
+    if only.is_none() {
+        let cursor = store.setting(&cursor_key).unwrap_or_default().unwrap_or_default();
+        if !cursor.is_empty() {
+            // 整份清单一起轮转（不再把 INBOX 钉在最前）：收件箱的实时监听本就独立，
+            // 而新邮件不断打断历史下载时，钉死 INBOX 会让后面的文件夹永远轮不到。
+            let len = folders.len();
+            if let Some(pos) = folders.iter().position(|f| f == &cursor) {
+                folders.rotate_left((pos + 1) % len);
+            }
+        }
+    }
+    let mut any_partial = false;
     for folder in folders {
         if only.is_some_and(|name| name != folder) {
             continue;
@@ -1149,27 +1162,49 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             let mut remote_ids = Vec::with_capacity(ids.len());
             let lookup = crate::remote::ReceiveLookup::new(store)?;
             let bypassed = store.bypassed_sync_failures(&a.id, &folder)?;
+            // 刚失败过的邮件先晾一会儿，别让同一封每轮都阻塞后面的文件夹。
+            // 只在整个邮箱的批量收取里启用冷却跳过：收件箱单folder每轮仍要重试。
+            let cooling = if only.is_none() {
+                let cutoff = (chrono::Utc::now()
+                    - chrono::Duration::minutes(FAILED_RETRY_COOLDOWN_MINUTES))
+                .to_rfc3339();
+                store.cooling_sync_failures(&a.id, &folder, &cutoff)?
+            } else {
+                std::collections::HashSet::new()
+            };
+            let folder_started = std::time::Instant::now();
+            let mut partial = false;
             for &uid in &ids {
                 let current = lookup.account(&a.id)?;
                 if !current.enabled || !current.same_connection(a) {
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                 }
                 if should_yield() {
-                    // This checkpoint follows a fully consumed FETCH and its
-                    // safe publication. A partial UID walk is not a complete
-                    // directory snapshot: retain every old source and trust
-                    // boundary until a later uninterrupted scan finishes.
+                    // A partial UID walk is not a complete directory snapshot:
+                    // skip reconciliation (old sources stay) and move on to the
+                    // next folder instead of abandoning the whole sweep.
                     store.log(&format!(
-                        "{} 新实时通知已到达，历史邮件下载让出收件箱；剩余邮件下轮继续，旧来源与本地存档保留",
+                        "{} 新邮件通知已到达，文件夹「{folder}」让出；本轮继续下一个文件夹，剩余邮件下轮接着收",
                         a.email
                     ))?;
-                    return Ok(());
+                    partial = true;
+                    break;
+                }
+                if only.is_none() && folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                    // 大文件夹不能把整轮时间吃光，后面的文件夹否则永远轮不到。
+                    store.log(&format!(
+                        "{} 文件夹「{folder}」本轮已收满 {} 秒，先去下一个文件夹，剩余下轮接着收",
+                        a.email,
+                        FOLDER_SYNC_BUDGET.as_secs()
+                    ))?;
+                    partial = true;
+                    break;
                 }
                 let stable_remote = validity.map(|v| format!("{v}:{uid}"));
                 let failure_key = stable_remote
                     .clone()
                     .unwrap_or_else(|| format!("uid:{uid}"));
-                if bypassed.contains(&failure_key) {
+                if bypassed.contains(&failure_key) || cooling.contains(&failure_key) {
                     if let Some(ref remote) = stable_remote {
                         remote_ids.push(remote.clone());
                     }
@@ -1380,9 +1415,16 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             if !current.enabled || !current.same_connection(a) {
                 return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
             }
-            store.reconcile_folder(&a.id, &folder, &remote_ids)?;
-            let _ = store.prune_sync_failures(&a.id, &folder, &ids);
-            store.restore_folder_trust(a, &folder)?;
+            if partial {
+                // 还有没下完的历史邮件：让调度器收完这轮立刻接着开下一轮。
+                any_partial = true;
+                let _ = store.set_setting("sync-backlog", "1");
+            }
+            if !partial {
+                store.reconcile_folder(&a.id, &folder, &remote_ids)?;
+                let _ = store.prune_sync_failures(&a.id, &folder, &ids);
+                store.restore_folder_trust(a, &folder)?;
+            }
             for chunk in cached_flags.chunks(100) {
                 if account_stopped(store, a) {
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
@@ -1461,11 +1503,17 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             continue;
         }
         if let Err(reason) = result {
+            // 记下卡住的文件夹，下一轮从它的下一个开始，别每次都从头撞同一封。
+            let _ = store.set_setting(&cursor_key, &folder);
             if reason == SYNC_STOPPED_BY_ACCOUNT_CHANGE {
                 return Err(reason);
             }
             return Err(format!("文件夹「{folder}」{stage}失败：{reason}"));
         }
+        let _ = store.set_setting(&cursor_key, &folder);
+    }
+    if !any_partial && only.is_none() {
+        let _ = store.set_setting("sync-backlog", "0");
     }
     if !selection_errors.is_empty() {
         return Err(format!(
@@ -5266,6 +5314,10 @@ fn fetch_and_ingest_uid(
 /// 成功即返回 Ok，调用方不再记录失败、也不弹通知。
 const AUTO_RETRY_ATTEMPTS: usize = 10;
 const AUTO_RETRY_DELAY_MS: u64 = 300;
+/// 失败邮件在这段冷却期内不再阻塞同文件夹的后续邮件与下一批文件夹。
+const FAILED_RETRY_COOLDOWN_MINUTES: i64 = 5;
+/// 整轮收取时单个文件夹的时间预算：到点转向下一个文件夹，避免大文件夹把整轮吃光。
+const FOLDER_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) fn auto_retry_uid(
     store: &Store,

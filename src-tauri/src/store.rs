@@ -292,6 +292,28 @@ impl Store {
         tx.commit().map_err(err)
     }
     // Local preferences do not require credentials or a server connection test.
+    pub(crate) fn setting(&self, key: &str) -> Result<Option<String>> {
+        let db = self.db()?;
+        db.query_row(
+            "SELECT data FROM preferences WHERE key=?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(err)
+    }
+
+    pub(crate) fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let db = self.db()?;
+        db.execute(
+            "INSERT INTO preferences(key,data) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+            params![key, value],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     pub fn edit_account_preferences(&self, account: &Account) -> Result<()> {
         account.validate()?;
         let mut db = self.db()?;

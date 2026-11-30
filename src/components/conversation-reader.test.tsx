@@ -270,3 +270,54 @@ it("places reported-only attachment guidance before the message body", async () 
   expect(notice?.textContent).toContain("邮件标记了附件");
   expect(notice?.nextElementSibling?.textContent).toBe(mail.body);
 });
+
+it("跳转按钮把对话滚到最新的那一封", async () => {
+  backend.call.mockImplementation((command: string) => {
+    if (command === "mail_conversation")
+      return Promise.resolve([
+        { ...selected.mail, id: "older-1" },
+        selected.mail,
+      ]);
+    if (command === "mail_detail")
+      return Promise.resolve({ ...selected, attachments: [] });
+    return Promise.resolve([]);
+  });
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={selected}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const jump = host.querySelector<HTMLButtonElement>(".reader-jump-latest")!;
+  expect(jump).not.toBeNull();
+  expect(jump.getAttribute("aria-label")).toContain("最新");
+  const scroll = scrollRef.current!;
+  Object.defineProperties(scroll, {
+    scrollHeight: { value: 4000, configurable: true },
+    clientHeight: { value: 500, configurable: true },
+  });
+  scroll.scrollTop = 0;
+  const scrollTo = vi.fn();
+  Object.defineProperty(scroll, "scrollTo", { value: scrollTo, configurable: true });
+  await act(async () => jump.click());
+  expect(scrollTo).toHaveBeenCalledWith(0, 4000);
+});

@@ -236,6 +236,26 @@ impl Store {
         rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(err)
     }
 
+    /// 冷却期内的失败邮件本轮先跳过，避免一封坏邮件每轮都卡住整个文件夹翻页。
+    pub(crate) fn cooling_sync_failures(
+        &self,
+        account_id: &str,
+        folder: &str,
+        cutoff: &str,
+    ) -> Result<HashSet<String>> {
+        let db = self.db()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT remote_id FROM sync_failures
+                 WHERE account_id=?1 AND folder=?2 AND status='failed' AND failed_at > ?3",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![account_id, folder, cutoff], |r| r.get::<_, String>(0))
+            .map_err(err)?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(err)
+    }
+
     pub fn sync_failure(
         &self,
         account_id: &str,

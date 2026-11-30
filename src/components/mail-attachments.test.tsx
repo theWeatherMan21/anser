@@ -24,6 +24,33 @@ afterEach(async () => {
 });
 const button = (label: string) =>
   host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+const expand = async () => {
+  const toggle = host.querySelector<HTMLButtonElement>(".attachment-toggle")!;
+  await act(async () => toggle.click());
+};
+
+it("collapses attachments until the toggle is clicked", async () => {
+  vi.mocked(call).mockResolvedValue(undefined);
+  await act(async () =>
+    root.render(
+      <MailAttachments
+        mailId="collapsed-message"
+        attachments={attachments}
+        onDownload={async () => {}}
+      />,
+    ),
+  );
+  const toggle = host.querySelector<HTMLButtonElement>(".attachment-toggle")!;
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle.textContent).toContain("附件 1 个");
+  expect(host.querySelector(".attachment-list")).toBeNull();
+  expect(host.querySelector(".mail-attachment")).toBeNull();
+  await expand();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelectorAll(".mail-attachment")).toHaveLength(1);
+  await expand();
+  expect(host.querySelector(".attachment-list")).toBeNull();
+});
 
 it("opens the indexed attachment directly and keeps Save As a separate action", async () => {
   const download = vi.fn(async () => {});
@@ -37,6 +64,7 @@ it("opens the indexed attachment directly and keeps Save As a separate action", 
       />,
     ),
   );
+  await expand();
   await act(async () => button("预览附件 合同.pdf").click());
   expect(call).toHaveBeenCalledExactlyOnceWith("preview_attachment", {
     id: "selected-message",
@@ -66,6 +94,7 @@ it("uses a bounded real thumbnail for supported image attachments", async () => 
       />,
     ),
   );
+  await expand();
   expect(call).toHaveBeenCalledExactlyOnceWith("attachment_thumbnail", {
     id: "image-message",
     index: 7,
@@ -93,6 +122,7 @@ it("prevents duplicate opens while loading and lets the user retry after an erro
       />,
     ),
   );
+  await expand();
   await act(async () => button("预览附件 合同.pdf").click());
   expect(host.querySelector('[role="status"]')?.textContent).toContain(
     "正在打开",
@@ -127,6 +157,7 @@ it("does not open a damaged attachment or invoke native commands from demo data"
       />,
     ),
   );
+  await expand();
   expect(button("预览附件 损坏.pdf").disabled).toBe(true);
   expect(button("下载附件 损坏.pdf").disabled).toBe(true);
   await act(async () => button("预览附件 合同.pdf").click());

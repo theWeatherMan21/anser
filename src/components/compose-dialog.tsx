@@ -52,6 +52,8 @@ import {
   Text,
   Code2,
   FileUp,
+  Languages,
+  ArrowRight,
 } from "lucide-react";
 import {
   Dialog,
@@ -66,8 +68,11 @@ import { Textarea } from "./ui/textarea";
 import { Toggle } from "./ui/toggle";
 import { call, native, isDemo, publicPreview } from "@/lib/api";
 import type { Account, Address, Compose, ForwardFile } from "@/lib/types";
+import { useAiEnabled } from "@/hooks/use-ai-preference";
+import { translationLanguages } from "@/lib/mail-translation";
 import {
   textToHtml,
+  htmlToText,
   composeFormat,
   hasDraftContent,
   compileSource,
@@ -147,6 +152,12 @@ export function ComposeDialog({
   const richEditor = useRef<RichEditorHandle>(null);
   const [markdownSource, setMarkdownSource] = useState(false);
   const [editorRevision, setEditorRevision] = useState(0);
+  const aiEnabled = useAiEnabled();
+  // 写信翻译：写 A 语言，选好源/目标语言，一键把正文换成目标语言（商务、礼貌）。
+  const [translateSource, setTranslateSource] = useState("zh-CN");
+  const [translateTarget, setTranslateTarget] = useState("en");
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState("");
   const [forwardReload, setForwardReload] = useState(0);
   const [sessionReload, setSessionReload] = useState(0);
   const sessionChain = useRef<Promise<void>>(Promise.resolve());
@@ -655,6 +666,60 @@ export function ComposeDialog({
     format === "rich" || (format === "markdown" && !markdownSource);
   const sourceMode =
     format === "html" || (format === "markdown" && markdownSource);
+  async function translateBody() {
+    if (translating || !aiEnabled || !value) return;
+    const plain = richMode
+      ? htmlToText(value.html || "") || value.body
+      : value.body;
+    const text = plain.trim();
+    if (!text) {
+      setTranslateError(t("compose.translateEmptyBody"));
+      return;
+    }
+    setTranslating(true);
+    setTranslateError("");
+    try {
+      const config = await call<{ revision: string } | null>(
+        "get_translation_settings",
+      );
+      if (!config)
+        throw new Error(t("reader.translation.saveModelConfigurationSettings"));
+      const paragraphs = text.split(/\n\s*\n/);
+      const parts = paragraphs.map((paragraph, index) => ({
+        id: `p${index}_t0`,
+        text: paragraph,
+      }));
+      const translated = await call<{ id: string; text: string }[]>(
+        "translate_compose_parts",
+        {
+          requestId: crypto.randomUUID(),
+          revision: config.revision,
+          parts,
+          sourceLanguage:
+            translateSource === "auto"
+              ? "the source language (auto-detect)"
+              : (translationLanguages[translateSource] ?? translateSource),
+          targetLanguage:
+            translationLanguages[translateTarget] ?? translateTarget,
+        },
+      );
+      const merged = parts
+        .map(
+          (part) =>
+            translated.find((item) => item.id === part.id)?.text ?? part.text,
+        )
+        .join("\n\n");
+      update({
+        body: merged,
+        html: format === "html" ? value.html : textToHtml(merged),
+      });
+      setEditorRevision((revision) => revision + 1);
+    } catch (error) {
+      setTranslateError(String(error));
+    } finally {
+      setTranslating(false);
+    }
+  }
   const bodyActions = (
     <div
       className="compose-body-actions"
@@ -720,6 +785,83 @@ export function ComposeDialog({
               : t("compose.markdownSource")}
           </TooltipContent>
         </Tooltip>
+      )}
+      {aiEnabled && (
+        <div className="compose-translate-group">
+          <Select
+            value={translateSource}
+            onValueChange={setTranslateSource}
+            disabled={sending || closing || translating}
+          >
+            <SelectTrigger
+              size="sm"
+              className="compose-translate-trigger"
+              aria-label={t("compose.translateSource")}
+            >
+              <span>
+                {translateSource === "auto"
+                  ? t("compose.translateAutoDetect")
+                  : translationLanguages[translateSource]}
+              </span>
+            </SelectTrigger>
+            <SelectContent position="popper" align="end">
+              <SelectGroup>
+                <SelectOption value="auto">
+                  {t("compose.translateAutoDetect")}
+                </SelectOption>
+                {Object.entries(translationLanguages).map(([value, label]) => (
+                  <SelectOption key={value} value={value}>
+                    {label}
+                  </SelectOption>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          <ArrowRight size={12} aria-hidden="true" />
+          <Select
+            value={translateTarget}
+            onValueChange={setTranslateTarget}
+            disabled={sending || closing || translating}
+          >
+            <SelectTrigger
+              size="sm"
+              className="compose-translate-trigger"
+              aria-label={t("compose.translateTarget")}
+            >
+              <span>{translationLanguages[translateTarget]}</span>
+            </SelectTrigger>
+            <SelectContent position="popper" align="end">
+              <SelectGroup>
+                {Object.entries(translationLanguages).map(([value, label]) => (
+                  <SelectOption key={value} value={value}>
+                    {label}
+                  </SelectOption>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("compose.translateBody")}
+                disabled={sending || closing || translating || publicPreview}
+                onClick={() => void translateBody()}
+              >
+                {translating ? (
+                  <LoaderCircle className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Languages aria-hidden="true" />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {translateError || t("compose.translateBody")}
+            </TooltipContent>
+          </Tooltip>
+        </div>
       )}
       <Tooltip>
         <TooltipTrigger asChild>

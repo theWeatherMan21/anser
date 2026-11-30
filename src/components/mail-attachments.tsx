@@ -2,9 +2,11 @@ import { t } from "@/lib/i18n";
 import { useEffect, useState } from "react";
 import {
   ArrowDownToLine,
+  ChevronRight,
   FileArchive,
   FileImage,
   FileText,
+  Paperclip,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "./ui/button";
@@ -104,6 +106,8 @@ export function MailAttachments({
   const [pending, setPending] = useState<
     Record<number, "preview" | "download">
   >({});
+  // 附件默认折叠，点标题栏箭头展开，避免长邮件被附件网格挤占首屏。
+  const [open, setOpen] = useState(false);
   async function act(
     index: number,
     name: string,
@@ -131,11 +135,39 @@ export function MailAttachments({
     }
   }
   if (!attachments.length) return null;
+  const total = attachments.reduce((sum, item) => sum + item.size, 0);
   return (
-    <div
-      className="attachment-list"
-      aria-label={t("reader.attachments.messageAttachments")}
-    >
+    <div className="attachment-section">
+      <Button
+        variant="ghost"
+        size="sm"
+        className="attachment-toggle"
+        aria-expanded={open}
+        aria-label={
+          open
+            ? t("reader.attachments.collapseAttachments")
+            : t("reader.attachments.expandAttachments")
+        }
+        onClick={() => setOpen((value) => !value)}
+      >
+        <ChevronRight
+          className={open ? "attachment-chevron is-open" : "attachment-chevron"}
+          size={14}
+          aria-hidden="true"
+        />
+        <Paperclip size={14} aria-hidden="true" />
+        <span>
+          {t("reader.attachments.attachmentSummary", {
+            value0: String(attachments.length),
+            value1: formatSize(total),
+          })}
+        </span>
+      </Button>
+      {open && (
+        <div
+          className="attachment-list"
+          aria-label={t("reader.attachments.messageAttachments")}
+        >
       {attachments.map((attachment) => {
         const extension = /\.[^./\\\s]{1,12}$/.exec(attachment.name);
         const Icon = attachment.mime.startsWith("image/")
@@ -223,6 +255,8 @@ export function MailAttachments({
           </Card>
         );
       })}
+        </div>
+      )}
     </div>
   );
 }

@@ -3061,6 +3061,29 @@ kbd {
 .compose-format-trigger > svg:last-child {
   display: none;
 }
+/* 写信翻译：源语言 → 目标语言 → 一键翻译正文 */
+.compose-translate-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-end: 4px;
+  padding-inline-end: 6px;
+  border-inline-end: 1px solid var(--border);
+}
+.compose-translate-trigger {
+  height: 28px;
+  padding-inline: 6px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+}
+.compose-translate-trigger:hover {
+  background: var(--accent);
+}
+.compose-translate-trigger > svg:last-child {
+  display: none;
+}
 .format-toolbar button[aria-pressed="true"] {
   background: var(--secondary);
   color: var(--foreground);
@@ -3683,13 +3706,37 @@ kbd {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.attachment-section {
+  border-top: 1px solid var(--border);
+  padding: 10px 0 4px;
+}
+.attachment-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 2px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.attachment-toggle:hover {
+  color: var(--foreground);
+  background: var(--muted);
+}
+.attachment-chevron {
+  transition: transform 0.15s ease;
+}
+.attachment-chevron.is-open {
+  transform: rotate(90deg);
+}
 .attachment-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 300px));
   justify-content: start;
   gap: 10px;
-  border-top: 1px solid var(--border);
-  padding: 16px 0 4px;
+  padding: 10px 0 4px;
 }
 .attachment-list .mail-attachment {
   display: flex;
@@ -5134,9 +5181,30 @@ kbd {
 .new-conversation-mail {
   position: absolute;
   right: 20px;
-  bottom: 16px;
+  bottom: 64px;
   box-shadow: var(--floating-pill-shadow);
   z-index: 2;
+}
+/* 右下角常驻：一键跳到对话里最新的那封回复。 */
+.reader-jump-latest {
+  position: absolute;
+  right: 20px;
+  bottom: 16px;
+  z-index: 3;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  box-shadow: var(--floating-pill-shadow);
+  background: var(--card);
+}
+.reader-jump-latest:hover {
+  background: var(--muted);
+}
+.conversation-start-skeleton {
+  width: 64px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--muted);
 }
 .conversation-count {
   margin-left: auto;

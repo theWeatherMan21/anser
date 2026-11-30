@@ -2767,11 +2767,20 @@ pub fn run() {
                 let mut schedule = productivity::SyncSchedule::default();
                 loop {
                     let now = chrono::Utc::now().timestamp();
-                    let interval = store
+                    let mut interval = store
                         .preferences()
                         .unwrap_or_default()
                         .sync_interval_minutes as i64
                         * 60;
+                    // 还有历史邮件没下完（上轮有文件夹到点让出）：不歇，立刻接着收。
+                    if store
+                        .setting("sync-backlog")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| v == "1")
+                    {
+                        interval = 0;
+                    }
                     // A clock gap during sleep triggers an immediate catch-up round.
                     if schedule.due(now, interval) {
                         if let Ok(_guard) = gate.try_lock() {
@@ -2894,6 +2903,7 @@ pub fn run() {
             translation::get_translation_settings,
             translation::save_translation_settings,
             translation::translate_mail_parts,
+            translation::translate_compose_parts,
             translation::test_translation_settings,
             translation::cancel_translation,
             translation::mail_ai::run_mail_ai,
