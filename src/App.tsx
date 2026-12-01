@@ -660,6 +660,30 @@ export default function App({
   useEffect(() => {
     if (data.remoteFolders) setServerFolders(data.remoteFolders);
   }, [data.remoteFolders]);
+  // Opening a folder should show text on the rows you are looking at right
+  // away. The background sweep fills previews from the oldest UID upwards, so
+  // on a big archive the top of the list stays blank for days; ask for the
+  // newest N once per folder visit instead.
+  const previewFilled = useRef("");
+  useEffect(() => {
+    if (!native || demo || !query.accountId) return;
+    if (query.view === "starred") return;
+    // The default "全部邮件" view has no single IMAP folder; warm the inbox,
+    // which is where the newest rows come from.
+    const targetFolder = query.remoteFolder || "INBOX";
+    const key = `${query.accountId}:${targetFolder}`;
+    if (previewFilled.current === key) return;
+    previewFilled.current = key;
+    void call<number>("backfill_folder_previews", {
+      id: query.accountId,
+      folder: targetFolder,
+      limit: 120,
+    })
+      .then((filled) => {
+        if (filled > 0) void refresh();
+      })
+      .catch(() => {});
+  }, [native, demo, query.accountId, query.remoteFolder, query.view]);
   useEffect(() => {
     if (!selected || page !== "mail") setReaderExpanded(false);
   }, [selected, page]);

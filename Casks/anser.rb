@@ -1,7 +1,7 @@
 cask "anser" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.1.54"
+  version "0.1.55"
   sha256 arm:   "0ba545dd2af5d41849b67f693b4b268b33140d253a9bf4fb92a7568d32f04d91",
          intel: "50297b4b49b675e073c6c10a16f8d7fc84f985364a8f4d4fcc723568a4ff62f2"
 

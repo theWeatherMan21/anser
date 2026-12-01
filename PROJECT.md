@@ -14,10 +14,10 @@
 | 源码 | `~/dev/anser`（12-01 18:0x 从 `~/.hermes/cache/scratch/anser-audit/anser` 迁出） |
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
-| 版本 | `0.1.53`（package.json / tauri.conf.json 一致） |
-| 已装 | `/Applications/雁信.app`，mtime 12-01 17:36:42，Info.plist 0.1.53 |
+| 版本 | `0.1.54`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
+| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 19:16:28，Info.plist 0.1.54，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`（messages 131326 行） |
-| 本地提交 | 8 个自有 commit 在 `ed87ed2` 之上，HEAD `336f01b`（wip：进度件/全文件夹同步/预览清洗，未验收） |
+| 本地提交 | 10 个自有 commit 在 `ed87ed2` 之上，HEAD `3c4c209`（0.1.54：预览三处入口 + 进度按轮次 + 总数） |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
@@ -36,7 +36,7 @@
 | R08 | 全量同步：**所有文件夹，不是只有收件箱**，总数要对得上服务器 | 11-30 16:46 / 17:47 / 17:50 / 12-01 10:08 | 🔁 | `ac28c5e` 已接全文件夹 sweep；爹地 12-01 10:08 仍报「邮件没收全」，`336f01b` 继续改。缺「服务器总数 vs 本地数」对照验收 |
 | R09 | 拉取失败自动重试：首次失败后 300ms 冷却，重试 10 次仍失败才通知 | 11-30 16:21 | ✅ | `8392a9d` |
 | R10 | 同步速度提到 Mail 插件水平（稳定 ~5MB/s、峰值 20MB/s），考虑把插件逻辑内置进 App | 12-01 14:41 / 14:44 | ❌ | 未做。插件基准 `mail_style.py` 实测一次取 5 万封 UID+FLAGS 的速度可复现 |
-| R11 | 同步进度条做成 Mail 式：**悬浮覆盖在雁信 logo 上**，显示总数，不许和新邮件按钮贴住 | 12-01 15:19 / 16:17 | 🔁 | `336f01b` 已做 `.sync-overlay` 盖在 logo 上；爹地 17:43 报「会跳来跳去」→ 2s 轮询 + `index/folders` 抖动，未修 |
+| R11 | 同步进度条做成 Mail 式：**悬浮覆盖在雁信 logo 上**，显示总数，不许和新邮件按钮贴住 | 12-01 15:19 / 16:17 / 17:43 | ✅ | 0.1.54：`SyncProgress` 加 `round`，新一輪重建進度條並淡入、兩輪之間延遲 1.6s 才隱藏（不再閃跳）；下方新增「已收 X / 伺服器 Y」。待爹地解鎖後目視確認節奏 |
 | R12 | 能手动触发同步 | 12-01 15:48 | ✅ | 顶栏列表右侧刷新按钮（App.tsx:4274，title「检查邮件」，同步当前文件夹/全部）；账号右键「立即检查收件箱」（App.tsx:3172） |
 | R13 | 读信翻译只翻**当前窗口正在读的那一封**正文（占比最大/点过的那封），不翻整个对话 | 11-30 18:03 | ✅ | conversation-reader 只给 `mail.id === readingId` 挂翻译入口 |
 | R14 | 写信翻译：正文写 A 语言，工具栏选源/目标语言 → 点翻译 → 正文直接换成目标语言，商务礼貌语气 | 11-30 18:03 | ⚠️ | compose-dialog.tsx:156 已实现；爹地 12-01 10:39 报「点击后没反应」，之后待真机复验 |
@@ -48,7 +48,7 @@
 | R20 | 修「点上一封有时候会弹回来」 | 12-01 09:26 | ✅ | `2084056` scrollIntoView + readingId 失配兜底 |
 | R21 | 附件默认折叠，点箭头展开 | 11-30 16:43 | ✅ | `ac28c5e` |
 | R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | ⚠️ | 无专项 commit，需真机确认是否随 R17 定位改造消失 |
-| R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 | 🔁 | 18:33 实测 781 条脏预览，全部集中在账号 aa56ad3f，内容是 raw MIME（`--_0xx_… Content-Type: multipart/related`）。**新脏数据来源已定位**：`store.rs:1850 apply_header_extra` 直接写 `extra.preview` 绕过 `tidy_preview`（已改）；`preview-sanitized-v6` 已置位不再清（已升 v7）；`fix_previews.py` 重取 512 字节解码回写，待修 27646 封 |
+| R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 | ✅ | 0.1.54 三处写入口全部过 `tidy_preview`：`apply_header_extra`、批量回读旧邮件的 `!needs_header` 分支、在线-only（header-only 文件夹）ingest 分支。实测：清理后脏预览计数 0，随后 4 分钟多轮批量收取（500 封/轮）保持 0；`preview-sanitized-v7` 已置位 |
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
 | R26 | 左侧邮箱文件夹可拖动重排 | 11-30 18:41 / 12-01 09:57 复报 | 🔁 | `f3ed215` 实现 + `d92872c` 修排序覆盖；爹地两次报「还是不能拖」，未在真机确认 |

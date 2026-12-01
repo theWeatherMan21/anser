@@ -672,6 +672,34 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             .map_err(err)
     }
 
+    /// Messages in one folder that still have no list preview, newest first.
+    /// The sweep fills previews in UID order, which on a 70k-message folder
+    /// leaves the top of the list blank for days; the UI asks for exactly the
+    /// rows it is about to show instead.
+    pub fn pending_previews(
+        &self,
+        account: &str,
+        folder: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let db = self.db()?;
+        let mut q = db
+            .prepare(
+                "SELECT s.remote_id, s.mail_id
+                 FROM sources s JOIN messages m ON m.id = s.mail_id
+                 WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1
+                   AND coalesce(json_extract(m.data,'$.preview'),'')=''
+                 ORDER BY CAST(substr(s.remote_id, instr(s.remote_id,':')+1) AS INTEGER) DESC
+                 LIMIT ?3",
+            )
+            .map_err(err)?;
+        let rows = q
+            .query_map(params![account, folder, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(err)
+    }
     pub fn set_preview(&self, account: &str, folder: &str, remote: &str, preview: &str) -> Result<()> {
         let preview = Self::tidy_preview(preview);
         if preview.is_empty() {

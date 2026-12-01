@@ -1729,6 +1729,29 @@ async fn sync_remote_folder(
     .map_err(err)?
 }
 #[tauri::command]
+async fn backfill_folder_previews(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: String,
+    folder: String,
+    limit: Option<usize>,
+) -> Result<u32> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = store.account(&id)?;
+        if !account.enabled {
+            return Ok(0);
+        }
+        let filled = network::backfill_previews(&store, &account, &folder, limit.unwrap_or(120))?;
+        if filled > 0 {
+            let _ = app.emit("mail-updated", ());
+        }
+        Ok(filled)
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
 async fn mail_original_format(state: tauri::State<'_, AppState>, id: String) -> Result<String> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2870,6 +2893,7 @@ pub fn run() {
             archive_job_action,
             save_folder_mappings,
             sync_remote_folder,
+            backfill_folder_previews,
             mail_detail,
             mail_metadata,
             mail_conversation,

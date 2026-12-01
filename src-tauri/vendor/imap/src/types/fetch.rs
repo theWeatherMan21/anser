@@ -72,6 +72,20 @@ impl Fetch {
             .next()
     }
 
+    /// Every fetched body part (`BODY[1]`, `BODY[1.1]`, ...) in server order.
+    /// MIME wrappers hide the readable text behind nested parts, so the caller
+    /// walks these instead of trusting `BODY[TEXT]`.
+    pub fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        self.fetch.iter().filter_map(|av| match av {
+            AttributeValue::BodySection {
+                section: Some(_),
+                data: Some(body),
+                ..
+            } => Some(*body),
+            _ => None,
+        })
+    }
+
     /// The bytes that make up the text of this message, included if `BODY[TEXT]`, `RFC822.TEXT`,
     /// or `BODY.PEEK[TEXT]` was included in the `query` argument to `FETCH`. The bytes SHOULD be
     /// interpreted by the client according to the content transfer encoding, body type, and

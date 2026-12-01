@@ -4944,6 +4944,94 @@ fn discover_and_cache_folders<T: std::io::Read + Write>(
 pub fn sync_folder(store: &Store, a: &Account, folder: &str) -> Result<u32> {
     sync_folder_with_updates(store, a, folder, || {})
 }
+
+/// Fill the list previews for the newest messages of one folder *right now*.
+///
+/// The background sweep walks UIDs from the start and is capped per round, so a
+/// 70k-message archive shows blank rows for days. The UI calls this when a
+/// folder is opened (and while scrolling) so the rows on screen get their text
+/// in one round trip. Only empty previews are touched; failures are ignored —
+/// a blank row beats a blocked list.
+pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
+    if a.protocol != "imap" || limit == 0 {
+        return Ok(0);
+    }
+    let pending = store.pending_previews(&a.id, folder, limit)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let secret = crate::auth::credentials(a)?;
+    let mut session = imap_session(a, &secret)?;
+    examine_verified(&mut session, folder)?;
+    let mut filled = 0u32;
+    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in pending.chunks(HEADER_BATCH_SIZE) {
+        let mut by_uid: std::collections::HashMap<u32, Vec<&str>> = std::collections::HashMap::new();
+        for (remote, _) in chunk {
+            if let Some(rest) = remote.rsplit(':').next() {
+                if let Ok(uid) = rest.parse::<u32>() {
+                    by_uid.entry(uid).or_default().push(remote.as_str());
+                }
+            }
+        }
+        if by_uid.is_empty() {
+            continue;
+        }
+        // Two passes: the shallow parts cover flat mail; nested wrappers only
+        // give up their text with a bigger slice on the first nested parts
+        // (4096 is the largest the provider accepts).
+        let passes = [
+            "(UID BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)",
+            "(UID BODY.PEEK[1]<0.4096> BODY.PEEK[1.2]<0.4096> BODY.PEEK[TEXT]<0.4096>)",
+        ];
+        for (index, query) in passes.iter().enumerate() {
+            let uids: Vec<u32> = by_uid
+                .iter()
+                .filter(|(_, remotes)| {
+                    index == 0 || remotes.iter().all(|remote| !done.contains(*remote))
+                })
+                .map(|(uid, _)| *uid)
+                .collect();
+            if uids.is_empty() {
+                continue;
+            }
+            let set = uids
+                .iter()
+                .map(|uid| uid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let Ok(fetches) = session.uid_fetch(set, *query) else {
+                continue;
+            };
+            for fetch in fetches.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let Some(preview) = snippet_of(&fetch).map(|text| Store::tidy_preview(&text))
+                else {
+                    continue;
+                };
+                if preview.is_empty() {
+                    continue;
+                }
+                for remote in by_uid.get(&uid).into_iter().flatten() {
+                    if done.contains(*remote) {
+                        continue;
+                    }
+                    if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
+                        done.insert((*remote).to_string());
+                        filled += 1;
+                    }
+                }
+            }
+        }
+    }
+    best_effort_imap_logout(session);
+    if filled > 0 {
+        let _ = store.log(&format!(
+            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先）"
+        ));
+    }
+    Ok(filled)
+}
 pub fn sync_folder_with_updates(
     store: &Store,
     a: &Account,
@@ -5329,7 +5417,7 @@ pub fn resolve_sync_failure_header_only(
         }
         let response = session
             .run_command_and_read_response(format!(
-                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)"
+                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)"
             ))
             .map_err(err)?;
         let _ = session.logout();
@@ -5402,7 +5490,7 @@ fn fetch_and_ingest_uid(
         let command = if full {
             format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
         } else {
-            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)")
+            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)")
         };
         let response = session
             .run_command_and_read_response(command)
@@ -5738,7 +5826,7 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || !c.is_ascii())
         .count();
-    if plain_ratio * 100 / visible < 85 || text.matches("=?").count() > 2 {
+    if plain_ratio * 100 / visible < 80 || text.matches("=?").count() > 2 {
         return None;
     }
     // A base64 payload is "readable ASCII" by every cheap test. Decode it when
@@ -5754,6 +5842,22 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         }
     }
     snippet_from_plain(&text)
+}
+
+
+/// MIME wrappers hide the readable text behind nested parts, so a bare
+/// `BODY[TEXT]` slice often contains only boundaries. Walk the fetched parts and
+/// fall back to the whole text section.
+fn snippet_of(fetch: &imap::types::Fetch) -> Option<String> {
+    let mut best: Option<String> = None;
+    for part in fetch.parts() {
+        if let Some(text) = snippet_text(part) {
+            if best.as_ref().map_or(true, |current| text.len() > current.len()) {
+                best = Some(text);
+            }
+        }
+    }
+    best.or_else(|| fetch.text().and_then(snippet_text))
 }
 
 /// Strip MIME structure and HTML out of an already decoded body prefix.
@@ -5815,6 +5919,7 @@ fn snippet_from_plain(text: &str) -> Option<String> {
         body
     };
     let mut out = String::new();
+    let mut text = strip_style_blocks(&text);
     let mut in_tag = false;
     for ch in text.chars() {
         match ch {
@@ -5834,12 +5939,62 @@ fn snippet_from_plain(text: &str) -> Option<String> {
             c => out.push(c),
         }
     }
-    let out = out.trim();
+    let out = decode_entities(out.trim());
     if out.is_empty() {
         None
     } else {
         Some(out.chars().take(140).collect())
     }
+}
+
+/// `<style>`/`<script>` bodies are text as far as the tag stripper is
+/// concerned; a stylesheet reads like gibberish in the list row.
+fn strip_style_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    let lower = text.to_lowercase();
+    if !lower.contains("<style") && !lower.contains("<script") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let lower_rest = rest.to_lowercase();
+        let start = lower_rest.find("<style").or_else(|| lower_rest.find("<script"));
+        let Some(start) = start else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let close = tail
+            .to_lowercase()
+            .find("</style>")
+            .map(|at| at + "</style>".len())
+            .or_else(|| {
+                tail.to_lowercase()
+                    .find("</script>")
+                    .map(|at| at + "</script>".len())
+            });
+        match close {
+            Some(end) => rest = &tail[end..],
+            None => break,
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
 }
 
 struct HeaderBatchItem {
@@ -5985,7 +6140,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
         .map(|item| item.uid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)";
+    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)";
     let batch_started = std::time::Instant::now();
     let fetches = session.uid_fetch(set, query).map_err(err)?;
     let fetch_ms = batch_started.elapsed().as_millis() as u64;
@@ -6038,7 +6193,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
                 .any(|flag| matches!(flag, imap::types::Flag::Flagged));
             let attachments = fetch.bodystructure().map(structure_has_attachment);
             let date = fetch.internal_date().map(|date| date.to_rfc3339());
-            let snippet = fetch.text().and_then(snippet_text);
+            let snippet = snippet_of(&fetch);
             let (cc, priority, sender_on_behalf_of) =
                 archive::header_metadata(header).map_err(err)?;
             let remote = match item.stable_remote.clone() {
