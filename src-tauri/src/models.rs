@@ -518,6 +518,17 @@ pub struct ArchiveHealth {
     pub error: String,
 }
 
+/// 一个文件夹的对账结果：服务器上有多少、本机存了多少。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRecon {
+    pub folder: String,
+    pub server: u64,
+    pub local: u64,
+    /// EXAMINE 失败时的原因，此时 server 记为 0 且不参与差值判断。
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteFolder {

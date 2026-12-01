@@ -5160,6 +5160,60 @@ fn apply_previews(
 }
 /// Fill previews for the newest mail of an account regardless of folder — what
 /// the UI asks for after a sync round, because new mail arrives header-only.
+/// 逐文件夹对账：服务器 EXISTS 对比本机存量。
+///
+/// 只读（EXAMINE），不改任何状态。`limit` 控制最多查多少个文件夹，避免在
+/// 有上百个嵌套目录的账号上一次跑十几分钟。
+pub fn folder_reconciliation(
+    store: &Store,
+    a: &Account,
+    limit: usize,
+) -> Result<Vec<crate::models::FolderRecon>> {
+    use crate::models::FolderRecon;
+    if a.protocol != "imap" {
+        return Ok(Vec::new());
+    }
+    let local = store.folder_mail_counts(&a.id)?;
+    if local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secret = crate::auth::credentials(a)?;
+    let mut session = imap_session(a, &secret)?;
+    let mut out = Vec::new();
+    for (folder, count) in local.into_iter().take(limit.max(1)) {
+        let entry = match examine_verified(&mut session, &folder) {
+            Ok(mailbox) => {
+                let server = match mailbox.exists {
+                    n if n > 0 => n as u64,
+                    _ => 0,
+                };
+                FolderRecon {
+                    folder,
+                    server,
+                    local: count as u64,
+                    error: None,
+                }
+            }
+            Err(error) => FolderRecon {
+                folder,
+                server: 0,
+                local: count as u64,
+                error: Some(error.to_string()),
+            },
+        };
+        out.push(entry);
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = session.logout();
+    }));
+    out.sort_by(|left, right| {
+        let dl = left.server.saturating_sub(left.local);
+        let dr = right.server.saturating_sub(right.local);
+        dr.cmp(&dl).then_with(|| left.folder.cmp(&right.folder))
+    });
+    Ok(out)
+}
+
 pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Result<u32> {
     if a.protocol != "imap" || limit == 0 {
         return Ok(0);

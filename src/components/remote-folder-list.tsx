@@ -98,7 +98,7 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     place: "before" | "after";
   } | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
-  const pending = useRef<{ path: string; parent: string; y: number } | null>(
+  const pending = useRef<{ path: string; parent: string; x: number; y: number } | null>(
     null,
   );
   const active = useRef<string | null>(null);
@@ -117,6 +117,7 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     pending.current = {
       path: row.dataset.folderPath ?? "",
       parent: row.dataset.folderParent ?? "",
+      x: event.clientX,
       y: event.clientY,
     };
   };
@@ -126,7 +127,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
       const start = pending.current;
       if (!start) return;
       if (!active.current) {
-        if (Math.abs(event.clientY - start.y) < 4) return;
+        // 4px 阈值要算平面距离：侧栏里横向拖也一样常见，只看 clientY 会让
+        // 「斜着往左拖」一直进不了拖拽态，手感就是拖不动。
+        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
         active.current = start.path;
         setDragPath(start.path);
       }

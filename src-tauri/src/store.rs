@@ -664,6 +664,36 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
 }
 
     /// Mail rows the user can see locally, across every folder and account.
+    /// 一个文件夹在本机存了多少封（只算还在的）。
+    pub fn count_folder_mail(&self, account_id: &str, folder: &str) -> Result<u32> {
+        self.db()?
+            .query_row(
+                "SELECT count(*) FROM sources WHERE account_id = ?1 AND folder = ?2 AND active = 1",
+                rusqlite::params![account_id, folder],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count.max(0) as u32)
+            .map_err(err)
+    }
+
+    /// 每个文件夹的本地存量，一次查完（对账用）。
+    pub fn folder_mail_counts(&self, account_id: &str) -> Result<Vec<(String, u32)>> {
+        let db = self.db()?;
+        let mut query = db
+            .prepare(
+                "SELECT folder, count(*) FROM sources WHERE account_id = ?1 AND active = 1 GROUP BY folder",
+            )
+            .map_err(err)?;
+        let rows = query
+            .query_map([account_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        Ok(rows)
+    }
+
     pub fn count_local_mail(&self) -> Result<u32> {
         self.db()?
             .query_row("SELECT count(*) FROM sources", [], |row| {

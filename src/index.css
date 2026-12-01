@@ -5579,6 +5579,11 @@ body.account-dragging * {
 }
 .remote-folder-row[data-folder-reorder="true"] .folder-item {
   cursor: grab;
+  /* WebKit 会把按住拖动当成文本选择/滚动，pointermove 就断了；关掉默认手势
+     才能拿到整段拖动过程。 */
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
 .remote-folder-tree.is-dragging .folder-item {
   cursor: grabbing;
@@ -10890,4 +10895,62 @@ body.site-body #root {
     scroll-behavior: auto !important;
     transition: none !important;
   }
+}
+
+/* 同步对账面板：等宽数字 + 32px 行高 + 4px 基准间距，照 macOS 存储管理的
+   数字列表来，翻一眼就能看出哪个文件夹还差多少。 */
+.recon-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+  overflow-y: auto;
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.recon-head,
+.recon-row {
+  display: grid;
+  grid-template-columns: 1fr 72px 72px 72px;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  font-size: 12px;
+}
+.recon-head {
+  color: var(--muted-foreground);
+  font-weight: 500;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  background: var(--popover, var(--background));
+}
+.recon-head > span:not(:first-child),
+.recon-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.recon-row {
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+.recon-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--foreground);
+}
+.recon-gap {
+  color: #b45309;
+  font-weight: 600;
+}
+.recon-ok {
+  color: var(--muted-foreground);
+}
+.recon-err {
+  color: var(--destructive, #b91c1c);
+}
+.recon-empty {
+  padding: 24px 0;
+  text-align: center;
+  color: var(--muted-foreground);
+  font-size: 13px;
 }

@@ -395,6 +395,13 @@ export interface ArchiveTierStatus {
   recent: ArchiveTierRecord[];
 }
 
+export interface FolderRecon {
+  folder: string;
+  server: number;
+  local: number;
+  error: string | null;
+}
+
 export interface RemoteFolder {
   accountId: string;
   name: string;

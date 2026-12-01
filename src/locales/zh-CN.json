@@ -2167,5 +2167,16 @@
   "workbench.simulatedWorkReport": "这是一份模拟工作报告。",
   "workbench.workItemsSharedAcross": "日历、表格与看板同步使用该事项。",
   "workbench.workItemsWeek": "本周工作事项",
-  "workbench.workNotes": "工作备注"
+  "workbench.workNotes": "工作备注",
+  "mail.sync.allFolders": "全部文件夹同步",
+  "account.reconcile": "查看同步对账",
+  "account.reconcileTitle": "同步对账 · {value0}",
+  "account.reconcileHint": "服务器上每个文件夹有多少封，本机存了多少。差值是还没收回来的数量。",
+  "account.reconcileLoading": "正在向服务器核对…",
+  "account.reconcileEmpty": "没有可对账的文件夹。",
+  "account.reconcileFolder": "文件夹",
+  "account.reconcileLocal": "本机",
+  "account.reconcileServer": "服务器",
+  "account.reconcileGap": "差额",
+  "account.reconcileUnreachable": "打不开"
 }

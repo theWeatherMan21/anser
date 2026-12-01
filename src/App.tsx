@@ -27,6 +27,7 @@ import {
   TaskPanelExpansionContext,
 } from "./components/task-panel-header";
 import { SettingsLayout } from "./components/settings-layout";
+import type { FolderRecon } from "./lib/types";
 import { EmlViewer } from "./components/eml-viewer";
 import { MailStorageStatus } from "./components/mail-storage-status";
 import {
@@ -140,6 +141,7 @@ import {
   PauseCircle,
   Plus,
   Printer,
+  RefreshCcw,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -396,6 +398,12 @@ export default function App({
     [drafts, setDrafts] = useState<Compose[]>([]),
     [clearingDrafts, setClearingDrafts] = useState(false),
     [syncing, setSyncing] = useState(false),
+    [syncingAll, setSyncingAll] = useState(false),
+    [recon, setRecon] = useState<{
+      account: string;
+      rows: FolderRecon[];
+    } | null>(null),
+    [reconLoading, setReconLoading] = useState(false),
     [syncEmail, setSyncEmail] = useState(""),
     [
       syncProgress,
@@ -1832,6 +1840,40 @@ export default function App({
       setSyncing(false);
     }
   }
+  // 逐文件夹对账：服务器 EXISTS 对比本机存量，只读不改。
+  async function openRecon(account: Account) {
+    if (reconLoading) return;
+    setReconLoading(true);
+    setRecon({ account: account.name, rows: [] });
+    try {
+      const rows = await call<FolderRecon[]>("folder_reconciliation", {
+        id: account.id,
+        limit: 40,
+      });
+      setRecon({ account: account.name, rows });
+    } catch (error) {
+      toast.error(String(error), { duration: 8000 });
+      setRecon(null);
+    } finally {
+      setReconLoading(false);
+    }
+  }
+
+  // 全部文件夹、全部账号一次同步：账号右键里的「立即检查收件箱」只覆盖
+  // INBOX，进度条旁的刷新只覆盖当前视图，缺一个「哪儿都收一遍」的入口。
+  async function syncAll() {
+    if (syncingAll || demo || publicPreview) return;
+    setSyncingAll(true);
+    try {
+      const count = await call<number>("sync_mail");
+      toast.success(t("mail.sync.mailCheckedNewMessages", { value0: count }));
+      await refresh();
+    } catch (error) {
+      toast.error(String(error), { duration: 8000 });
+    } finally {
+      setSyncingAll(false);
+    }
+  }
   async function toggleAccount(account: Account) {
     try {
       await call("account_action", { id: account.id, remove: false });
@@ -3263,6 +3305,12 @@ export default function App({
                                 {t("account.checkNow")}
                               </ContextMenuItem>
                               <ContextMenuItem
+                                disabled={publicPreview || demo || reconLoading}
+                                onSelect={() => void openRecon(a)}
+                              >
+                                {t("account.reconcile")}
+                              </ContextMenuItem>
+                              <ContextMenuItem
                                 disabled={publicPreview || demo}
                                 onSelect={() => void toggleAccount(a)}
                               >
@@ -4355,6 +4403,19 @@ export default function App({
                       <RefreshCw
                         size={16}
                         className={syncing ? "animate-spin" : ""}
+                      />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-busy={syncingAll || undefined}
+                      disabled={syncingAll || !data.accounts.length}
+                      title={t("mail.sync.allFolders")}
+                      onClick={() => void syncAll()}
+                    >
+                      <RefreshCcw
+                        size={16}
+                        className={syncingAll ? "animate-spin" : ""}
                       />
                     </Button>
                   </div>
@@ -5746,6 +5807,60 @@ export default function App({
         onSent={() => void refresh()}
         onQueued={() => setPage("outbox")}
       />
+      <Dialog
+        open={!!recon}
+        onOpenChange={(open) => {
+          if (!open) setRecon(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-[540px]">
+          <DialogHeader>
+            <DialogTitle>
+              {t("account.reconcileTitle", { value0: recon?.account ?? "" })}
+            </DialogTitle>
+            <DialogDescription>{t("account.reconcileHint")}</DialogDescription>
+          </DialogHeader>
+          {reconLoading ? (
+            <div className="recon-empty">{t("account.reconcileLoading")}</div>
+          ) : !recon || recon.rows.length === 0 ? (
+            <div className="recon-empty">{t("account.reconcileEmpty")}</div>
+          ) : (
+            <div className="recon-list">
+              <div className="recon-head">
+                <span>{t("account.reconcileFolder")}</span>
+                <span>{t("account.reconcileLocal")}</span>
+                <span>{t("account.reconcileServer")}</span>
+                <span>{t("account.reconcileGap")}</span>
+              </div>
+              {recon.rows.map((row) => {
+                const gap = row.server - row.local;
+                return (
+                  <div className="recon-row" key={row.folder}>
+                    <span className="recon-folder" title={row.folder}>
+                      {row.folder}
+                    </span>
+                    <span className="recon-num">{row.local.toLocaleString()}</span>
+                    <span className="recon-num">
+                      {row.error ? "—" : row.server.toLocaleString()}
+                    </span>
+                    {row.error ? (
+                      <span className="recon-num recon-err" title={row.error}>
+                        {t("account.reconcileUnreachable")}
+                      </span>
+                    ) : (
+                      <span
+                        className={`recon-num ${gap > 0 ? "recon-gap" : "recon-ok"}`}
+                      >
+                        {gap > 0 ? `+${gap.toLocaleString()}` : "0"}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={moveIds.length > 0}
         onOpenChange={(v) => {

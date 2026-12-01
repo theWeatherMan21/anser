@@ -822,12 +822,16 @@ export function ConversationReader({
         // 后续 revision 变化（同步、刷新）不再动滚动位置。
         if (jumpedThread.current !== selected.mail.id) {
           jumpedThread.current = selected.mail.id;
-          requestAnimationFrame(() => {
-            const newestId = (
-              list.length ? list[list.length - 1] : selected.mail
-            ).id;
-            if (!jumpTo(newestId)) requestAnimationFrame(() => jumpTo(newestId));
-          });
+          const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
+          // 长对话首帧只渲染了前几封，最新那封的节点还不存在，一次 rAF 不够；
+          // 之前只重试一帧，失败后视图就停在「点的那封」上，看起来就是
+          // 「打开的不是最新的那封」。
+          const tryJump = (left: number) => {
+            requestAnimationFrame(() => {
+              if (!jumpTo(newestId) && left > 0) tryJump(left - 1);
+            });
+          };
+          tryJump(20);
         }
         setError("");
         if (
@@ -852,12 +856,12 @@ export function ConversationReader({
     const root = scroll.closest('[data-slot="scroll-area"]')!;
     const changed = () => {
       if (anchoring.current) {
-        const turn = [
-          ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
-        ].find((element) => element.dataset.mailId === selected.mail.id);
+        // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
+        // 点开旧邮件时用被点的那封当锚点，会把视图拉回旧邮件，正是爹地
+        // 复报的「显示的不是最新的那封」。
+        const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
+        const turn = turns[turns.length - 1];
         if (!turn) return;
-        // Start at the selected message's header, even when a long thread's
-        // earlier bodies finish loading later. Never scroll the outer pane.
         scroll.scrollTop +=
           turn.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
         pinned.current = false;

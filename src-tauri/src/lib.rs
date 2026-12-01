@@ -1774,6 +1774,23 @@ async fn backfill_recent_previews(
     .map_err(err)?
 }
 #[tauri::command]
+async fn folder_reconciliation(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    limit: Option<usize>,
+) -> Result<Vec<crate::models::FolderRecon>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = store.account(&id)?;
+        if !account.enabled {
+            return Ok(Vec::new());
+        }
+        network::folder_reconciliation(&store, &account, limit.unwrap_or(40))
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
 async fn mail_original_format(state: tauri::State<'_, AppState>, id: String) -> Result<String> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2917,6 +2934,7 @@ pub fn run() {
             sync_remote_folder,
             backfill_folder_previews,
             backfill_recent_previews,
+            folder_reconciliation,
             mail_detail,
             mail_metadata,
             mail_conversation,

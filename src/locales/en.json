@@ -2167,5 +2167,16 @@
   "workbench.simulatedWorkReport": "This is a simulated work report.",
   "workbench.workItemsSharedAcross": "Work items are shared across the workbench views.",
   "workbench.workItemsWeek": "Work items this week",
-  "workbench.workNotes": "Work notes"
+  "workbench.workNotes": "Work notes",
+  "mail.sync.allFolders": "Sync all folders",
+  "account.reconcile": "Sync reconciliation",
+  "account.reconcileTitle": "Sync reconciliation · {value0}",
+  "account.reconcileHint": "Messages per folder on the server vs stored locally. The gap is mail not yet downloaded.",
+  "account.reconcileLoading": "Checking with the server…",
+  "account.reconcileEmpty": "No folders to reconcile.",
+  "account.reconcileFolder": "Folder",
+  "account.reconcileLocal": "Local",
+  "account.reconcileServer": "Server",
+  "account.reconcileGap": "Gap",
+  "account.reconcileUnreachable": "unavailable"
 }
