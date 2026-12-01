@@ -72,7 +72,10 @@ export interface FolderNode {
 
 // The delimiter belongs to the server. A slash in a NIL-delimited name is
 // literal text; display labels must never be passed back to IMAP SELECT.
-export function remoteFolderTree(folders: RemoteFolder[]): FolderNode[] {
+export function remoteFolderTree(
+  folders: RemoteFolder[],
+  options?: { preserveOrder?: boolean },
+): FolderNode[] {
   const roots: FolderNode[] = [];
   const nodes = new Map<string, FolderNode>();
   for (const folder of folders) {
@@ -145,7 +148,9 @@ export function remoteFolderTree(folders: RemoteFolder[]): FolderNode[] {
     );
     nodes.forEach((n) => sort(n.children));
   };
-  sort(roots);
+  // 用户自己拖过顺序时，保持传进来的顺序（sortFoldersByOrder 已经排好），
+  // 否则默认按角色优先级 + 名称排。
+  if (!options?.preserveOrder) sort(roots);
   return roots;
 }
 

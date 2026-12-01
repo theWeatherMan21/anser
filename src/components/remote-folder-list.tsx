@@ -87,7 +87,10 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     () => sortFoldersByOrder(folders, order),
     [folders, order],
   );
-  const tree = useMemo(() => remoteFolderTree(ordered), [ordered, language]);
+  const tree = useMemo(
+    () => remoteFolderTree(ordered, { preserveOrder: order.length > 0 }),
+    [ordered, language, order.length],
+  );
 
   const [dragPath, setDragPath] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<{

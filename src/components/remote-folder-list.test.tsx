@@ -369,3 +369,36 @@ it("拖动文件夹换位置：松手触发重排，并且不会顺带切换文�
   await act(async () => root.unmount());
   host.remove();
 });
+
+it("给了自定义顺序就按顺序渲染，不被角色优先级和名称排序覆盖", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const folders: RemoteFolder[] = ["INBOX", "Jevon", "Marketing", "Notes"].map(
+    (name) => ({
+      accountId: "a",
+      name,
+      displayName: name === "INBOX" ? "收件箱" : name,
+      delimiter: null,
+      selectable: true,
+      roles: name === "INBOX" ? ["inbox"] : undefined,
+    }),
+  );
+  await act(async () =>
+    root.render(
+      <RemoteFolderList
+        folders={folders}
+        selected=""
+        onSelect={() => {}}
+        order={["INBOX", "Marketing", "Jevon", "Notes"]}
+        onReorder={() => {}}
+      />,
+    ),
+  );
+  expect(
+    [...host.querySelectorAll(".folder-item")].map((b) => b.textContent?.trim()),
+  ).toEqual(["收件箱", "Marketing", "Jevon", "Notes"]);
+  await act(async () => root.unmount());
+  host.remove();
+});
