@@ -1201,8 +1201,17 @@ fn sync_watch_inbox(
     result
 }
 #[tauri::command]
-fn sync_progress() -> network::SyncProgress {
-    network::sync_progress()
+fn sync_progress(state: tauri::State<'_, AppState>) -> network::SyncProgress {
+    let mut progress = network::sync_progress();
+    let store = state.store.clone();
+    progress.server_total = store
+        .setting("server-mail-total")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    progress.local_total = store.count_local_mail().unwrap_or(0);
+    progress
 }
 
 fn sync_scope(

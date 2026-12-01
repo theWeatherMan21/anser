@@ -5861,9 +5861,17 @@ pub struct SyncProgress {
     /// round covers — the same "1 of 2" shape Mail shows.
     pub index: u32,
     pub folders: u32,
+    /// Monotonic sweep counter. The UI restarts its bar only when this grows,
+    /// so the next round never looks like the old one jumping backwards.
+    pub round: u64,
+    /// Messages the server reports for the folders swept so far, and how many
+    /// of them are stored locally — the pair that answers "did it all arrive".
+    pub server_total: u32,
+    pub local_total: u32,
 }
 
 static SYNC_PROGRESS: std::sync::Mutex<Option<SyncProgress>> = std::sync::Mutex::new(None);
+static SYNC_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn sync_progress() -> SyncProgress {
     let mut progress = SYNC_PROGRESS
@@ -5875,17 +5883,29 @@ pub fn sync_progress() -> SyncProgress {
             folder: String::new(),
             index: 0,
             folders: 0,
+            round: 0,
+            server_total: 0,
+            local_total: 0,
         });
     progress
 }
 
 fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
+    use std::sync::atomic::Ordering;
+    let round = if index <= 1 {
+        SYNC_ROUND.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        SYNC_ROUND.load(Ordering::Relaxed).max(1)
+    };
     if let Ok(mut slot) = SYNC_PROGRESS.lock() {
         *slot = Some(SyncProgress {
             active: true,
             folder: folder.to_string(),
             index,
             folders,
+            round,
+            server_total: 0,
+            local_total: 0,
         });
     }
 }
@@ -5985,7 +6005,14 @@ fn sync_header_batch<T: std::io::Read + Write>(
         };
         // Already-stored mail only needs the body snippet, not a second ingest.
         if !item.needs_header {
-            let preview = fetch.text().and_then(snippet_text);
+            // Same rule as every other write path: a raw MIME part must never
+            // land in the list preview (this branch is what refilled 229 dirty
+            // rows right after the one-time cleanup ran).
+            let preview = fetch
+                .text()
+                .and_then(snippet_text)
+                .map(|text| crate::store::Store::tidy_preview(&text))
+                .filter(|text| !text.is_empty());
             if let Some(preview) = preview {
                 if let Some(remote) = item.stable_remote.as_deref() {
                     tx.execute(

@@ -405,7 +405,19 @@ export default function App({
       folder: string;
       index: number;
       folders: number;
-    }>({ active: false, folder: "", index: 0, folders: 0 }),
+      round: number;
+      server_total: number;
+      local_total: number;
+    }>({
+      active: false,
+      folder: "",
+      index: 0,
+      folders: 0,
+      round: 0,
+      server_total: 0,
+      local_total: 0,
+    }),
+    [syncVisible, setSyncVisible] = useState(false),
     [loading, setLoading] = useState(true),
     [demo, setDemo] = useState(isDemo()),
     [moveIds, setMoveIds] = useState<string[]>([]),
@@ -909,6 +921,9 @@ export default function App({
         folder: string;
         index: number;
         folders: number;
+        round: number;
+        server_total: number;
+        local_total: number;
       }>("sync_progress")
         .then((next) => {
           if (live) setSyncProgress(next);
@@ -922,6 +937,16 @@ export default function App({
       clearInterval(timer);
     };
   }, []);
+  // Keep the bar on screen between rounds: hiding it the instant `active`
+  // drops made it flash at every folder boundary.
+  useEffect(() => {
+    if (syncProgress.active) {
+      setSyncVisible(true);
+      return;
+    }
+    const timer = setTimeout(() => setSyncVisible(false), 1600);
+    return () => clearTimeout(timer);
+  }, [syncProgress.active]);
   useEffect(() => {
     if (!native) return;
     let cleanup = () => {};
@@ -2902,8 +2927,13 @@ export default function App({
                   </TooltipTrigger>
                   <TooltipContent>{t("app.alphaPreview")}</TooltipContent>
                 </Tooltip>
-                {syncProgress.active && syncProgress.folders > 0 && (
-                  <div className="sync-overlay" role="status" aria-live="polite">
+                {syncVisible && syncProgress.folders > 0 && (
+                  <div
+                    key={syncProgress.round}
+                    className="sync-overlay"
+                    role="status"
+                    aria-live="polite"
+                  >
                     <div className="sync-overlay-track">
                       <div
                         className="sync-overlay-fill"
@@ -2930,6 +2960,14 @@ export default function App({
                         {syncProgress.index} / {syncProgress.folders}
                       </span>
                     </div>
+                    {syncProgress.server_total > 0 && (
+                      <div className="sync-overlay-totals">
+                        {t("app.syncTotals", {
+                          value0: syncProgress.local_total.toLocaleString(),
+                          value1: syncProgress.server_total.toLocaleString(),
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

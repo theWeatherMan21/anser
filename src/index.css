@@ -522,6 +522,13 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.sync-overlay-totals {
+  margin-top: -4px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: color-mix(in srgb, currentColor 62%, transparent);
+  font-variant-numeric: tabular-nums;
+}
 .primary-nav {
   display: flex;
   flex-direction: column;

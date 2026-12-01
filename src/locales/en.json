@@ -208,6 +208,7 @@
   "app.actions": "Actions for {value0}",
   "app.alphaPreview": "Alpha preview",
   "app.syncingMessages": "Downloading Messages",
+  "app.syncTotals": "{value0} of {value1} on server",
   "app.syncPaused": "Pending",
   "app.anserAppIcon": "Anser app icon",
   "app.attachmentSaved": "Attachment saved",

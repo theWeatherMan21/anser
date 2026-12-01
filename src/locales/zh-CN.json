@@ -208,6 +208,7 @@
   "app.actions": "{value0}的账号操作",
   "app.alphaPreview": "内测预览版",
   "app.syncingMessages": "正在收取邮件",
+  "app.syncTotals": "已收 {value0} / 服务器 {value1}",
   "app.syncPaused": "待收取",
   "app.anserAppIcon": "雁信应用图标",
   "app.attachmentSaved": "附件已保存",

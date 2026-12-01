@@ -846,6 +846,10 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             if !save {
                 mail.body.clear();
             }
+            // Online-only (header-swept) folders skip the branch above, so the
+            // tidy has to run here too: a header snippet can still be a raw
+            // MIME part, and that is what refilled the list previews.
+            mail.preview = Self::tidy_preview(&mail.preview);
             if mail.date.is_empty() {
                 mail.date = mail.server_date.clone();
             }
