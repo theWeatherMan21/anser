@@ -15,9 +15,9 @@
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
 | 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
-| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 20:36:08，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
+| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 22:13:03，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`（messages 131326 行） |
-| 本地提交 | 13 个自有 commit 在 `ed87ed2` 之上，HEAD `6c71b7b`（0.1.55：可视区预览按需补全 + MIME 解析穿透） |
+| 本地提交 | 18 个自有 commit 在 `ed87ed2` 之上，HEAD `3e88e21`（0.1.55：可视区补全 + 新邮件入库补全 + MIME 解析穿透） |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
@@ -52,7 +52,7 @@
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
 | R26 | 左侧邮箱文件夹可拖动重排 | 11-30 18:41 / 12-01 09:57 复报 | 🔁 | `f3ed215` 实现 + `d92872c` 修排序覆盖；爹地两次报「还是不能拖」，未在真机确认 |
-| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ✅ | 0.1.55：进入文件夹即调 `backfill_folder_previews(limit 120)`，可视区优先；后台 sweep 仍按 UID 从头铺，两者互补。App 内自动补全实测 92%，历史回填后达 98% |
+| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ✅ | 0.1.55：进入文件夹即 `backfill_folder_previews(120)`；另有 40 秒轮询 `backfill_recent_previews(60)` 按**入库顺序**补新邮件（按 UID 排序会取错批次，68%→96%）。实测：INBOX 前 100 行 96%、最近入库 100 封 96%、脏预览 0 |
 | R28 | 「全部都修」（指 10:38 那批：预览正文、翻译、同步） | 12-01 10:40 | 🔁 | 见 R08/R14/R23 |
 | R29 | 同步逻辑参考自家 mail 同步插件（local-097a7157…） | 12-01 10:39 / 11:21 | ⚠️ | 已用其批量 FETCH 策略；未做逐项对照 |
 | R30 | **别一直重构/装机重复：改完再构建** | 12-01 16:54 | ✅ | 已执行：本轮只攒改动一次构建一次装机 |
