@@ -632,6 +632,7 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         || lower.contains("content-transfer-")
         || lower.contains("content-type:")
         || lower.contains("multipart")
+        || lower.contains("mime encoded message")
         || lower.contains("boundary=")
         || lower.contains("nextpart")
     {

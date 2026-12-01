@@ -664,26 +664,35 @@ export default function App({
   // away. The background sweep fills previews from the oldest UID upwards, so
   // on a big archive the top of the list stays blank for days; ask for the
   // newest N once per folder visit instead.
-  const previewFilled = useRef("");
+  const previewFilled = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!native || demo || !query.accountId) return;
+    if (!native || demo) return;
     if (query.view === "starred") return;
-    // The default "全部邮件" view has no single IMAP folder; warm the inbox,
-    // which is where the newest rows come from.
-    const targetFolder = query.remoteFolder || "INBOX";
-    const key = `${query.accountId}:${targetFolder}`;
-    if (previewFilled.current === key) return;
-    previewFilled.current = key;
-    void call<number>("backfill_folder_previews", {
-      id: query.accountId,
-      folder: targetFolder,
-      limit: 120,
-    })
-      .then((filled) => {
-        if (filled > 0) void refresh();
-      })
-      .catch(() => {});
-  }, [native, demo, query.accountId, query.remoteFolder, query.view]);
+    const targets = query.accountId
+      ? data.accounts.filter((account) => account.id === query.accountId)
+      : data.accounts.filter((account) => account.enabled);
+    if (!targets.length) return;
+    // The default "全部邮件" view has no single IMAP folder; warm the inbox of
+    // every enabled account, which is where the newest rows come from.
+    const folder = query.remoteFolder || "INBOX";
+    const pending = targets.filter(
+      (account) => !previewFilled.current.has(`${account.id}:${folder}`),
+    );
+    if (!pending.length) return;
+    for (const account of pending)
+      previewFilled.current.add(`${account.id}:${folder}`);
+    void Promise.all(
+      pending.map((account) =>
+        call<number>("backfill_folder_previews", {
+          id: account.id,
+          folder,
+          limit: 120,
+        }).catch(() => 0),
+      ),
+    ).then((counts) => {
+      if (counts.some((count) => count > 0)) void refresh();
+    });
+  }, [native, demo, query.accountId, query.remoteFolder, query.view, data.accounts]);
   useEffect(() => {
     if (!selected || page !== "mail") setReaderExpanded(false);
   }, [selected, page]);

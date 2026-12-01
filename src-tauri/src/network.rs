@@ -4977,12 +4977,13 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
         if by_uid.is_empty() {
             continue;
         }
-        // Two passes: the shallow parts cover flat mail; nested wrappers only
-        // give up their text with a bigger slice on the first nested parts
-        // (4096 is the largest the provider accepts).
+        // Two passes over BODY[TEXT] only: asking for BODY[1] makes the server
+        // reject the whole batch when a message is not multipart, which is why
+        // plain-text mail kept coming back empty. 4096 is the largest slice
+        // this provider accepts.
         let passes = [
-            "(UID BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)",
-            "(UID BODY.PEEK[1]<0.4096> BODY.PEEK[1.2]<0.4096> BODY.PEEK[TEXT]<0.4096>)",
+            "(UID BODY.PEEK[TEXT]<0.512>)",
+            "(UID BODY.PEEK[TEXT]<0.4096>)",
         ];
         for (index, query) in passes.iter().enumerate() {
             let uids: Vec<u32> = by_uid
@@ -5000,37 +5001,63 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
                 .map(|uid| uid.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            let Ok(fetches) = session.uid_fetch(set, *query) else {
-                continue;
-            };
-            for fetch in fetches.iter() {
-                let Some(uid) = fetch.uid else { continue };
-                let Some(preview) = snippet_of(&fetch).map(|text| Store::tidy_preview(&text))
-                else {
-                    continue;
-                };
-                if preview.is_empty() {
-                    continue;
+            // One odd message can make the provider reject the entire FETCH, so
+            // fall back to one request per UID when the batch comes back bad.
+            match session.uid_fetch(&set, *query) {
+                Ok(fetches) => {
+                    apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
                 }
-                for remote in by_uid.get(&uid).into_iter().flatten() {
-                    if done.contains(*remote) {
-                        continue;
-                    }
-                    if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
-                        done.insert((*remote).to_string());
-                        filled += 1;
+                Err(error) => {
+                    store.log(&format!(
+                        "文件夹「{folder}」批量抓取预览失败（{} 封）：{error}；改为逐封重试",
+                        uids.len()
+                    ));
+                    for uid in &uids {
+                        if let Ok(fetches) = session.uid_fetch(uid.to_string(), *query) {
+                            apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
+                        }
                     }
                 }
             }
         }
     }
     best_effort_imap_logout(session);
-    if filled > 0 {
+    let left = pending.len().saturating_sub(filled as usize);
+    if filled > 0 || left > 0 {
         let _ = store.log(&format!(
-            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先）"
+            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），{left} 封取不到正文"
         ));
     }
     Ok(filled)
+}
+
+fn apply_previews(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    by_uid: &std::collections::HashMap<u32, Vec<&str>>,
+    done: &mut std::collections::HashSet<String>,
+    fetches: &imap::types::ZeroCopy<Vec<imap::types::Fetch>>,
+    filled: &mut u32,
+) {
+    for fetch in fetches.iter() {
+        let Some(uid) = fetch.uid else { continue };
+        let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text)) else {
+            continue;
+        };
+        if preview.is_empty() {
+            continue;
+        }
+        for remote in by_uid.get(&uid).into_iter().flatten() {
+            if done.contains(*remote) {
+                continue;
+            }
+            if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
+                done.insert((*remote).to_string());
+                *filled += 1;
+            }
+        }
+    }
 }
 pub fn sync_folder_with_updates(
     store: &Store,
@@ -5773,10 +5800,28 @@ fn decode_base64_slice(text: &str) -> Option<String> {
     if body.len() % 4 == 1 {
         body.pop();
     }
-    while body.len() % 4 != 0 {
-        body.push('=');
+    // A slice cut out of the middle of a message usually ends mid-triplet, and
+    // the strict decoder rejects the whole payload over that last character.
+    // Trim a few bytes at a time until the rest decodes.
+    let mut bytes = None;
+    for trim in 0..4usize {
+        if body.len() < 32 {
+            break;
+        }
+        let mut candidate = body.clone();
+        if trim > 0 {
+            let kept = candidate.len().saturating_sub(trim);
+            candidate.truncate(kept);
+        }
+        while candidate.len() % 4 != 0 {
+            candidate.push('=');
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(candidate) {
+            bytes = Some(decoded);
+            break;
+        }
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    let bytes = bytes?;
     let decoded = String::from_utf8_lossy(&bytes).to_string();
     let visible = decoded.chars().count().max(1);
     let readable = decoded
@@ -5821,27 +5866,31 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         stripped
     };
     let text = body;
-    let visible = text.chars().count().max(1);
-    let plain_ratio = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || !c.is_ascii())
-        .count();
-    if plain_ratio * 100 / visible < 80 || text.matches("=?").count() > 2 {
-        return None;
-    }
-    // A base64 payload is "readable ASCII" by every cheap test. Decode it when
-    // we can; otherwise show nothing instead of a wall of encoded bytes.
-    if visible > 24 {
-        let payload = text
+    let cleaned = snippet_from_plain(text)?;
+    let total = cleaned.chars().count().max(1);
+    // Base64 first: it passes every readability check as plain letters, so the
+    // encoding has to be undone before any ratio gate decides it looks fine.
+    if total > 24 {
+        let payload = cleaned
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
             .count();
-        if payload * 100 / visible > 92 {
-            let decoded = decode_base64_slice(&text)?;
-            return snippet_from_plain(&decoded);
+        if payload * 100 / total > 92 {
+            return match decode_base64_slice(&cleaned) {
+                Some(decoded) => snippet_from_plain(&decoded),
+                None => None,
+            };
         }
     }
-    snippet_from_plain(&text)
+    let good = cleaned
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .count();
+    if good * 100 / total >= 70 {
+        Some(cleaned)
+    } else {
+        None
+    }
 }
 
 
@@ -5849,6 +5898,12 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
 /// `BODY[TEXT]` slice often contains only boundaries. Walk the fetched parts and
 /// fall back to the whole text section.
 fn snippet_of(fetch: &imap::types::Fetch) -> Option<String> {
+    // The plain `BODY[TEXT]` slice is the one the provider formats most
+    // consistently, so try it first; `BODY[1]`/`BODY[1.1]` are mostly wrappers
+    // whose only text is the boundary line and MIME headers.
+    if let Some(text) = fetch.text().and_then(snippet_text) {
+        return Some(text);
+    }
     let mut best: Option<String> = None;
     for part in fetch.parts() {
         if let Some(text) = snippet_text(part) {
@@ -5857,7 +5912,7 @@ fn snippet_of(fetch: &imap::types::Fetch) -> Option<String> {
             }
         }
     }
-    best.or_else(|| fetch.text().and_then(snippet_text))
+    best
 }
 
 /// Strip MIME structure and HTML out of an already decoded body prefix.
@@ -5876,6 +5931,7 @@ fn snippet_from_plain(text: &str) -> Option<String> {
         if line.starts_with("--")
             || line.contains("multi-part message in MIME format")
             || line.contains("multipart message in MIME format")
+            || line.contains("MIME encoded message")
         {
             in_headers = line.starts_with("--");
             continue;
@@ -6350,6 +6406,41 @@ mod remote_tests {
     fn snippet_rejects_a_slice_that_is_only_mime_structure() {
         let raw = b"This is a multi-part message in MIME format.\r\n\r\n------=_001_NextPart_000\r\nContent-Type: text/html; charset=\"utf-8\"\r\n";
         assert!(snippet_text(raw).is_none());
+    }
+
+    #[test]
+    fn snippet_reads_text_out_of_an_html_part_and_drops_stylesheet_text() {
+        // HTML markup is mostly punctuation, which used to fail the plain-ratio
+        // gate and leave the whole list row blank.
+        let raw = b"Content-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n<html><head><style>.ExternalClass{display:block!important}</style></head><body><div>Dear Gary,</div><div>Please find the invoice attached.</div></body></html>";
+        let out = snippet_text(raw).expect("an HTML part must still yield text");
+        assert!(out.contains("Dear Gary"), "{out}");
+        assert!(!out.contains("ExternalClass"), "{out}");
+    }
+
+    #[test]
+    fn snippet_survives_a_nested_multipart_wrapper() {
+        let raw = b"------=_001_NextPart_000\r\nContent-Type: multipart/related;\r\n\tboundary=\"----=_002_NextPart_000\"\r\n\r\n------=_002_NextPart_000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDear Danny please kindly contact the shipper\r\n";
+        let out = snippet_text(raw).expect("nested multipart must reach the text part");
+        assert!(out.contains("Dear Danny"), "{out}");
+    }
+
+    #[test]
+    fn snippet_decodes_html_entities() {
+        let raw = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>SO&nbsp;confirmed &amp; booked</p>";
+        let out = snippet_text(raw).expect("entities must not block extraction");
+        assert!(out.contains("SO confirmed & booked"), "{out}");
+    }
+
+    #[test]
+    fn snippet_decodes_a_base64_text_part_inside_a_multipart_wrapper() {
+        // The shape every Chinese provider sends: a multipart wrapper, then a
+        // base64 text/plain part. Judging the wrapper by "is it readable ASCII"
+        // before decoding hands the user a wall of base64 instead of the body.
+        let raw = b"\r\n------=_001_NextPart_000\r\nContent-Type: multipart/alternative;\r\n\tboundary=\"----=_002_NextPart_000\"\r\n\r\n------=_002_NextPart_000\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gdGVhbSwgdGhlIHNoaXBtZW50IGlzIHJlYWR5IGFuZCBib29rZWQgb24gZGVjaw==";
+        let out = snippet_text(raw).expect("a base64 text part must be decoded");
+        assert!(out.contains("Hello team, the shipment is ready"), "{out}");
+        assert!(!out.contains("SGVsbG8"), "raw base64 leaked into the preview: {out}");
     }
 
     #[test]
@@ -9151,3 +9242,5 @@ mod saving_inventory_tests {
         assert!(validate_existing_remote_folder(&account, &cached, "Projects", "删除").is_err());
     }
 }
+
+
