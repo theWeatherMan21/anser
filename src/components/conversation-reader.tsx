@@ -731,12 +731,18 @@ export function ConversationReader({
   const jumpTo = useCallback(
     (id: string) => {
       const scroll = scrollRef.current;
-      const content = stream.current;
+      const content =
+        stream.current ?? scroll?.querySelector<HTMLElement>(".conversation-stream");
       if (!scroll || !content) return false;
       const turn = [
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
       ].find((element) => element.dataset.mailId === id);
       if (!turn) return false;
+      // 让浏览器自己算该滚谁：ScrollArea 的真实滚动节点不一定是 scrollRef，
+      // 直接改 scrollTop 在个别结构下会「点了没反应」。
+      if (typeof turn.scrollIntoView === "function") {
+        turn.scrollIntoView({ block: "start", inline: "nearest" });
+      }
       scroll.scrollTop +=
         turn.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
       anchoring.current = false;
@@ -749,12 +755,31 @@ export function ConversationReader({
   );
   const step = useCallback(
     (delta: number) => {
-      const index = messages.findIndex((m) => m.id === readingId);
-      const next = index < 0 ? messages.length - 1 : index + delta;
-      const target = messages[Math.min(Math.max(next, 0), messages.length - 1)];
+      // 找不到当前那封（异步刷新、DOM 里还没落位）时按滚动位置重新定位，
+      // 否则 index = -1 会被夹回最新，看上去就是「点了又弹回来」。
+      let index = messages.findIndex((m) => m.id === readingId);
+      if (index < 0) {
+        const scroll = scrollRef.current;
+        const content =
+          stream.current ??
+          scroll?.querySelector<HTMLElement>(".conversation-stream");
+        if (scroll && content) {
+          const top = scroll.getBoundingClientRect().top;
+          const turns = [
+            ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
+          ];
+          const found = turns.findIndex(
+            (turn) => turn.getBoundingClientRect().bottom > top + 4,
+          );
+          if (found >= 0) index = found;
+        }
+      }
+      const base = index < 0 ? messages.length - 1 : index;
+      const next = Math.min(Math.max(base + delta, 0), messages.length - 1);
+      const target = messages[next];
       if (target) jumpTo(target.id);
     },
-    [messages, readingId, jumpTo],
+    [messages, readingId, jumpTo, scrollRef],
   );
   useEffect(() => {
     // 切换邮件：先只留下当前这封，别让上一封的线程在首帧闪一下。
