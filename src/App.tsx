@@ -673,16 +673,18 @@ export default function App({
   useEffect(() => {
     if (!native || demo) return;
     const tick = () => {
-      if (document.hidden) return;
       for (const account of data.accounts.filter((entry) => entry.enabled)) {
         void call<number>("backfill_recent_previews", { id: account.id, limit: 60 }).catch(
           () => {},
         );
       }
     };
-    const timer = setInterval(tick, 45_000);
+    const timer = setInterval(tick, 40_000);
     return () => clearInterval(timer);
-  }, [native, demo, data.accounts]);
+    // Depend on the account count, not the array: `data.accounts` is a fresh
+    // array on every refresh, which rebuilt this effect and reset the timer
+    // before it could ever fire.
+  }, [native, demo, data.accounts.length]);
   useEffect(() => {
     if (!native || demo) return;
     if (query.view === "starred") return;
