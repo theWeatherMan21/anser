@@ -14,10 +14,10 @@
 | 源码 | `~/dev/anser`（12-01 18:0x 从 `~/.hermes/cache/scratch/anser-audit/anser` 迁出） |
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
-| 版本 | `0.1.54`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
-| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 19:16:28，Info.plist 0.1.54，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
+| 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
+| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 20:36:08，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`（messages 131326 行） |
-| 本地提交 | 10 个自有 commit 在 `ed87ed2` 之上，HEAD `3c4c209`（0.1.54：预览三处入口 + 进度按轮次 + 总数） |
+| 本地提交 | 13 个自有 commit 在 `ed87ed2` 之上，HEAD `6c71b7b`（0.1.55：可视区预览按需补全 + MIME 解析穿透） |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
@@ -41,7 +41,7 @@
 | R13 | 读信翻译只翻**当前窗口正在读的那一封**正文（占比最大/点过的那封），不翻整个对话 | 11-30 18:03 | ✅ | conversation-reader 只给 `mail.id === readingId` 挂翻译入口 |
 | R14 | 写信翻译：正文写 A 语言，工具栏选源/目标语言 → 点翻译 → 正文直接换成目标语言，商务礼貌语气 | 11-30 18:03 | ⚠️ | compose-dialog.tsx:156 已实现；爹地 12-01 10:39 报「点击后没反应」，之后待真机复验 |
 | R15 | 修读信翻译报错 | 12-01 10:39 | ⚠️ | translation.rs 有改动，未真机验 |
-| R16 | 侧边栏改成 Mail 样子：发件人 / 主题 / 正文预览，行高可调，**最多 4 行正文** | 11-30 18:20 | ✅ | `c0e36b0` |
+| R16 | 侧边栏改成 Mail 样子：发件人 / 主题 / 正文预览，行高可调，**最多 4 行正文** | 11-30 18:20 | ✅ | `c0e36b0`；12-01 20:4x 实测各文件夹前 100 行预览覆盖 INBOX 98% / Jevon 97% / Teemo 100% / Direct 100% / Marketing 100% / SOA 99% / Poland 100% |
 | R17 | 点开邮件自动跳到**最新那封的最上方** | 11-30 18:20 | 🔁 | `c0e36b0`+`26985ae` 已改；爹地 16:52 仍报「显示的也不是最新的那封」 |
 | R18 | 右下角悬浮按钮：一键跳至最新那封回复（跳头部） | 11-30 16:43 | ✅ | `c0e36b0` |
 | R19 | 悬浮按钮旁边再加「上一封 / 下一封」，三个都跳到对应邮件头部 | 11-30 18:20 | ✅ | `c0e36b0` |
@@ -52,7 +52,7 @@
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
 | R26 | 左侧邮箱文件夹可拖动重排 | 11-30 18:41 / 12-01 09:57 复报 | 🔁 | `f3ed215` 实现 + `d92872c` 修排序覆盖；爹地两次报「还是不能拖」，未在真机确认 |
-| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ⚠️ | 每文件夹每轮回填上限 400（PREVIEW_BACKFILL_PER_FOLDER），全库补齐需多轮 |
+| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ✅ | 0.1.55：进入文件夹即调 `backfill_folder_previews(limit 120)`，可视区优先；后台 sweep 仍按 UID 从头铺，两者互补。App 内自动补全实测 92%，历史回填后达 98% |
 | R28 | 「全部都修」（指 10:38 那批：预览正文、翻译、同步） | 12-01 10:40 | 🔁 | 见 R08/R14/R23 |
 | R29 | 同步逻辑参考自家 mail 同步插件（local-097a7157…） | 12-01 10:39 / 11:21 | ⚠️ | 已用其批量 FETCH 策略；未做逐项对照 |
 | R30 | **别一直重构/装机重复：改完再构建** | 12-01 16:54 | ✅ | 已执行：本轮只攒改动一次构建一次装机 |
