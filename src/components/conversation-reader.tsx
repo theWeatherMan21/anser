@@ -46,6 +46,8 @@ import { MailStorageStatus } from "./mail-storage-status";
 import { SenderIdentity } from "./contact-address";
 import { RecipientAddressSummary } from "./mail-recipients";
 import { call, newDraft } from "../lib/api";
+import { prepareCompose } from "../lib/compose-format";
+import { signatureContent } from "../lib/signatures";
 import {
   displayAddresses,
   parseAddresses,
@@ -53,7 +55,14 @@ import {
 } from "../lib/addresses";
 import { mailTime, replyHeaders } from "../lib/conversations";
 import { senderName } from "../lib/providers";
-import type { Account, Address, Compose, Detail, Mail } from "../lib/types";
+import type {
+  Account,
+  Address,
+  Compose,
+  Detail,
+  Mail,
+  MailSignature,
+} from "../lib/types";
 
 function ParseWarnings({ mail }: { mail: Mail }) {
   if (!mail.parseWarnings?.length) return null;
@@ -432,18 +441,28 @@ function QuickReply({
       true,
       account.email,
     );
-    void call<Compose[]>("list_drafts")
-      .then((list) => {
+    // A quick reply is a real outgoing mail: it must carry the account
+    // signature exactly like the full composer does.
+    const signatureRequest = call<MailSignature>("mail_signature", {
+      accountId: account.id,
+    }).catch(() => null);
+    void Promise.all([call<Compose[]>("list_drafts"), signatureRequest])
+      .then(([list, signature]) => {
         if (!live) return;
         const existing = list.find(
           (d) =>
             d.replyAnchorId === target.mail.id && d.accountId === account.id,
         );
         persisted.current = !!existing;
+        // signatureContent already decides `included` from enabled + content.
+        const signatureField = signature
+          ? signatureContent(account.id, signature)
+          : undefined;
         setDraft(
           existing || {
             ...newDraft(account.id),
             format: "plain",
+            signature: signatureField,
             replyAnchorId: target.mail.id,
             ...replyHeaders(target.mail),
             ...recipients,
@@ -519,7 +538,7 @@ function QuickReply({
     try {
       await savingDraft.current;
       await call("save_draft", { draft });
-      await queueSendWithUndo(draft, onSent);
+      await queueSendWithUndo(prepareCompose(draft), onSent);
       // A new draft ID prevents a subsequent reply reusing a completed send.
       latest.current = null;
       persisted.current = false;

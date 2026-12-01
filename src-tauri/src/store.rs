@@ -212,13 +212,55 @@ impl Store {
         if let Err(error) = s.cleanup_old_compose_files() {
             s.log(&format!("写信附件清理待处理：{error}"))?;
         }
+        if let Err(error) = s.sanitize_previews_once() {
+            s.log(&format!("列表预览清理待处理：{error}"))?;
+        }
         Ok(s)
+    }
+    /// Older builds filled `preview` with MIME structure ("This is a
+    /// multi-part message…", boundary lines) because the snippet was cut from
+    /// the raw body without parsing. Clear those once; the next sweep refills
+    /// them from the same 512-byte slice with the structured parser.
+    fn sanitize_previews_once(&self) -> Result<()> {
+        const KEY: &str = "preview-sanitized-v6";
+        if self.setting(KEY)?.is_some() {
+            return Ok(());
+        }
+        let db = self.db()?;
+        let removed = db
+            .execute(
+                "UPDATE messages SET data=json_set(data,'$.preview','')
+                 WHERE json_extract(data,'$.preview') LIKE '--%'
+                    OR json_extract(data,'$.preview') LIKE '%Content-Transfer-Encod%'
+                    OR json_extract(data,'$.preview') LIKE '%Content-Type:%'
+                    OR json_extract(data,'$.preview') LIKE '%multi-part message%'
+                    OR json_extract(data,'$.preview') LIKE '%NextPart%'
+                    OR json_extract(data,'$.preview') LIKE 'boundary=%'
+                    OR (length(replace(json_extract(data,'$.preview'),' ','')) > 24
+                        AND replace(json_extract(data,'$.preview'),' ','')
+                            NOT GLOB '*[^A-Za-z0-9+/=_-]*')",
+                [],
+            )
+            .map_err(err)?;
+        self.set_setting(KEY, "1")?;
+        if removed > 0 {
+            self.log(&format!("已清理 {removed} 条含 MIME 结构的列表预览，下次收取自动重建"))?;
+        }
+        Ok(())
     }
     // Write transactions use IMMEDIATE so the busy timeout applies before any
     // snapshot is read. DEFERRED read-to-write upgrades can fail with BUSY_SNAPSHOT.
+    // A folder sweep can hold the single WAL writer for several seconds while it
+    // ingests a batch; 10s was short enough that translation, read-cache and
+    // status writes failed with "database is locked" (observed 2026-12-01).
     pub fn db(&self) -> Result<Connection> {
         let c = Connection::open(self.root.join("mail.sqlite3")).map_err(err)?;
-        c.busy_timeout(std::time::Duration::from_secs(10))
+        c.busy_timeout(std::time::Duration::from_secs(60))
+            .map_err(err)?;
+        // WAL + NORMAL: a crash can lose the last commits but never corrupt the
+        // database. Under FULL every batch commit fsyncs, which stretched the
+        // writer's lock window on big folders.
+        c.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         Ok(c)
     }
@@ -566,10 +608,90 @@ impl Store {
         .map_err(err)?;
         Ok(())
     }
+    /// Fill the list-row preview for one message that is already stored.
+/// List previews must never show MIME structure or an encoded payload. Both
+/// the header-only snippet path and the full-body parser can produce one, so
+/// every write to `messages` funnels through here.
+pub(crate) fn tidy_preview(text: &str) -> String {
+    if Self::preview_is_dirty(text) {
+        return String::new();
+    }
+    text.trim().to_string()
+}
+
+/// A stored preview that shows MIME structure or an encoded payload instead of
+/// the message text. Used both when writing and when deciding whether an old
+/// row needs refetching.
+pub(crate) fn preview_is_dirty(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if trimmed.starts_with("--")
+        || lower.contains("content-transfer-")
+        || lower.contains("content-type:")
+        || lower.contains("multipart")
+        || lower.contains("boundary=")
+        || lower.contains("nextpart")
+    {
+        return true;
+    }
+    // Quoted-printable escapes left undecoded.
+    if trimmed.matches("=").count() > 0
+        && trimmed
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b'=' && (w[1] as char).is_ascii_hexdigit() && (w[2] as char).is_ascii_hexdigit())
+    {
+        return true;
+    }
+    let squashed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if squashed.len() > 24 {
+        let payload = squashed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(*c))
+            .count();
+        // Base64 bodies are pure payload; real prose carries spaces and
+        // punctuation once whitespace is stripped it is still mostly letters,
+        // so use a high bar.
+        if payload * 100 / squashed.len() > 96 {
+            return true;
+        }
+    }
+    false
+}
+
+    /// Mail rows the user can see locally, across every folder and account.
+    pub fn count_local_mail(&self) -> Result<u32> {
+        self.db()?
+            .query_row("SELECT count(*) FROM sources", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|count| count.max(0) as u32)
+            .map_err(err)
+    }
+
+    pub fn set_preview(&self, account: &str, folder: &str, remote: &str, preview: &str) -> Result<()> {
+        let preview = Self::tidy_preview(preview);
+        if preview.is_empty() {
+            return Ok(());
+        }
+        self.db()?
+            .execute(
+                "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                params![account, folder, remote, preview],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
     #[cfg(test)]
     pub fn has_source(&self, account: &str, folder: &str, remote: &str) -> Result<bool> {
         self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",params![account,folder,remote],|r|r.get(0)).map_err(err)
     }
+    /// Header-only metadata captured in the same round trip as the header. It is
+    /// applied inside the caller's transaction so a folder sweep issues one write
+    /// transaction per batch instead of one per message per field.
     pub fn ingest(
         &self,
         a: &Account,
@@ -602,28 +724,61 @@ impl Store {
             }
         }
         let a = &a;
-        let (mut mail, _, _) = archive::parse(raw, a, folder)?;
-        if !mail.parse_warnings.is_empty() {
-            self.log(&format!(
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let done = self.ingest_into(&tx, a, folder, remote, raw, read, starred, None)?;
+        tx.commit().map_err(err)?;
+        let mail_id = done.id.clone();
+        if !done.warnings.is_empty() {
+            let _ = self.log(&format!(
                 "文件夹「{folder}」邮件 {remote} 部分内容编码异常；{}：{}",
                 if a.save_locally {
                     "完整原件将保留"
                 } else {
                     "服务器原件未修改"
                 },
-                mail.parse_warnings.join("；")
-            ))?;
+                done.warnings.join("；")
+            ));
         }
+        let (is_new, upgraded) = (done.is_new, done.upgraded);
+        if a.save_locally {
+            if let Err(error) = crate::read_cache::remove_for_mail(self, &mail_id) {
+                let _ = self.log(&format!("完整保存后的阅读缓存清理未完成：{error}"));
+            }
+        }
+        // A deduplicated MIME can acquire its rule source on a later folder scan.
+        if is_new || upgraded {
+            self.apply_rules(&mail_id)?;
+        } else {
+            self.apply_rules_inner(&mail_id, true)?;
+        }
+        Ok(is_new)
+    }
+    /// Write one message into an already-open IMMEDIATE transaction. Shared by
+    /// the single-message path and the folder sweep's batch path so the writer
+    /// lock is taken once per batch instead of two-to-three times per message.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ingest_into(
+        &self,
+        tx: &rusqlite::Connection,
+        a: &Account,
+        folder: &str,
+        remote: &str,
+        raw: &[u8],
+        read: bool,
+        starred: bool,
+        extra: Option<&HeaderExtra>,
+    ) -> Result<Ingested> {
+        let (mut mail, _, _) = archive::parse(raw, a, folder)?;
+        let warnings = mail.parse_warnings.clone();
         let save = a.save_locally;
         let hash = if save {
             archive::store_raw(&self.root, raw)?
         } else {
             archive::digest(raw)
-        }; // durable, complete MIME before DB success or rule execution
-        let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        };
         let existing: Option<String> = tx
             .query_row(
                 "SELECT id FROM messages WHERE account_id=?1 AND hash=?2",
@@ -654,6 +809,7 @@ impl Store {
                 if mail.date.is_empty() {
                     mail.date = mail.server_date.clone();
                 }
+                mail.preview = Self::tidy_preview(&mail.preview);
                 tx.execute(
                     "UPDATE messages SET data=?2,parser_version=?3 WHERE id=?1",
                     params![
@@ -706,19 +862,15 @@ impl Store {
             .map_err(err)?;
         }
         tx.execute("INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES(?1,?2,?3,?4) ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET mail_id=excluded.mail_id,active=1",params![a.id,folder,remote,mail.id]).map_err(err)?;
-        tx.commit().map_err(err)?;
-        if save {
-            if let Err(error) = crate::read_cache::remove_for_mail(self, &mail.id) {
-                let _ = self.log(&format!("完整保存后的阅读缓存清理未完成：{error}"));
-            }
+        if let Some(extra) = extra {
+            apply_header_extra(tx, a, folder, remote, extra)?;
         }
-        // A deduplicated MIME can acquire its rule source on a later folder scan.
-        if is_new || upgraded {
-            self.apply_rules(&mail.id)?;
-        } else {
-            self.apply_rules_inner(&mail.id, true)?;
-        }
-        Ok(is_new)
+        Ok(Ingested {
+            is_new,
+            id: mail.id,
+            upgraded,
+            warnings,
+        })
     }
     pub fn apply_rules(&self, id: &str) -> Result<u32> {
         self.apply_rules_inner(id, false)
@@ -903,38 +1055,38 @@ impl Store {
         remote_ids: &[String],
     ) -> Result<()> {
         let mut db = self.db()?;
+        let remote_ids: HashSet<&str> = remote_ids.iter().map(String::as_str).collect();
+        // Chunked, set-based passes instead of one giant transaction: a 140k
+        // message folder used to hold the single WAL writer for 10-30 seconds
+        // here, and every other writer (translation, read cache, the inbox
+        // UIDVALIDITY query) timed out with "database is locked". Each chunk
+        // commits on its own so the lock window stays under a second.
+        const RECONCILE_CHUNK: usize = 2000;
+        let ids: Vec<&str> = remote_ids.iter().copied().collect();
+        for chunk in ids.chunks(RECONCILE_CHUNK) {
+            let ids_json =
+                serde_json::to_string(chunk).map_err(|error| error.to_string())?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            tx.execute(
+                "UPDATE sources SET active=1 WHERE account_id=?1 AND folder=?2 AND active<>1
+                 AND remote_id IN (SELECT value FROM json_each(?3))",
+                params![account, folder, ids_json],
+            )
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
+        }
+        let ids_json = serde_json::to_string(&remote_ids).map_err(|error| error.to_string())?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        let remote_ids: HashSet<&str> = remote_ids.iter().map(String::as_str).collect();
-        let sources = {
-            let mut query = tx
-                .prepare(
-                    "SELECT rowid,remote_id,active FROM sources WHERE account_id=?1 AND folder=?2",
-                )
-                .map_err(err)?;
-            let rows = query
-                .query_map(params![account, folder], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(err)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
-        };
-        {
-            let mut update = tx
-                .prepare("UPDATE sources SET active=?2 WHERE rowid=?1")
-                .map_err(err)?;
-            for (rowid, id, active) in sources {
-                let present = id.as_deref().is_some_and(|id| remote_ids.contains(id));
-                if active != i64::from(present) {
-                    update.execute(params![rowid, present]).map_err(err)?;
-                }
-            }
-        }
+        tx.execute(
+            "UPDATE sources SET active=0 WHERE account_id=?1 AND folder=?2 AND active<>0
+             AND (remote_id IS NULL OR remote_id NOT IN (SELECT value FROM json_each(?3)))",
+            params![account, folder, ids_json],
+        )
+        .map_err(err)?;
         // Recheck previously unreferenced online mail too. A pending rule or
         // directory operation may have stopped protecting it since the last sync.
         let orphans = {
@@ -1326,6 +1478,7 @@ impl Store {
                         // cannot be re-read locally. Mark them unknown so the next
                         // sync fetches and persists the live header block.
                         mail.header_metadata_known = false;
+                        mail.preview = Self::tidy_preview(&mail.preview);
                         tx.execute(
                             "UPDATE messages SET data=?2,parser_version=?3 WHERE id=?1",
                             params![
@@ -1372,6 +1525,7 @@ impl Store {
                 mail.in_reply_to = parsed.in_reply_to;
                 mail.references = parsed.references;
             }
+            mail.preview = Self::tidy_preview(&mail.preview);
             tx.execute(
                 "UPDATE messages SET data=?2,parser_version=?3 WHERE id=?1",
                 params![
@@ -1662,6 +1816,64 @@ impl Store {
         ))?;
         Ok(count)
     }
+}
+
+pub(crate) struct Ingested {
+    pub is_new: bool,
+    pub id: String,
+    pub upgraded: bool,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) struct HeaderExtra<'a> {
+    pub size: Option<u32>,
+    pub attachments: Option<bool>,
+    pub cc: Option<&'a str>,
+    pub priority: Option<&'a str>,
+    pub sender_on_behalf_of: Option<&'a str>,
+    pub server_date: Option<&'a str>,
+    pub preview: Option<&'a str>,
+}
+
+fn apply_header_extra(
+    tx: &Connection,
+    a: &Account,
+    folder: &str,
+    remote: &str,
+    extra: &HeaderExtra,
+) -> Result<()> {
+    let date = extra.server_date.and_then(|d| {
+        archive::parse_date(d)
+            .or_else(|| chrono::DateTime::parse_from_rfc3339(d).ok().map(|v| v.to_rfc3339()))
+    });
+    tx.execute(
+        "UPDATE messages SET data=json_set(data,
+            '$.size',COALESCE(?4,json_extract(data,'$.size')),
+            '$.hasAttachments',json(CASE COALESCE(?5,json_extract(data,'$.hasAttachments')) WHEN 1 THEN 'true' ELSE 'false' END),
+            '$.attachmentMetadataKnown',json(CASE WHEN ?5 IS NOT NULL OR json_extract(data,'$.attachmentMetadataKnown')=1 THEN 'true' ELSE 'false' END),
+            '$.cc',COALESCE(?6,json_extract(data,'$.cc')),
+            '$.priority',COALESCE(?7,json_extract(data,'$.priority')),
+            '$.senderOnBehalfOf',COALESCE(?8,json_extract(data,'$.senderOnBehalfOf')),
+            '$.headerMetadataKnown',json('true'),
+            '$.serverDate',COALESCE(?9,json_extract(data,'$.serverDate')),
+            '$.date',CASE WHEN json_extract(data,'$.date')='' THEN COALESCE(?9,json_extract(data,'$.date')) ELSE json_extract(data,'$.date') END,
+            '$.preview',COALESCE(NULLIF(?10,''),json_extract(data,'$.preview'))
+         ) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+        params![
+            a.id,
+            folder,
+            remote,
+            extra.size,
+            extra.attachments,
+            extra.cc,
+            extra.priority,
+            extra.sender_on_behalf_of,
+            date,
+            extra.preview
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
 }
 
 pub(crate) fn json_rows<T: serde::de::DeserializeOwned>(

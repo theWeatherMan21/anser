@@ -1092,8 +1092,13 @@ pub async fn translate_compose_parts(
         Err(e) if e.contains("取消") => "已取消",
         Err(_) => "失败",
     };
+    let reason = result
+        .as_ref()
+        .err()
+        .map(|e| format!("；原因：{}", short_error(e)))
+        .unwrap_or_default();
     let _ = state.store.log(&format!(
-        "大模型写信翻译{outcome}：{count} 个文字片段，{characters} 字；{} → {}；耗时 {:.1} 秒",
+        "大模型写信翻译{outcome}：{count} 个文字片段，{characters} 字；{} → {}；耗时 {:.1} 秒{reason}",
         style.source,
         style.target,
         started.elapsed().as_secs_f64()
@@ -1215,6 +1220,14 @@ async fn translate_parts(
         .err()
         .map(|e| format!("；{}", activity_error(e)))
         .unwrap_or_default();
+    // The activity line is also the only place a failure reason survives: keep
+    // the raw message (our own Chinese text, never the model body) after the
+    // category so the next failure can actually be diagnosed from the log.
+    let detail = result
+        .as_ref()
+        .err()
+        .map(|e| format!("；原因：{}", short_error(e)))
+        .unwrap_or_default();
     let merged = result
         .as_ref()
         .ok()
@@ -1226,10 +1239,14 @@ async fn translate_parts(
         String::new()
     };
     let _ = store.log(&format!(
-        "大模型{kind}{outcome}：{count} 个文字片段，{characters} 字；{origin}；耗时 {:.1} 秒{merged}{reason}",
+        "大模型{kind}{outcome}：{count} 个文字片段，{characters} 字；{origin}；耗时 {:.1} 秒{merged}{reason}{detail}",
         started.elapsed().as_secs_f64(),
     ));
     result
+}
+
+fn short_error(error: &str) -> String {
+    error.chars().filter(|c| !c.is_control()).take(180).collect()
 }
 
 fn activity_error(error: &str) -> &'static str {
@@ -1251,6 +1268,8 @@ fn activity_error(error: &str) -> &'static str {
         "接口或模型不存在"
     } else if error.contains("429") {
         "服务限流"
+    } else if error.contains("400") {
+        "请求参数或模型名称被服务端拒绝"
     } else if error.contains("配置") {
         "模型配置未就绪或已变化"
     } else if error.contains("整段译文为空") {

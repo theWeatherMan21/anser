@@ -207,6 +207,8 @@
   "app.aboutAnser": "关于雁信",
   "app.actions": "{value0}的账号操作",
   "app.alphaPreview": "内测预览版",
+  "app.syncingMessages": "正在收取邮件",
+  "app.syncPaused": "待收取",
   "app.anserAppIcon": "雁信应用图标",
   "app.attachmentSaved": "附件已保存",
   "app.backgroundTasks": "后台任务",

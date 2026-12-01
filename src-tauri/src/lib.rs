@@ -1200,6 +1200,11 @@ fn sync_watch_inbox(
     ));
     result
 }
+#[tauri::command]
+fn sync_progress() -> network::SyncProgress {
+    network::sync_progress()
+}
+
 fn sync_scope(
     store: &Store,
     app: &tauri::AppHandle,
@@ -2818,6 +2823,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            sync_progress,
             mail_print::print_mail,
             restart_for_update,
             update_history::update_release_history,

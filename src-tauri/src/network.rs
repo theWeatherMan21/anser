@@ -1071,7 +1071,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
         }
     }
     let mut any_partial = false;
-    for folder in folders {
+    let mut server_mail_total: u32 = 0;
+    let folder_count = folders.len() as u32;
+    for (position, folder) in folders.into_iter().enumerate() {
+        let folder_index = position as u32 + 1;
         if only.is_some_and(|name| name != folder) {
             continue;
         }
@@ -1173,7 +1176,69 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 std::collections::HashSet::new()
             };
             let folder_started = std::time::Instant::now();
+            server_mail_total = server_mail_total.saturating_add(ids.len() as u32);
+            if only.is_none() && server_mail_total > 0 {
+                // Publish the running total: the sidebar can show a whole
+                // mailbox number minutes after startup, not 50 minutes later.
+                let _ = store.set_setting(
+                    "server-mail-total",
+                    &server_mail_total.to_string(),
+                );
+            }
+            // Only the whole-mailbox sweep drives the sidebar bar. The inbox
+            // has its own fast loop; letting it write here made the numbers
+            // jump between rounds every few seconds.
+            if only.is_none() {
+                begin_folder_progress(&folder, folder_index, folder_count);
+            }
             let mut partial = false;
+            // Header-only folders (the 24-万-message archives) are downloaded in
+            // batches; full-save folders keep the verified single-message path.
+            let folder_saves_bodies = store.should_save_folder(&store.account(&a.id)?, &folder)?;
+            let mut header_batch: Vec<HeaderBatchItem> = Vec::new();
+            let mut preview_backfill = 0usize;
+            // A batch fetch must register the same preemption as a single-message
+            // download: an INBOX notification has to be able to cut it short
+            // without publishing a half-written batch.
+            macro_rules! flush_header_batch {
+                () => {{
+                    if !header_batch.is_empty() {
+                        let registration = control
+                            .map(|control| {
+                                folder_gate.interruptible_download(observed_activity, control)
+                            })
+                            .transpose()?;
+                        let result = sync_header_batch(
+                            store,
+                            a,
+                            session,
+                            &folder,
+                            validity,
+                            &header_batch,
+                            &mut count,
+                            updated,
+                            &mut remote_ids,
+                            &mut cached_flags,
+                        );
+                        drop(registration);
+                        header_batch.clear();
+                        match result {
+                            Ok(()) => {}
+                            Err(_) if control.is_some_and(|control| control.stopped()) => {
+                                if account_stopped(store, a) {
+                                    return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                                }
+                                store.log(&format!(
+                                    "{} 新实时通知已到达，中断本批只读下载；未完整数据未保存，下轮继续",
+                                    a.email
+                                ))?;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }};
+            }
             for &uid in &ids {
                 let current = lookup.account(&a.id)?;
                 if !current.enabled || !current.same_connection(a) {
@@ -1214,8 +1279,37 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     if lookup.source_available(&current, &folder, remote)? {
                         let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
                         remote_ids.push(remote.clone());
+                        // Old records saved before previews existed get their
+                        // snippet filled on a later sweep, no re-ingest needed.
+                        if !folder_saves_bodies
+                            && preview_backfill < PREVIEW_BACKFILL_PER_FOLDER
+                            && lookup.preview_missing(&current, &folder, remote)?
+                        {
+                            preview_backfill += 1;
+                            header_batch.push(HeaderBatchItem {
+                                uid,
+                                stable_remote: Some(remote.clone()),
+                                failure_key: failure_key.clone(),
+                                needs_header: false,
+                            });
+                            if header_batch.len() >= HEADER_BATCH_SIZE {
+                                flush_header_batch!();
+                            }
+                        }
                         continue;
                     }
+                }
+                if !folder_saves_bodies {
+                    header_batch.push(HeaderBatchItem {
+                        uid,
+                        stable_remote: stable_remote.clone(),
+                        failure_key: failure_key.clone(),
+                        needs_header: true,
+                    });
+                    if header_batch.len() >= HEADER_BATCH_SIZE {
+                        flush_header_batch!();
+                    }
+                    continue;
                 }
                 active_uid = Some((uid, failure_key.clone()));
                 stage = format!("下载 UID {uid} 的完整邮件");
@@ -1335,6 +1429,9 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 active_uid = None;
                 remote_ids.push(remote);
             }
+            if !header_batch.is_empty() {
+                flush_header_batch!();
+            }
             if only.is_some_and(|name| name.eq_ignore_ascii_case("INBOX")) {
                 let _ = store.log(&format!("{} 收件诊断：新邮件检查已完成，新增 {count} 封，目录阶段 {} 毫秒；继续回读旧邮件状态", a.email, scope_started.elapsed().as_millis()));
             }
@@ -1344,7 +1441,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     .copied()
                     .filter(|uid| prior_cached.contains(uid))
                     .collect::<Vec<_>>();
-                for chunk in cached.chunks(100) {
+                for chunk in cached.chunks(20000) {
                     stage = "回读已读与星标状态".into();
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
@@ -1381,12 +1478,23 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                             .and_then(|s| s.parse::<u32>().ok())
                     })
                     .collect::<Vec<_>>();
-                for chunk in missing.chunks(100) {
+                for chunk in missing.chunks(20000) {
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                     }
                     if should_yield() {
+                        break;
+                    }
+                    // Backfilling dates on a cold 140k mailbox means ~1400 round
+                    // trips, each writing per message. Cap it with the same
+                    // per-folder budget so the WAL writer keeps breathing.
+                    if folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                        let _ = store.set_setting("sync-backlog", "1");
+                        let _ = store.log(&format!(
+                            "{} 文件夹「{folder}」补齐旧邮件日期到点让出，本文件夹下轮接着补",
+                            a.email
+                        ));
                         break;
                     }
                     let set = chunk
@@ -1425,11 +1533,21 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 let _ = store.prune_sync_failures(&a.id, &folder, &ids);
                 store.restore_folder_trust(a, &folder)?;
             }
-            for chunk in cached_flags.chunks(100) {
+            for chunk in cached_flags.chunks(20000) {
                 if account_stopped(store, a) {
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                 }
                 if should_yield() {
+                    break;
+                }
+                // 标志回读也是按块往返：14 万封的文件夹会在连接被服务器掐断前
+                // 一直跑下去，所以和主循环共用同一个时间预算。
+                if folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                    let _ = store.set_setting("sync-backlog", "1");
+                    let _ = store.log(&format!(
+                        "{} 文件夹「{folder}」旧邮件状态回读到点让出，本文件夹下轮接着回读",
+                        a.email
+                    ));
                     break;
                 }
                 if store.merge_remote_flags(a, &folder, chunk)? > 0 {
@@ -1508,10 +1626,28 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             if reason == SYNC_STOPPED_BY_ACCOUNT_CHANGE {
                 return Err(reason);
             }
-            return Err(format!("文件夹「{folder}」{stage}失败：{reason}"));
+            // A dropped socket invalidates every later folder too: stop the
+            // round and let the next one reconnect instead of burning the
+            // remaining folders on a dead connection.
+            if is_transport_failure(&reason) {
+                let _ = store.log(&format!(
+                    "{} 文件夹「{folder}」{stage}失败：{reason}；本轮提前结束，下一轮重连继续",
+                    a.email
+                ));
+                break;
+            }
+            let message = format!("文件夹「{folder}」{stage}失败：{reason}");
+            let _ = store.log(&message);
+            selection_errors.push(message);
+            continue;
         }
         let _ = store.set_setting(&cursor_key, &folder);
     }
+    if only.is_none() && server_mail_total > 0 {
+        // The sidebar wants one number for the whole account, not per folder.
+        let _ = store.set_setting("server-mail-total", &server_mail_total.to_string());
+    }
+    clear_folder_progress();
     if !any_partial && only.is_none() {
         let _ = store.set_setting("sync-backlog", "0");
     }
@@ -3241,7 +3377,7 @@ mod tests {
                         format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 7] Valid\r\n{tag} OK Opened\r\n")
                     } else if line.contains("UID SEARCH") {
                         format!("* SEARCH 12 13\r\n{tag} OK Searched\r\n")
-                    } else if line.contains("UID FETCH 13") {
+                    } else if line.contains("UID FETCH") {
                         let mut raw = b"From: fixture@example.com\r\nSubject: Interrupted literal\r\nMessage-ID: <interrupted@example.com>\r\nX-Fixture: ".to_vec();
                         raw.extend(vec![b'x'; 4096]);
                         raw.extend(b"\r\n\r\nFixture body.\r\n");
@@ -4429,8 +4565,18 @@ fn parse_header_fetch(response: &[u8], uid: u32) -> Result<(&[u8], Option<u32>, 
                     imap_proto::AttributeValue::BodySection {
                         data: Some(raw),
                         index: None,
-                        ..
-                    } => body = Some(raw),
+                        section,
+                    } => {
+                        // Never mistake a requested TEXT snippet for the header.
+                        if matches!(
+                            section,
+                            None | Some(imap_proto::SectionPath::Full(
+                                imap_proto::MessageSection::Header
+                            ))
+                        ) {
+                            body = Some(raw);
+                        }
+                    }
                     imap_proto::AttributeValue::Rfc822Size(v) => size = Some(v),
                     imap_proto::AttributeValue::Flags(flags) => read = flags.contains(&"\\Seen"),
                     _ => {}
@@ -4829,6 +4975,7 @@ pub fn sync_folder_with_updates(
         )
     }))
     .unwrap_or_else(|_| Err("邮件协议库处理响应异常；已下载的本地存档已保留".into()));
+    clear_folder_progress();
     finish_readonly_sync(&mut session, &control, result)
 }
 fn finish_readonly_sync<T: std::io::Read + Write>(
@@ -5182,7 +5329,7 @@ pub fn resolve_sync_failure_header_only(
         }
         let response = session
             .run_command_and_read_response(format!(
-                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])"
+                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)"
             ))
             .map_err(err)?;
         let _ = session.logout();
@@ -5205,6 +5352,9 @@ pub fn resolve_sync_failure_header_only(
         remote_id.to_string()
     };
     store.ingest_with_flags(&online, folder, &source_remote, raw, read, star)?;
+    if let Some(preview) = snippet_from_response(&fetched, uid) {
+        store.set_preview(&a.id, folder, &source_remote, &preview)?;
+    }
     let (cc, priority, sender_on_behalf_of) = archive::header_metadata(raw).map_err(err)?;
     store.set_remote_metadata(
         &a.id,
@@ -5252,7 +5402,7 @@ fn fetch_and_ingest_uid(
         let command = if full {
             format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
         } else {
-            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")
+            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)")
         };
         let response = session
             .run_command_and_read_response(command)
@@ -5289,6 +5439,9 @@ fn fetch_and_ingest_uid(
         remote_id.to_string()
     };
     store.ingest_with_flags(&latest, folder, &source_remote, raw, read, star)?;
+    if let Some(preview) = snippet_from_response(&fetched, uid) {
+        store.set_preview(&a.id, folder, &source_remote, &preview)?;
+    }
     if !full {
         let attachments = header_attachments(&fetched, uid)?;
         let (cc, priority, sender_on_behalf_of) = archive::header_metadata(raw).map_err(err)?;
@@ -5317,7 +5470,7 @@ const AUTO_RETRY_DELAY_MS: u64 = 300;
 /// 失败邮件在这段冷却期内不再阻塞同文件夹的后续邮件与下一批文件夹。
 const FAILED_RETRY_COOLDOWN_MINUTES: i64 = 5;
 /// 整轮收取时单个文件夹的时间预算：到点转向下一个文件夹，避免大文件夹把整轮吃光。
-const FOLDER_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+const FOLDER_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn auto_retry_uid(
     store: &Store,
@@ -5396,10 +5549,9 @@ pub fn retry_sync_failure(
     }
 }
 
-fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
-    use imap_proto::{AttributeValue, BodyStructure, Response};
-    fn contains(body: &BodyStructure<'_>) -> bool {
-        let common = match body {
+fn structure_has_attachment(body: &imap_proto::BodyStructure<'_>) -> bool {
+    use imap_proto::BodyStructure;
+    let common = match body {
             BodyStructure::Basic { common, .. }
             | BodyStructure::Text { common, .. }
             | BodyStructure::Message { common, .. }
@@ -5430,11 +5582,14 @@ fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
             return true;
         }
         match body {
-            BodyStructure::Multipart { bodies, .. } => bodies.iter().any(contains),
+            BodyStructure::Multipart { bodies, .. } => bodies.iter().any(structure_has_attachment),
             BodyStructure::Message { .. } => true,
             _ => false,
         }
-    }
+}
+
+fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
+    use imap_proto::{AttributeValue, Response};
     let mut remaining = response;
     while !remaining.is_empty() {
         let (rest, response) =
@@ -5452,16 +5607,554 @@ fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
                         None
                     }
                 }) {
-                    return Ok(Some(contains(body)));
+                    return Ok(Some(structure_has_attachment(body)));
                 }
             }
         }
     }
     Ok(None)
 }
+
+/// Transport failures kill the whole IMAP session: every later folder on that
+/// socket fails too, so the sweep stops and the next round reconnects.
+fn is_transport_failure(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    [
+        "connection lost",
+        "connection reset",
+        "broken pipe",
+        "not connected",
+        "连接已断开",
+        "连接中断",
+        "连接被重置",
+        "网络",
+        "timed out",
+        "超时",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// One line of readable preview text out of the raw `BODY[TEXT]<0.512>` slice.
+/// Encoded bodies (base64 / quoted-printable) are dropped rather than shown as
+/// garbage: a wrong preview is worse than an empty one.
+/// Minimal quoted-printable decoder for the 512-byte preview slice: `=XX`
+/// escapes and soft line breaks only, which is all a body prefix can contain.
+fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'=' {
+            if i + 2 < raw.len() && raw[i + 1] == b'\r' && raw[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < raw.len() {
+                let hi = (raw[i + 1] as char).to_digit(16);
+                let lo = (raw[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A body part transferred as base64 arrives as a prefix of that payload. The
+/// 512-byte slice is usually a truncated base64 block, so pad and decode what we
+/// can — the first ~370 bytes are always enough for a one-line preview.
+fn decode_base64_slice(text: &str) -> Option<String> {
+    let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if squashed.len() < 32
+        || !squashed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+    {
+        return None;
+    }
+    let mut body = squashed.trim_end_matches('=').to_string();
+    if body.len() % 4 == 1 {
+        body.pop();
+    }
+    while body.len() % 4 != 0 {
+        body.push('=');
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    let decoded = String::from_utf8_lossy(&bytes).to_string();
+    let visible = decoded.chars().count().max(1);
+    let readable = decoded
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || !c.is_ascii())
+        .count();
+    if readable * 100 / visible < 85 {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn snippet_text(raw: &[u8]) -> Option<String> {
+    // The server hands back the raw body prefix, so an encoded part arrives as
+    // `=20`/soft line breaks instead of spaces. Decode first, then judge.
+    let escapes = raw
+        .windows(3)
+        .filter(|w| {
+            w[0] == b'=' && (w[1] as char).is_ascii_hexdigit() && (w[2] as char).is_ascii_hexdigit()
+        })
+        .count();
+    let decoded;
+    let raw: &[u8] = if escapes >= 1 {
+        decoded = decode_quoted_printable(raw);
+        &decoded
+    } else {
+        raw
+    };
+    let text = String::from_utf8_lossy(raw);
+    let visible = text.chars().count().max(1);
+    let plain_ratio = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || !c.is_ascii())
+        .count();
+    if plain_ratio * 100 / visible < 85 || text.matches("=?").count() > 2 {
+        return None;
+    }
+    // A base64 payload is "readable ASCII" by every cheap test. Decode it when
+    // we can; otherwise show nothing instead of a wall of encoded bytes.
+    if visible > 24 {
+        let payload = text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+            .count();
+        if payload * 100 / visible > 92 {
+            let decoded = decode_base64_slice(&text)?;
+            return snippet_from_plain(&decoded);
+        }
+    }
+    snippet_from_plain(&text)
+}
+
+/// Strip MIME structure and HTML out of an already decoded body prefix.
+fn snippet_from_plain(text: &str) -> Option<String> {
+    // A multipart body opens with the boundary line and that part's MIME
+    // headers. Showing "This is a multi-part message in MIME format" as the
+    // list preview is worse than showing nothing, so skip the structure.
+    let mut body = String::new();
+    let mut in_headers = true;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            in_headers = false;
+            continue;
+        }
+        if line.starts_with("--")
+            || line.contains("multi-part message in MIME format")
+            || line.contains("multipart message in MIME format")
+        {
+            in_headers = line.starts_with("--");
+            continue;
+        }
+        // Structural MIME lines show up outside the header block too, e.g. a
+        // wrapped `boundary="..." charset="GB2312"` continuation. They are never
+        // message text, so drop them wherever they appear.
+        let structural = line.starts_with("boundary=")
+            || line.starts_with("charset=")
+            || line.contains("Content-")
+            || line.contains("multipart/")
+            || line.contains("NextPart");
+        if structural {
+            continue;
+        }
+        if in_headers {
+            if let Some((key, _)) = line.split_once(':') {
+                if !key.contains(' ') && key.len() < 40 {
+                    continue;
+                }
+            }
+        }
+        // Long unbroken runs are base64 payload, not prose.
+        if line.len() > 80 && !line.contains(' ') {
+            continue;
+        }
+        body.push_str(line);
+        body.push(' ');
+        if body.chars().count() > 300 {
+            break;
+        }
+    }
+    let text = if body.trim().is_empty() {
+        if text.contains("multi-part message in MIME format")
+            || text.contains("multipart message in MIME format")
+        {
+            return None;
+        }
+        text.to_string()
+    } else {
+        body
+    };
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            _ if in_tag => {}
+            c if c.is_whitespace() => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.chars().take(140).collect())
+    }
+}
+
+struct HeaderBatchItem {
+    uid: u32,
+    stable_remote: Option<String>,
+    failure_key: String,
+    needs_header: bool,
+}
+
+const HEADER_BATCH_SIZE: usize = 500;
+
+/// Live sweep progress for the sidebar bar. Written by the sync loop, read by
+/// the UI through the `sync_progress` command.
+#[derive(Clone, serde::Serialize)]
+pub struct SyncProgress {
+    pub active: bool,
+    pub folder: String,
+    /// 1-based position of the folder being swept, and how many folders the
+    /// round covers — the same "1 of 2" shape Mail shows.
+    pub index: u32,
+    pub folders: u32,
+}
+
+static SYNC_PROGRESS: std::sync::Mutex<Option<SyncProgress>> = std::sync::Mutex::new(None);
+
+pub fn sync_progress() -> SyncProgress {
+    let mut progress = SYNC_PROGRESS
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or(SyncProgress {
+            active: false,
+            folder: String::new(),
+            index: 0,
+            folders: 0,
+        });
+    progress
+}
+
+fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        *slot = Some(SyncProgress {
+            active: true,
+            folder: folder.to_string(),
+            index,
+            folders,
+        });
+    }
+}
+
+fn clear_folder_progress() {
+    // Keep the last numbers: the sidebar keeps showing how much of a folder is
+    // still missing after this round ends.
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        if let Some(state) = slot.as_mut() {
+            state.active = false;
+        }
+    }
+}
+/// Preview backfill is a cosmetic pass; it must never crowd out downloading
+/// mail the user has never seen. Cap it per folder per round.
+const PREVIEW_BACKFILL_PER_FOLDER: usize = 400;
+
+/// Pull the `BODY[TEXT]<0.512>` snippet out of a raw FETCH response. Kept apart
+/// from `parse_header_fetch` on purpose: a missing snippet must never fail the
+/// ingest — an empty preview beats a lost message.
+fn snippet_from_response(response: &[u8], uid: u32) -> Option<String> {
+    use imap_proto::{AttributeValue, MessageSection, Response, SectionPath};
+    let mut remaining = response;
+    while !remaining.is_empty() {
+        let (rest, parsed) = imap_proto::parse_response(remaining).ok()?;
+        remaining = rest;
+        if let Response::Fetch(_, attributes) = parsed {
+            if !attributes
+                .iter()
+                .any(|a| matches!(a, AttributeValue::Uid(v) if *v == uid))
+            {
+                continue;
+            }
+            for attribute in attributes {
+                if let AttributeValue::BodySection {
+                    section: Some(SectionPath::Full(MessageSection::Text)),
+                    data: Some(raw),
+                    ..
+                } = attribute
+                {
+                    return snippet_text(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Header-only folders are fetched in batches: one UID FETCH round trip for 20
+/// messages, and one IMMEDIATE transaction per batch. The previous per-message
+/// path opened 6-8 connections and 2-3 write transactions per mail, which made
+/// every other writer fail with "database is locked" while a sweep ran.
+#[allow(clippy::too_many_arguments)]
+fn sync_header_batch<T: std::io::Read + Write>(
+    store: &Store,
+    account: &Account,
+    session: &mut imap::Session<T>,
+    folder: &str,
+    validity: Option<u32>,
+    batch: &[HeaderBatchItem],
+    count: &mut u32,
+    updated: &impl Fn(),
+    remote_ids: &mut Vec<String>,
+    cached_flags: &mut Vec<(String, bool, bool)>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let current = store.account(&account.id)?;
+    if !current.enabled || !current.same_connection(account) {
+        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+    }
+    let mut current = current;
+    current.save_locally = false;
+    let set = batch
+        .iter()
+        .map(|item| item.uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.512>)";
+    let batch_started = std::time::Instant::now();
+    let fetches = session.uid_fetch(set, query).map_err(err)?;
+    let fetch_ms = batch_started.elapsed().as_millis() as u64;
+    let mut ingest_ms = 0u64;
+    let mut db = store.db()?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let mut warnings = Vec::new();
+    let mut rule_ids = Vec::new();
+    let mut cleared: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, u32, String)> = Vec::new();
+    for fetch in fetches.iter() {
+        let Some(uid) = fetch.uid else { continue };
+        let Some(item) = batch.iter().find(|item| item.uid == uid) else {
+            continue;
+        };
+        // Already-stored mail only needs the body snippet, not a second ingest.
+        if !item.needs_header {
+            let preview = fetch.text().and_then(snippet_text);
+            if let Some(preview) = preview {
+                if let Some(remote) = item.stable_remote.as_deref() {
+                    tx.execute(
+                        "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                        rusqlite::params![account.id, folder, remote, preview],
+                    )
+                    .map_err(err)?;
+                }
+            }
+            continue;
+        }
+        tx.execute_batch("SAVEPOINT per_mail").map_err(err)?;
+        let mail_started = std::time::Instant::now();
+        let outcome = (|| -> Result<Option<(String, String)>> {
+            let header = fetch.header().ok_or("服务器未返回邮件头")?;
+            let read = fetch
+                .flags()
+                .iter()
+                .any(|flag| matches!(flag, imap::types::Flag::Seen));
+            let star = fetch
+                .flags()
+                .iter()
+                .any(|flag| matches!(flag, imap::types::Flag::Flagged));
+            let attachments = fetch.bodystructure().map(structure_has_attachment);
+            let date = fetch.internal_date().map(|date| date.to_rfc3339());
+            let snippet = fetch.text().and_then(snippet_text);
+            let (cc, priority, sender_on_behalf_of) =
+                archive::header_metadata(header).map_err(err)?;
+            let remote = match item.stable_remote.clone() {
+                Some(remote) => remote,
+                None => format!("content:{uid}:{}", archive::digest(header)),
+            };
+            let extra = crate::store::HeaderExtra {
+                size: fetch.size,
+                attachments,
+                cc: Some(&cc),
+                priority: Some(&priority),
+                sender_on_behalf_of: Some(&sender_on_behalf_of),
+                server_date: date.as_deref(),
+                preview: snippet.as_deref(),
+            };
+            let done = store.ingest_into(
+                &tx,
+                &current,
+                folder,
+                &remote,
+                header,
+                read,
+                star,
+                Some(&extra),
+            )?;
+            let id = done.id.clone();
+            for warning in done.warnings {
+                warnings.push(format!("UID {uid}：{warning}"));
+            }
+            if done.is_new {
+                *count += 1;
+                updated();
+            } else if done.upgraded {
+                rule_ids.push(id.clone());
+            }
+            Ok(Some((remote, id)))
+        })();
+        ingest_ms += mail_started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(Some((remote, id))) => {
+                tx.execute_batch("RELEASE per_mail").map_err(err)?;
+                if let Some(validity) = validity {
+                    cached_flags.push((
+                        format!("{validity}:{uid}"),
+                        fetch
+                            .flags()
+                            .iter()
+                            .any(|flag| matches!(flag, imap::types::Flag::Seen)),
+                        fetch
+                            .flags()
+                            .iter()
+                            .any(|flag| matches!(flag, imap::types::Flag::Flagged)),
+                    ));
+                }
+                remote_ids.push(remote);
+                if !rule_ids.contains(&id) {
+                    rule_ids.push(id);
+                }
+                // Never write through a second connection while the batch
+                // transaction holds the WAL writer: that self-locks until the
+                // busy timeout expires (60s) and stalls the whole sweep.
+                cleared.push(item.failure_key.clone());
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO per_mail; RELEASE per_mail")
+                    .map_err(err)?;
+                failed.push((item.failure_key.clone(), uid, error.clone()));
+                warnings.push(format!("UID {uid}：{error}"));
+            }
+            Ok(None) => {
+                tx.execute_batch("RELEASE per_mail").map_err(err)?;
+            }
+        }
+    }
+    tx.commit().map_err(err)?;
+    let total_ms = batch_started.elapsed().as_millis() as u64;
+    let _ = store.log(&format!(
+        "邮件头批量收取完成：{} 封，网络 {}ms，解析写入 {}ms，提交 {}ms",
+        batch.len(),
+        fetch_ms,
+        ingest_ms,
+        total_ms.saturating_sub(fetch_ms + ingest_ms)
+    ));
+    drop(db);
+    // Yield the single WAL writer between batches. Without this gap the inbox
+    // listener and the UI's own writes starve for the whole folder sweep and
+    // fail with "database is locked".
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for key in cleared {
+        let _ = store.clear_sync_failure(&account.id, folder, &key);
+    }
+    for (key, uid, error) in failed {
+        let _ = store.record_sync_failure(
+            &account.id,
+            folder,
+            &key,
+            uid,
+            "下载邮件头",
+            &error,
+            None,
+        );
+    }
+    for warning in warnings {
+        let _ = store.log(&format!("文件夹「{folder}」{warning}"));
+    }
+    for id in rule_ids {
+        if let Err(error) = store.apply_rules(&id) {
+            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod remote_tests {
     use super::*;
+    #[test]
+    fn snippet_decodes_a_base64_body_prefix() {
+        let raw = b"RGVhciBCZXJrZQ0KDQpIb3BlIHRoaXMgZW1haWwgZmluZHMgeW91IHdlbGwuDQoNCkJlc3QgcmVnYXJkcywNCkJlcmtlIERFTUlS";
+        let out = snippet_text(raw).expect("a base64 body prefix must decode");
+        assert!(out.starts_with("Dear Berke"), "{out}");
+    }
+
+    #[test]
+    fn snippet_rejects_a_base64_payload_that_decodes_to_noise() {
+        let raw = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(snippet_text(raw).is_none());
+    }
+
+    #[test]
+    fn snippet_decodes_quoted_printable_before_extracting_text() {
+        let raw = b"This is a multipart message in MIME format.=20=20\r\n\r\nDear,=20=20Please quote 2x20GP=20IZMIT.";
+        assert_eq!(
+            snippet_text(raw).as_deref(),
+            Some("Dear, Please quote 2x20GP IZMIT.")
+        );
+    }
+
+    #[test]
+    fn snippet_drops_a_slice_that_is_only_the_multipart_notice() {
+        let raw = b"This is a multipart message in MIME format.=20=20\r\n\r\n";
+        assert!(snippet_text(raw).is_none());
+    }
+
+    #[test]
+    fn snippet_skips_multipart_structure_and_keeps_the_body_text() {
+        let raw = b"This is a multi-part message in MIME format.\r\n\r\n------=_001_NextPart_000\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\nPlease quote IZMIT for 2x20GP.\r\n";
+        assert_eq!(
+            snippet_text(raw).as_deref(),
+            Some("Please quote IZMIT for 2x20GP.")
+        );
+    }
+
+    #[test]
+    fn snippet_rejects_a_slice_that_is_only_mime_structure() {
+        let raw = b"This is a multi-part message in MIME format.\r\n\r\n------=_001_NextPart_000\r\nContent-Type: text/html; charset=\"utf-8\"\r\n";
+        assert!(snippet_text(raw).is_none());
+    }
+
     #[test]
     fn protocol_panic_returns_an_error_without_poisoning_the_folder_gate() {
         let gate = crate::sync_control::FolderGate::default();

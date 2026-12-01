@@ -397,6 +397,15 @@ export default function App({
     [clearingDrafts, setClearingDrafts] = useState(false),
     [syncing, setSyncing] = useState(false),
     [syncEmail, setSyncEmail] = useState(""),
+    [
+      syncProgress,
+      setSyncProgress,
+    ] = useState<{
+      active: boolean;
+      folder: string;
+      index: number;
+      folders: number;
+    }>({ active: false, folder: "", index: 0, folders: 0 }),
     [loading, setLoading] = useState(true),
     [demo, setDemo] = useState(isDemo()),
     [moveIds, setMoveIds] = useState<string[]>([]),
@@ -890,6 +899,28 @@ export default function App({
     };
     window.addEventListener(mailAiSettingsEvent, open);
     return () => window.removeEventListener(mailAiSettingsEvent, open);
+  }, []);
+  useEffect(() => {
+    if (!native) return;
+    let live = true;
+    const tick = () => {
+      void call<{
+        active: boolean;
+        folder: string;
+        index: number;
+        folders: number;
+      }>("sync_progress")
+        .then((next) => {
+          if (live) setSyncProgress(next);
+        })
+        .catch(() => {});
+    };
+    tick();
+    const timer = setInterval(tick, 2000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
   }, []);
   useEffect(() => {
     if (!native) return;
@@ -2871,6 +2902,36 @@ export default function App({
                   </TooltipTrigger>
                   <TooltipContent>{t("app.alphaPreview")}</TooltipContent>
                 </Tooltip>
+                {syncProgress.active && syncProgress.folders > 0 && (
+                  <div className="sync-overlay" role="status" aria-live="polite">
+                    <div className="sync-overlay-track">
+                      <div
+                        className="sync-overlay-fill"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round(
+                              (syncProgress.index /
+                                Math.max(1, syncProgress.folders)) *
+                                100,
+                            ),
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="sync-overlay-text">
+                      <span
+                        className="sync-overlay-title"
+                        title={syncProgress.folder}
+                      >
+                        {t("app.syncingMessages")}
+                      </span>
+                      <span>
+                        {syncProgress.index} / {syncProgress.folders}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
               <Button
                 className="compose-button"

@@ -25,7 +25,13 @@ pub struct Index {
     pub counts: HashMap<(String, bool), usize>,
 }
 fn chronological(a: &Mail, b: &Mail) -> std::cmp::Ordering {
-    let instant = |mail: &Mail| chrono::DateTime::parse_from_rfc3339(&mail.date).ok();
+    // A missing or malformed Date header must not push a reply to the top of
+    // the thread: the server-side date is the next best evidence.
+    let instant = |mail: &Mail| {
+        chrono::DateTime::parse_from_rfc3339(&mail.date)
+            .ok()
+            .or_else(|| chrono::DateTime::parse_from_rfc3339(&mail.server_date).ok())
+    };
     match (instant(a), instant(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -45,10 +51,20 @@ fn index(links: &[Link]) -> Index {
     let mut parents: Vec<_> = (0..links.len()).collect();
     let mut owners = HashMap::new();
     for (i, link) in links.iter().enumerate() {
+        // A normal reply chain is short. Some system-generated mail carries the
+        // whole mailbox history in References; honouring every token there
+        // merged thousands of unrelated messages into one giant "conversation",
+        // so for those oversized headers only the direct parent counts.
+        let long_references = link.references.len() > 3;
+        let parent_tokens: &[String] = if long_references {
+            link.references.last().map(std::slice::from_ref).unwrap_or(&[])
+        } else {
+            &link.references
+        };
         for token in std::iter::once(&link.message_id)
             .chain(std::iter::once(&link.server_message_id))
             .chain(&link.in_reply_to)
-            .chain(&link.references)
+            .chain(parent_tokens)
             .filter(|t| !t.is_empty())
         {
             // Missing ancestors are still valid shared links. Account IDs form

@@ -715,7 +715,10 @@ export function ComposeDialog({
       });
       setEditorRevision((revision) => revision + 1);
     } catch (error) {
+      // A failed translation used to only set the tooltip text of the toolbar
+      // button, which reads as "nothing happened" when the button is a glyph.
       setTranslateError(String(error));
+      toast.error(String(error));
     } finally {
       setTranslating(false);
     }

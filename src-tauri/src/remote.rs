@@ -13,6 +13,20 @@ impl ReceiveLookup {
     pub fn account(&self, id: &str) -> Result<Account> {
         account_in(&self.db, id)
     }
+    /// True when the local record exists but still has no preview snippet, so a
+    /// header-only sweep can fill it without re-downloading the message.
+    pub fn preview_missing(&self, account: &Account, folder: &str, remote: &str) -> Result<bool> {
+        let data: Option<String> = self
+            .db
+            .prepare_cached("SELECT m.data FROM sources s JOIN messages m ON m.id=s.mail_id AND m.account_id=s.account_id WHERE s.account_id=?1 AND s.folder=?2 AND s.remote_id=?3")
+            .map_err(err)?
+            .query_row(params![account.id, folder, remote], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        Ok(data
+            .and_then(|s| serde_json::from_str::<Mail>(&s).ok())
+            .is_some_and(|m| crate::store::Store::preview_is_dirty(&m.preview) || m.preview.trim().is_empty()))
+    }
     pub fn source_available(&self, account: &Account, folder: &str, remote: &str) -> Result<bool> {
         let save = crate::retention::effective_save(&self.db, account, folder)?;
         let data: Option<String> = self.db.prepare_cached("SELECT m.data FROM sources s JOIN message_listing m ON m.id=s.mail_id AND m.account_id=s.account_id WHERE s.account_id=?1 AND s.folder=?2 AND s.remote_id=?3 AND NOT EXISTS(SELECT 1 FROM folder_health h WHERE h.account_id=s.account_id AND h.folder=s.folder)").map_err(err)?

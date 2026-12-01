@@ -207,6 +207,8 @@
   "app.aboutAnser": "About Anser",
   "app.actions": "Actions for {value0}",
   "app.alphaPreview": "Alpha preview",
+  "app.syncingMessages": "Downloading Messages",
+  "app.syncPaused": "Pending",
   "app.anserAppIcon": "Anser app icon",
   "app.attachmentSaved": "Attachment saved",
   "app.backgroundTasks": "Background tasks",
