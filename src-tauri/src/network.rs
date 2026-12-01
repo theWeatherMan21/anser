@@ -5718,6 +5718,21 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         raw
     };
     let text = String::from_utf8_lossy(raw);
+    // The server hands back the whole MIME part for some messages, headers
+    // included. Judging the payload ratio over the headers made a base64 body
+    // look like prose (76% "letters"), so step past them first.
+    let multipart = text.lines().any(|line| line.trim_start().starts_with("--"));
+    let stripped = text
+        .find("\r\n\r\n")
+        .map(|at| &text[at + 4..])
+        .or_else(|| text.find("\n\n").map(|at| &text[at + 2..]))
+        .unwrap_or(&text);
+    let body = if multipart || stripped.trim().is_empty() {
+        text.as_ref()
+    } else {
+        stripped
+    };
+    let text = body;
     let visible = text.chars().count().max(1);
     let plain_ratio = text
         .chars()

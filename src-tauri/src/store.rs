@@ -222,7 +222,7 @@ impl Store {
     /// the raw body without parsing. Clear those once; the next sweep refills
     /// them from the same 512-byte slice with the structured parser.
     fn sanitize_previews_once(&self) -> Result<()> {
-        const KEY: &str = "preview-sanitized-v6";
+        const KEY: &str = "preview-sanitized-v7";
         if self.setting(KEY)?.is_some() {
             return Ok(());
         }
@@ -1846,6 +1846,9 @@ fn apply_header_extra(
         archive::parse_date(d)
             .or_else(|| chrono::DateTime::parse_from_rfc3339(d).ok().map(|v| v.to_rfc3339()))
     });
+    // Every write to `$.preview` funnels through tidy_preview: a header-only
+    // snippet can still be a raw MIME part, and that must never reach the list.
+    let preview = extra.preview.map(Store::tidy_preview).unwrap_or_default();
     tx.execute(
         "UPDATE messages SET data=json_set(data,
             '$.size',COALESCE(?4,json_extract(data,'$.size')),
@@ -1869,7 +1872,7 @@ fn apply_header_extra(
             extra.priority,
             extra.sender_on_behalf_of,
             date,
-            extra.preview
+            preview
         ],
     )
     .map_err(err)?;
