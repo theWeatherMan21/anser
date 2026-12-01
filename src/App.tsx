@@ -665,6 +665,24 @@ export default function App({
   // on a big archive the top of the list stays blank for days; ask for the
   // newest N once per folder visit instead.
   const previewFilled = useRef<Set<string>>(new Set());
+  const previewRefilledAt = useRef(0);
+  // Mail that arrives while the window is open lands with an empty preview (the
+  // header has no body), and the sync never really goes idle, so a "sync just
+  // finished" trigger never fires. Poll instead: ask for the newest rows of the
+  // whole account on a timer and let the backend skip whatever is already filled.
+  useEffect(() => {
+    if (!native || demo) return;
+    const tick = () => {
+      if (document.hidden) return;
+      for (const account of data.accounts.filter((entry) => entry.enabled)) {
+        void call<number>("backfill_recent_previews", { id: account.id, limit: 60 }).catch(
+          () => {},
+        );
+      }
+    };
+    const timer = setInterval(tick, 45_000);
+    return () => clearInterval(timer);
+  }, [native, demo, data.accounts]);
   useEffect(() => {
     if (!native || demo) return;
     if (query.view === "starred") return;

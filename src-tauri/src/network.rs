@@ -4964,8 +4964,12 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
     let mut session = imap_session(a, &secret)?;
     examine_verified(&mut session, folder)?;
     let mut filled = 0u32;
+    let mut answers = 0u32;
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for chunk in pending.chunks(HEADER_BATCH_SIZE) {
+    // Small batches: a 120-UID FETCH comes back short from this provider and
+    // silently drops the tail of the set, which looked like "these mails have
+    // no text" when it was really "these mails were never sent".
+    for chunk in pending.chunks(25) {
         let mut by_uid: std::collections::HashMap<u32, Vec<&str>> = std::collections::HashMap::new();
         for (remote, _) in chunk {
             if let Some(rest) = remote.rsplit(':').next() {
@@ -5001,31 +5005,114 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
                 .map(|uid| uid.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            // One odd message can make the provider reject the entire FETCH, so
-            // fall back to one request per UID when the batch comes back bad.
-            match session.uid_fetch(&set, *query) {
-                Ok(fetches) => {
-                    apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
+            if let Ok(fetches) = session.uid_fetch(&set, *query) {
+                answers += fetches.len() as u32;
+                apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
+            }
+            // Batched FETCH answers were observed to arrive without the UID
+            // attribute on some messages, and those rows were lost with no
+            // error to show for it. Re-ask one UID at a time for whatever the
+            // batch did not cover: with a single UID in flight the answer needs
+            // no UID to be attributed.
+            for uid in &uids {
+                let remotes: Vec<&str> = by_uid
+                    .get(uid)
+                    .map(|list| list.iter().copied().filter(|r| !done.contains(*r)).collect())
+                    .unwrap_or_default();
+                if remotes.is_empty() {
+                    continue;
                 }
-                Err(error) => {
-                    store.log(&format!(
-                        "文件夹「{folder}」批量抓取预览失败（{} 封）：{error}；改为逐封重试",
-                        uids.len()
-                    ));
-                    for uid in &uids {
-                        if let Ok(fetches) = session.uid_fetch(uid.to_string(), *query) {
-                            apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
+                let Ok(fetches) = session.uid_fetch(uid.to_string(), *query) else {
+                    continue;
+                };
+                answers += fetches.len() as u32;
+                for fetch in fetches.iter() {
+                    if snippet_of(fetch).is_none() && answers < 400 {
+                        let _ = store.log(&format!(
+                            "预览解析失败：uid={:?} 正文切片={:?} 分段数={}",
+                            fetch.uid,
+                            fetch.text().map(|t| t.len()),
+                            fetch.parts().count()
+                        ));
+                    }
+                    let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text))
+                    else {
+                        continue;
+                    };
+                    if preview.is_empty() {
+                        continue;
+                    }
+                    for remote in &remotes {
+                        if done.contains(*remote) {
+                            continue;
+                        }
+                        if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
+                            done.insert((*remote).to_string());
+                            filled += 1;
                         }
                     }
                 }
             }
         }
     }
+    // Final sweep for whatever the batched passes could not cover: one email at
+    // a time with the biggest slice, and any failure is logged by UID instead
+    // of vanishing into a batch answer.
+    let leftovers: Vec<u32> = pending
+        .iter()
+        .filter_map(|(remote, _)| remote.rsplit(':').next().and_then(|uid| uid.parse::<u32>().ok()))
+        .filter(|uid| {
+            pending.iter().any(|(remote, _)| {
+                remote.rsplit(':').next().and_then(|u| u.parse::<u32>().ok()) == Some(*uid)
+                    && !done.contains(remote)
+            })
+        })
+        .collect();
+    for uid in leftovers {
+        let targets: Vec<String> = pending
+            .iter()
+            .filter(|(remote, _)| {
+                remote.rsplit(':').next().and_then(|u| u.parse::<u32>().ok()) == Some(uid)
+                    && !done.contains(remote)
+            })
+            .map(|(remote, _)| remote.clone())
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let Ok(fetches) = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[TEXT]<0.4096>)") else {
+            let _ = store.log(&format!("预览补救：uid {uid} 请求失败"));
+            continue;
+        };
+        let mut wrote = false;
+        for fetch in fetches.iter() {
+            let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text)) else {
+                continue;
+            };
+            if preview.is_empty() {
+                continue;
+            }
+            for remote in &targets {
+                if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
+                    done.insert(remote.clone());
+                    filled += 1;
+                    wrote = true;
+                }
+            }
+        }
+        if !wrote {
+            let _ = store.log(&format!(
+                "预览补救：uid {uid} 正文切片 4096 仍提不出可读文本（{} 封）",
+                targets.len()
+            ));
+        }
+    }
     best_effort_imap_logout(session);
     let left = pending.len().saturating_sub(filled as usize);
     if filled > 0 || left > 0 {
         let _ = store.log(&format!(
-            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），{left} 封取不到正文"
+            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），请求 {} 封／服务端应答 {answers} 条，{left} 封取不到正文",
+            pending.len()
         ));
     }
     Ok(filled)
@@ -5059,6 +5146,35 @@ fn apply_previews(
         }
     }
 }
+/// Fill previews for the newest mail of an account regardless of folder — what
+/// the UI asks for after a sync round, because new mail arrives header-only.
+pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Result<u32> {
+    if a.protocol != "imap" || limit == 0 {
+        return Ok(0);
+    }
+    let rows = store.pending_recent_previews(&a.id, limit)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut per_folder: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (folder, _) in &rows {
+        *per_folder.entry(folder.clone()).or_default() += 1;
+    }
+    let mut filled = 0u32;
+    for (folder, count) in per_folder {
+        match backfill_previews(store, a, &folder, count) {
+            Ok(done) => filled += done,
+            Err(error) => {
+                let _ = store.log(&format!("文件夹「{folder}」新邮件预览补全失败：{error}"));
+            }
+        }
+    }
+    if filled > 0 {
+        let _ = store.log(&format!("新邮件预览补全 {filled} 条"));
+    }
+    Ok(filled)
+}
+
 pub fn sync_folder_with_updates(
     store: &Store,
     a: &Account,
@@ -5823,12 +5939,12 @@ fn decode_base64_slice(text: &str) -> Option<String> {
     }
     let bytes = bytes?;
     let decoded = String::from_utf8_lossy(&bytes).to_string();
+    // Judge garbage by replacement characters, not by "how much of this is
+    // letters": an HTML body is mostly markup punctuation and used to fail the
+    // letter ratio even though it decodes perfectly.
     let visible = decoded.chars().count().max(1);
-    let readable = decoded
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || !c.is_ascii())
-        .count();
-    if readable * 100 / visible < 85 {
+    let broken = decoded.matches('\u{FFFD}').count();
+    if broken * 100 / visible > 20 {
         return None;
     }
     Some(decoded)
@@ -5866,31 +5982,40 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         stripped
     };
     let text = body;
-    let cleaned = snippet_from_plain(text)?;
-    let total = cleaned.chars().count().max(1);
-    // Base64 first: it passes every readability check as plain letters, so the
-    // encoding has to be undone before any ratio gate decides it looks fine.
+    // Base64 has to be judged on the whole body, not on the finished one-line
+    // preview: cutting to 140 characters first decoded nothing but the
+    // stylesheet preamble at the head of the part.
+    let collected = collect_body(text, 4000);
+    let total = collected.chars().count().max(1);
     if total > 24 {
-        let payload = cleaned
+        let payload = collected
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
             .count();
         if payload * 100 / total > 92 {
-            return match decode_base64_slice(&cleaned) {
-                Some(decoded) => snippet_from_plain(&decoded),
+            return match decode_base64_slice(&collected) {
+                Some(decoded) => render_preview(&decoded).filter(|preview| readable(preview)),
                 None => None,
             };
         }
     }
-    let good = cleaned
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .count();
-    if good * 100 / total >= 70 {
+    let cleaned = render_preview(&collect_body(text, 1200))?;
+    if readable(&cleaned) {
         Some(cleaned)
     } else {
         None
     }
+}
+
+/// Cheap "is this prose" gate: decoded binaries and stray control bytes fall
+/// out here instead of reaching the list.
+fn readable(text: &str) -> bool {
+    let len = text.chars().count().max(1);
+    let good = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .count();
+    good * 100 / len >= 70
 }
 
 
@@ -5917,9 +6042,13 @@ fn snippet_of(fetch: &imap::types::Fetch) -> Option<String> {
 
 /// Strip MIME structure and HTML out of an already decoded body prefix.
 fn snippet_from_plain(text: &str) -> Option<String> {
-    // A multipart body opens with the boundary line and that part's MIME
-    // headers. Showing "This is a multi-part message in MIME format" as the
-    // list preview is worse than showing nothing, so skip the structure.
+    render_preview(&collect_body(text, 1200))
+}
+
+/// Walk the MIME structure and return the body text, headers and boundaries
+/// removed. `cap` is how much to collect: prose needs a sentence or two, but a
+/// base64 part needs a long run before it decodes into anything readable.
+fn collect_body(text: &str, cap: usize) -> String {
     let mut body = String::new();
     let mut in_headers = true;
     for line in text.lines() {
@@ -5960,22 +6089,24 @@ fn snippet_from_plain(text: &str) -> Option<String> {
         }
         body.push_str(line);
         body.push(' ');
-        if body.chars().count() > 300 {
+        if body.chars().count() > cap {
             break;
         }
     }
-    let text = if body.trim().is_empty() {
+    if body.trim().is_empty() {
         if text.contains("multi-part message in MIME format")
             || text.contains("multipart message in MIME format")
         {
-            return None;
+            return String::new();
         }
-        text.to_string()
-    } else {
-        body
-    };
+        return text.to_string();
+    }
+    body
+}
+
+fn render_preview(text: &str) -> Option<String> {
     let mut out = String::new();
-    let mut text = strip_style_blocks(&text);
+    let mut text = strip_style_blocks(text);
     let mut in_tag = false;
     for ch in text.chars() {
         match ch {
@@ -5995,7 +6126,14 @@ fn snippet_from_plain(text: &str) -> Option<String> {
             c => out.push(c),
         }
     }
-    let out = decode_entities(out.trim());
+    text = std::borrow::Cow::Owned(out);
+    let out = decode_entities(text.trim());
+    // A prefix that lands inside a stylesheet decodes to CSS rules and no
+    // message text; showing `table.x {margin-bottom: 10px}` is worse than a
+    // blank row, so refuse it and let the caller try a bigger slice.
+    if out.contains('{') && out.matches('}').count() < out.matches('{').count() {
+        return None;
+    }
     if out.is_empty() {
         None
     } else {
@@ -6032,7 +6170,19 @@ fn strip_style_blocks(text: &str) -> std::borrow::Cow<'_, str> {
             });
         match close {
             Some(end) => rest = &tail[end..],
-            None => break,
+            None => {
+                // A body prefix cut mid-`<style>` has no closing tag. Skip to
+                // the last CSS rule brace so the message text after the
+                // stylesheet survives, instead of showing the stylesheet.
+                if let Some(gt) = tail.find('>') {
+                    let after_tag = &tail[gt + 1..];
+                    match after_tag.rfind('}') {
+                        Some(brace) => out.push_str(&after_tag[brace + 1..]),
+                        None => out.push_str(after_tag),
+                    }
+                }
+                break;
+            }
         }
     }
     std::borrow::Cow::Owned(out)
@@ -9242,5 +9392,6 @@ mod saving_inventory_tests {
         assert!(validate_existing_remote_folder(&account, &cached, "Projects", "删除").is_err());
     }
 }
+
 
 

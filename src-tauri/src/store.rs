@@ -701,6 +701,32 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             .map_err(err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(err)
     }
+    /// Newest rows still missing a preview, across every folder of an account.
+    /// Mail that arrives while the window is open lands header-only, so the list
+    /// stays blank until something asks for its body.
+    pub fn pending_recent_previews(
+        &self,
+        account: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let db = self.db()?;
+        let mut q = db
+            .prepare(
+                "SELECT s.folder, s.remote_id
+                 FROM sources s JOIN messages m ON m.id = s.mail_id
+                 WHERE s.account_id=?1 AND s.active=1
+                   AND coalesce(json_extract(m.data,'$.preview'),'')=''
+                 ORDER BY m.rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(err)?;
+        let rows = q
+            .query_map(params![account, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(err)
+    }
     pub fn set_preview(&self, account: &str, folder: &str, remote: &str, preview: &str) -> Result<()> {
         let preview = Self::tidy_preview(preview);
         if preview.is_empty() {
