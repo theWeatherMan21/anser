@@ -4957,7 +4957,19 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
         return Ok(0);
     }
     let pending = store.pending_previews(&a.id, folder, limit)?;
-    if pending.is_empty() {
+    backfill_rows(store, a, folder, pending)
+}
+
+/// Same work as `backfill_previews`, but for an explicit list of rows. Newly
+/// ingested mail has to be filled by *arrival order*, and re-deriving the list
+/// from the folder (which sorts by UID) picked the wrong messages entirely.
+fn backfill_rows(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    pending: Vec<(String, String)>,
+) -> Result<u32> {
+    if a.protocol != "imap" || pending.is_empty() {
         return Ok(0);
     }
     let secret = crate::auth::credentials(a)?;
@@ -5156,13 +5168,17 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
     if rows.is_empty() {
         return Ok(0);
     }
-    let mut per_folder: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (folder, _) in &rows {
-        *per_folder.entry(folder.clone()).or_default() += 1;
+    let mut per_folder: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    for (folder, remote) in rows {
+        per_folder
+            .entry(folder)
+            .or_default()
+            .push((remote, String::new()));
     }
     let mut filled = 0u32;
-    for (folder, count) in per_folder {
-        match backfill_previews(store, a, &folder, count) {
+    for (folder, batch) in per_folder {
+        match backfill_rows(store, a, &folder, batch) {
             Ok(done) => filled += done,
             Err(error) => {
                 let _ = store.log(&format!("文件夹「{folder}」新邮件预览补全失败：{error}"));
@@ -6346,7 +6362,10 @@ fn sync_header_batch<T: std::io::Read + Write>(
         .map(|item| item.uid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)";
+    // 4096 rather than 512 for the body slice: mail whose body opens with a
+    // base64-encoded stylesheet needs the longer run before the message text
+    // starts, and at 512 those mails landed with an empty list preview.
+    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.4096>)";
     let batch_started = std::time::Instant::now();
     let fetches = session.uid_fetch(set, query).map_err(err)?;
     let fetch_ms = batch_started.elapsed().as_millis() as u64;
@@ -9392,6 +9411,7 @@ mod saving_inventory_tests {
         assert!(validate_existing_remote_folder(&account, &cached, "Projects", "删除").is_err());
     }
 }
+
 
 
 
