@@ -708,6 +708,9 @@ export function ConversationReader({
   const pinned = useRef(true);
   const newest = useRef("");
   const anchoring = useRef(true);
+  // 已经为哪个对话做过「打开即定位到最新那封」：只做一次，
+  // 否则同步/刷新把 revision 抬高时会重新把视图拉回最新，看起来像"弹回来"。
+  const jumpedThread = useRef("");
   const automaticScrollTop = useRef(0);
   const loaded = useCallback(
     (detail: Detail) =>
@@ -761,6 +764,7 @@ export function ConversationReader({
     setReadingId(selected.mail.id);
     anchoring.current = true;
     pinned.current = true;
+    jumpedThread.current = "";
   }, [selected.mail.id]);
   useEffect(() => {
     let live = true;
@@ -770,11 +774,17 @@ export function ConversationReader({
         if (!live) return;
         setMessages(list.length ? list : [selected.mail]);
         setLoadedThread(selected.mail.id);
-        // 打开邮件就停在最新那封的最上方（等这一帧的 turn 落位后再对齐）。
-        requestAnimationFrame(() => {
-          const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
-          if (!jumpTo(newestId)) requestAnimationFrame(() => jumpTo(newestId));
-        });
+        // 打开邮件停在最新那封的最上方，只在真正打开这个对话时做一次；
+        // 后续 revision 变化（同步、刷新）不再动滚动位置。
+        if (jumpedThread.current !== selected.mail.id) {
+          jumpedThread.current = selected.mail.id;
+          requestAnimationFrame(() => {
+            const newestId = (
+              list.length ? list[list.length - 1] : selected.mail
+            ).id;
+            if (!jumpTo(newestId)) requestAnimationFrame(() => jumpTo(newestId));
+          });
+        }
         setError("");
         if (
           newest.current &&
