@@ -1479,31 +1479,83 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
                     |row| row.get(0),
                 ).map_err(err)?;
             let folders = crate::local_folders::merged_names(db)?;
-            let mut counts = db.prepare(&format!("WITH unread_sources AS (
-                    SELECT s.account_id,s.folder,s.mail_id FROM trusted_sources s
+            // 侧栏文件夹未读。以前是一条带 substr + json_extract + COUNT(DISTINCT)
+            // 的大 SQL，每行都在算前缀匹配，26 万行要跑 6 秒，而它在每次列表/
+            // 搜索的返回路径上。现在 SQL 只扫明细，父子归并在 Rust 里做集合
+            // 去重——内存操作，几毫秒。
+            let mut rows = db
+                .prepare(&format!(
+                    "SELECT s.account_id,s.folder,s.mail_id FROM trusted_sources s
                     JOIN search_documents d ON d.mail_id=s.mail_id AND d.account_id=s.account_id
                     JOIN message_listing listing ON listing.id=s.mail_id
-                    WHERE s.active=1 AND d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})
-                ) SELECT f.account_id,f.name,
-                    COUNT(DISTINCT CASE WHEN u.folder=f.name THEN u.mail_id END),
-                    COUNT(DISTINCT u.mail_id)
-                    FROM remote_folders f LEFT JOIN unread_sources u ON u.account_id=f.account_id
-                    AND (u.folder=f.name OR (
-                        COALESCE(json_extract(f.data,'$.delimiter'),'')!='' AND
-                        substr(u.folder,1,length(f.name||json_extract(f.data,'$.delimiter')))=f.name||json_extract(f.data,'$.delimiter')
-                    )) GROUP BY f.account_id,f.name")).map_err(err)?;
-            let remote_folder_unread = counts
+                    WHERE s.active=1 AND d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                ))
+                .map_err(err)?;
+            let mut unread: std::collections::HashMap<
+                (String, String),
+                std::collections::HashSet<String>,
+            > = std::collections::HashMap::new();
+            let scanned = rows
                 .query_map([], |r| {
-                    Ok(RemoteFolderUnread {
-                        account_id: r.get(0)?,
-                        name: r.get(1)?,
-                        direct: r.get(2)?,
-                        tree: r.get(3)?,
-                    })
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in scanned {
+                let (account, folder, mail) = row.map_err(err)?;
+                unread.entry((account, folder)).or_default().insert(mail);
+            }
+            let mut frows = db
+                .prepare(
+                    "SELECT account_id,name,COALESCE(json_extract(data,'$.delimiter'),'')
+                     FROM remote_folders",
+                )
+                .map_err(err)?;
+            let folder_list = frows
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })
                 .map_err(err)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(err)?;
+            let remote_folder_unread = folder_list
+                .iter()
+                .map(|(account, name, delimiter)| {
+                    let prefix = if delimiter.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{name}{delimiter}")
+                    };
+                    let mut direct: u64 = 0;
+                    let mut tree: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for ((acc, folder), mails) in &unread {
+                        if acc != account {
+                            continue;
+                        }
+                        let exact = folder == name;
+                        let inside = exact || (!prefix.is_empty() && folder.starts_with(&prefix));
+                        if exact {
+                            direct += mails.len() as u64;
+                        }
+                        if inside {
+                            tree.extend(mails.iter().cloned());
+                        }
+                    }
+                    RemoteFolderUnread {
+                        account_id: account.clone(),
+                        name: name.clone(),
+                        direct,
+                        tree: tree.len() as u64,
+                    }
+                })
+                .collect::<Vec<_>>();
             let mut starred = db
                     .prepare(&format!(
                         "SELECT d.account_id,COUNT(*) FROM search_documents d

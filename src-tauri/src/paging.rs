@@ -451,7 +451,10 @@ impl Store {
             };
             let t_rows = std::time::Instant::now();
             let searching = !request.query.search.trim().is_empty();
-            let snapshot = self.snapshot_metadata(&tx, messages, matched, searching)?;
+            // 侧栏那几个数（总量/未读/文件夹未读）和列表内容无关，慢一版没人
+            // 看得出来。以前只有搜索用旧缓存，切文件夹走的是精确重算，每切一次
+            // 都要把 26 万行重新统计四遍——实测 7 秒。
+            let snapshot = self.snapshot_metadata(&tx, messages, matched, true)?;
             // 搜索分段计时：一次 13 秒的搜索到底花在「分组 CTE / 主查询 /
             // 逐行解析 / 侧栏统计」哪一段，靠这个分辨，不靠推断。
             if searching {
@@ -530,6 +533,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 无头基准：拿真实库的副本跑 mail_page，不碰任何窗口。
+    /// 用法：ANSER_BENCH_DIR=<副本目录> cargo test --release bench_real_search -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_real_search() {
+        let root = std::path::PathBuf::from(
+            std::env::var("ANSER_BENCH_DIR").expect("需要 ANSER_BENCH_DIR"),
+        );
+        let store = Store::new(root).expect("打开库");
+        let words = std::env::var("ANSER_BENCH_WORDS")
+            .unwrap_or_else(|_| "Nor,MERSIN,terramar".into());
+        for word in words.split(',') {
+            let mut q = crate::tests::query();
+            q.search = word.to_string();
+            let request = PageRequest {
+                query: q,
+                cursor: String::new(),
+                date_from: String::new(),
+                date_before: String::new(),
+            };
+            let started = std::time::Instant::now();
+            let result = store.mail_page(&request);
+            println!(
+                "BENCH {} {:?} ok={}",
+                word,
+                started.elapsed(),
+                result.is_ok()
+            );
+        }
+    }
     use crate::{
         archive,
         tests::{account, query, raw},
