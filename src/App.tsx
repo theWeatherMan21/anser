@@ -988,12 +988,24 @@ export default function App({
         local_total: number;
       }>("sync_progress")
         .then((next) => {
-          if (live) setSyncProgress(next);
+          if (!live) return;
+          // 浅比较：后端每 2 秒回一个全新对象，直接 set 会让 App 顶层状态
+          // 每 2 秒变一次，整棵界面树（200 行列表）跟着重算，WebKit 渲染
+          // 进程就是这么被打满的。值没变就沿用旧对象，React 直接跳过。
+          setSyncProgress((prev) =>
+            prev.active === next.active &&
+            prev.round === next.round &&
+            prev.folders === next.folders &&
+            prev.server_total === next.server_total &&
+            prev.local_total === next.local_total
+              ? prev
+              : next,
+          );
         })
         .catch(() => {});
     };
     tick();
-    const timer = setInterval(tick, 2000);
+    const timer = setInterval(tick, 5000);
     return () => {
       live = false;
       clearInterval(timer);
