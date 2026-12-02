@@ -1381,6 +1381,14 @@ fn sync_inboxes(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
     })
 }
 #[tauri::command]
+fn cancel_sync() {
+    network::request_sync_cancel();
+}
+#[tauri::command]
+fn resume_sync() {
+    network::clear_sync_cancel();
+}
+#[tauri::command]
 async fn sync_mail(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<u32> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || sync_inboxes(&store, &app))
@@ -2935,6 +2943,8 @@ pub fn run() {
             backfill_folder_previews,
             backfill_recent_previews,
             folder_reconciliation,
+            cancel_sync,
+            resume_sync,
             mail_detail,
             mail_metadata,
             mail_conversation,

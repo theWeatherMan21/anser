@@ -727,6 +727,65 @@ export function ConversationReader({
   const pinned = useRef(true);
   const newest = useRef("");
   const anchoring = useRef(true);
+  // 用户一旦自己滚了，就不要再把他拽回最新那封。
+  const userScrolled = useRef(false);
+  // 本次打开要停在哪个 turn（最新那封），正文加载完再对齐一次用。
+  const jumpedNewest = useRef("");
+  // 打开对话时把最新那封对齐到顶端；正文（HTML/iframe）加载会改变高度，
+  // 所以按「实测偏差 < 4px」判定，而不是固定帧数。
+  const alignNewest = useCallback(
+    (budget = 90) => {
+      const scroll = scrollRef.current;
+      const content =
+        stream.current ?? scroll?.querySelector<HTMLElement>(".conversation-stream");
+      if (!scroll || !content || userScrolled.current) return;
+      const turns = [
+        ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
+      ];
+      const newest = turns[turns.length - 1];
+      if (!newest) {
+        if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
+        return;
+      }
+      const delta =
+        newest.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      if (Math.abs(delta) < 4) {
+        anchoring.current = false;
+        pinned.current = false;
+        automaticScrollTop.current = scroll.scrollTop;
+        return;
+      }
+      newest.scrollIntoView({
+        block: "start",
+        inline: "nearest",
+        behavior: "instant" as ScrollBehavior,
+      });
+      if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
+    },
+    [scrollRef],
+  );
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const stop = () => {
+      userScrolled.current = true;
+    };
+    scroll.addEventListener("wheel", stop, { passive: true });
+    scroll.addEventListener("touchstart", stop, { passive: true });
+    scroll.addEventListener("keydown", stop);
+    return () => {
+      scroll.removeEventListener("wheel", stop);
+      scroll.removeEventListener("touchstart", stop);
+      scroll.removeEventListener("keydown", stop);
+    };
+  }, [scrollRef]);
+  // 每封正文（HTML/iframe）加载完都会撑高布局，登录/图片延迟更明显；
+  // details 一变就再对齐一次，直到偏差进 4px 或者用户动手。
+  useEffect(() => {
+    if (!jumpedNewest.current || userScrolled.current) return;
+    if (jumpedThread.current !== selected.mail.id) return;
+    alignNewest();
+  }, [details, alignNewest, selected.mail.id]);
   // 已经为哪个对话做过「打开即定位到最新那封」：只做一次，
   // 否则同步/刷新把 revision 抬高时会重新把视图拉回最新，看起来像"弹回来"。
   const jumpedThread = useRef("");
@@ -757,13 +816,14 @@ export function ConversationReader({
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
       ].find((element) => element.dataset.mailId === id);
       if (!turn) return false;
-      // 让浏览器自己算该滚谁：ScrollArea 的真实滚动节点不一定是 scrollRef，
-      // 直接改 scrollTop 在个别结构下会「点了没反应」。
-      if (typeof turn.scrollIntoView === "function") {
-        turn.scrollIntoView({ block: "start", inline: "nearest" });
-      }
-      scroll.scrollTop +=
-        turn.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      // 只让浏览器滚一次：scrollIntoView 已经把这封的头部对齐到顶端，之后再按
+      // rect 差值手动修正一次等于把偏移加倍；ScrollArea 的真实滚动节点不是
+      // scrollRef 时偏得更多。
+      turn.scrollIntoView({
+        block: "start",
+        inline: "nearest",
+        behavior: "instant" as ScrollBehavior,
+      });
       anchoring.current = false;
       automaticScrollTop.current = scroll.scrollTop;
       pinned.current = false;
@@ -809,6 +869,7 @@ export function ConversationReader({
     anchoring.current = true;
     pinned.current = true;
     jumpedThread.current = "";
+    userScrolled.current = false;
   }, [selected.mail.id]);
   useEffect(() => {
     let live = true;
@@ -823,15 +884,11 @@ export function ConversationReader({
         if (jumpedThread.current !== selected.mail.id) {
           jumpedThread.current = selected.mail.id;
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
-          // 长对话首帧只渲染了前几封，最新那封的节点还不存在，一次 rAF 不够；
-          // 之前只重试一帧，失败后视图就停在「点的那封」上，看起来就是
-          // 「打开的不是最新的那封」。
-          const tryJump = (left: number) => {
-            requestAnimationFrame(() => {
-              if (!jumpTo(newestId) && left > 0) tryJump(left - 1);
-            });
-          };
-          tryJump(20);
+          jumpedNewest.current = newestId;
+          jumpTo(newestId);
+          // 正文加载会撑高布局，跳的那一刻高度还没定；这里持续对齐到
+          // 「最新那封的头距离阅读区顶端 < 4px」为止，用户一动就停。
+          alignNewest();
         }
         setError("");
         if (

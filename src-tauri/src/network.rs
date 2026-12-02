@@ -1078,6 +1078,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
         if only.is_some_and(|name| name != folder) {
             continue;
         }
+        if sync_cancelled() {
+            let _ = store.log(&format!("{} 已按用户要求停止本轮收取", a.email));
+            break;
+        }
         let current = store.account(&a.id)?;
         if !current.enabled || !current.same_connection(a) {
             return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
@@ -1252,6 +1256,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         "{} 新邮件通知已到达，文件夹「{folder}」让出；本轮继续下一个文件夹，剩余邮件下轮接着收",
                         a.email
                     ))?;
+                    partial = true;
+                    break;
+                }
+                if sync_cancelled() {
                     partial = true;
                     break;
                 }
@@ -5179,8 +5187,21 @@ pub fn folder_reconciliation(
     }
     let secret = crate::auth::credentials(a)?;
     let mut session = imap_session(a, &secret)?;
+    // 只对账服务器 LIST 里真实存在的文件夹。本地还有「已发送副本」这类虚拟
+    // 目录（Sent），拿它去 EXAMINE 会被服务端按别名解析到真正的发件箱
+    // （&XfJT0ZAB-），凭空算出 +1501 的差额，看着像丢了一千五百封信。
+    let server_names: std::collections::HashSet<String> = match session.list(None, Some("*")) {
+        Ok(items) => items
+            .iter()
+            .map(|item| item.name().to_string())
+            .collect(),
+        Err(_) => std::collections::HashSet::new(),
+    };
     let mut out = Vec::new();
     for (folder, count) in local.into_iter().take(limit.max(1)) {
+        if !server_names.is_empty() && !server_names.contains(&folder) {
+            continue;
+        }
         let entry = match examine_verified(&mut session, &folder) {
             Ok(mailbox) => {
                 let server = match mailbox.exists {
@@ -5771,6 +5792,22 @@ const AUTO_RETRY_DELAY_MS: u64 = 300;
 /// 失败邮件在这段冷却期内不再阻塞同文件夹的后续邮件与下一批文件夹。
 const FAILED_RETRY_COOLDOWN_MINUTES: i64 = 5;
 /// 整轮收取时单个文件夹的时间预算：到点转向下一个文件夹，避免大文件夹把整轮吃光。
+/// 用户在界面上点「停止」时置位：整轮收取在下一个文件夹/批次边界退出。
+/// 这不是账号暂停，用户不需要事后手动恢复。
+static SYNC_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_sync_cancel() {
+    SYNC_CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clear_sync_cancel() {
+    SYNC_CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sync_cancelled() -> bool {
+    SYNC_CANCEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 const FOLDER_SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn auto_retry_uid(

@@ -2178,5 +2178,8 @@
   "account.reconcileLocal": "本机",
   "account.reconcileServer": "服务器",
   "account.reconcileGap": "差额",
-  "account.reconcileUnreachable": "打不开"
+  "account.reconcileUnreachable": "打不开",
+  "mail.sync.stopAll": "停止收取",
+  "mail.sync.allDone": "已收到对齐，本轮共新增 {value0} 封",
+  "mail.sync.folderOnly": "只同步这个文件夹"
 }

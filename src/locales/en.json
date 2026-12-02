@@ -2178,5 +2178,8 @@
   "account.reconcileLocal": "Local",
   "account.reconcileServer": "Server",
   "account.reconcileGap": "Gap",
-  "account.reconcileUnreachable": "unavailable"
+  "account.reconcileUnreachable": "unavailable",
+  "mail.sync.stopAll": "Stop syncing",
+  "mail.sync.allDone": "All caught up, {value0} new messages",
+  "mail.sync.folderOnly": "Sync only this folder"
 }

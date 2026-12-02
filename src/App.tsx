@@ -141,7 +141,7 @@ import {
   PauseCircle,
   Plus,
   Printer,
-  RefreshCcw,
+  Square,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -399,6 +399,7 @@ export default function App({
     [clearingDrafts, setClearingDrafts] = useState(false),
     [syncing, setSyncing] = useState(false),
     [syncingAll, setSyncingAll] = useState(false),
+    stopAllRequested = useRef(false),
     [recon, setRecon] = useState<{
       account: string;
       rows: FolderRecon[];
@@ -1859,20 +1860,36 @@ export default function App({
     }
   }
 
-  // 全部文件夹、全部账号一次同步：账号右键里的「立即检查收件箱」只覆盖
-  // INBOX，进度条旁的刷新只覆盖当前视图，缺一个「哪儿都收一遍」的入口。
+  // 顶栏唯一那个刷新：收全部、一直收到各文件夹都追平服务器为止。
+  // sync_mail 只跑「一轮」（每个文件夹最多 300 秒预算），一轮结束就返回，
+  // 所以这里循环调它，直到某一轮一分新邮件都没进。点按钮再点一次即停止。
   async function syncAll() {
     if (syncingAll || demo || publicPreview) return;
+    stopAllRequested.current = false;
     setSyncingAll(true);
+    void call("resume_sync").catch(() => {});
+    let total = 0;
     try {
-      const count = await call<number>("sync_mail");
-      toast.success(t("mail.sync.mailCheckedNewMessages", { value0: count }));
-      await refresh();
+      for (let round = 0; round < 500; round += 1) {
+        if (stopAllRequested.current) break;
+        const count = await call<number>("sync_mail");
+        total += count;
+        await refresh();
+        if (count === 0) break;
+      }
+      toast.success(
+        t("mail.sync.allDone", { value0: total.toLocaleString() }),
+      );
     } catch (error) {
       toast.error(String(error), { duration: 8000 });
     } finally {
       setSyncingAll(false);
+      stopAllRequested.current = false;
     }
+  }
+  function stopSyncAll() {
+    stopAllRequested.current = true;
+    void call("cancel_sync").catch(() => {});
   }
   async function toggleAccount(account: Account) {
     try {
@@ -4395,28 +4412,22 @@ export default function App({
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      aria-busy={syncing || undefined}
-                      disabled={syncing || !data.accounts.length}
-                      title={t("mail.sync.mail")}
-                      onClick={() => void sync()}
-                    >
-                      <RefreshCw
-                        size={16}
-                        className={syncing ? "animate-spin" : ""}
-                      />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
                       aria-busy={syncingAll || undefined}
-                      disabled={syncingAll || !data.accounts.length}
-                      title={t("mail.sync.allFolders")}
-                      onClick={() => void syncAll()}
+                      disabled={!data.accounts.length}
+                      title={
+                        syncingAll
+                          ? t("mail.sync.stopAll")
+                          : t("mail.sync.allFolders")
+                      }
+                      onClick={() =>
+                        syncingAll ? stopSyncAll() : void syncAll()
+                      }
                     >
-                      <RefreshCcw
-                        size={16}
-                        className={syncingAll ? "animate-spin" : ""}
-                      />
+                      {syncingAll ? (
+                        <Square size={15} />
+                      ) : (
+                        <RefreshCw size={16} />
+                      )}
                     </Button>
                   </div>
                   {!query.remoteFolderTree &&
