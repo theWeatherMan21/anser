@@ -93,6 +93,8 @@
 
 现在 `preview_extract.py` 的 `extract()` 在返回前三道闸：boundary 开头、MIME 头、U+FFFD，任一命中就返回 None；`fill_recent.py` 写完自查并打印脏计数。**以后任何写库脚本都要走这个函数，不许自己拼解析。**
 
+- **R32 发信后整屏跳到发信队列**：`App.tsx` 的 `onQueued={() => setPage("outbox")}` 应拿掉，发完留在原地、只弹一句提示。（12-02 记录，未改）
+- **R22 长对话打开时会闪几下**：两次修都没对——第一次是 ResizeObserver 每帧对齐，第二次用 6 个 setTimeout 分拍滚到底，反而 2.4 秒内跳 6 次还把「持续对齐」开关打掉导致翻不动。已在 `2441a5a` 回滚到 14:08 版本。下次的思路：打开时一次 `scrollTop = scrollHeight`，之后的增量靠同帧 `root.scrollTop = root.scrollHeight` 贴底，**不要定时器**。
 - 签名与规则**数据已在库里**（`preferences` 的 `signature:<账号>`、`rules` 表 9 条），但没有从 Mail 导入的 App 内入口——那些数据是一次性脚本灌进去的。爹地换账号或改签名时还得找婉宜，需要一个「从 Mail 导入签名 / 规则」的设置项。
 
 ### 已知问题（未修，等验收后一批做）
