@@ -943,15 +943,21 @@ export function ConversationReader({
         if (!turn) return;
         const delta =
           turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
-        // 位置已经对上了：150ms 内没有新的高度变化就露出来。
-        if (Math.abs(delta) < 4) {
-          clearTimeout(stable);
-          stable = window.setTimeout(() => setLocating(false), 150);
-          automaticScrollTop.current = root.scrollTop;
-          return;
+        if (Math.abs(delta) >= 4) {
+          root.scrollTop += delta;
+          pinned.current = false;
         }
-        root.scrollTop += delta;
-        pinned.current = false;
+        // 稳定判据不再是「离顶不到 4px」——750 封的正文和图片会一直撑高，
+        // 那个条件几秒都满足不了，只能等到 3 秒兜底，露出时又没对齐完，
+        // 看着就是跳到中间某封。改成：高度停止变化满 150ms 就算稳定，
+        // 那一刻直接贴底（贴底必然是最新那封），再露出来。
+        clearTimeout(stable);
+        stable = window.setTimeout(() => {
+          root.scrollTop = root.scrollHeight;
+          automaticScrollTop.current = root.scrollTop;
+          anchoring.current = false;
+          setLocating(false);
+        }, 150);
       } else if (pinned.current) root.scrollTo(0, root.scrollHeight);
       automaticScrollTop.current = root.scrollTop;
     };

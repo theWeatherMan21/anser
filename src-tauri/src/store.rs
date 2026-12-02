@@ -1312,10 +1312,30 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
     pub fn snapshot(&self, q: &Query) -> Result<Snapshot> {
         let db = self.db()?;
         let phrase = crate::search::phrase(&q.search);
-        let where_sql = crate::search::listing_predicate(phrase.is_some());
+        // 远程文件夹过滤改走 search_documents.source_folder（冗余列 + 复合索引）：
+        // 原来的 EXISTS(trusted_sources) 要对 26 万行逐行查，切 Jevon 要 5.4 秒。
+        // 这里只替换快照路径，分页那条链路不动，免得破坏它的语义。
+        let slow_folder = "EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))";
+        let fast_folder = "(d.source_folder=?9 AND EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.active=1 AND s.folder=?9))";
+        let raw = crate::search::listing_predicate(phrase.is_some());
+        let where_sql = if raw.contains(slow_folder) {
+            raw.replace(slow_folder, fast_folder)
+        } else {
+            // 判据变了就退回原样，宁可慢也不要静默改错语义。
+            crate::diagnostics::append(
+                &self.root,
+                "WARN",
+                "app",
+                "快照文件夹过滤未命中替换锚点，退回逐行 EXISTS",
+            );
+            raw
+        };
         // RFC3339 strings may carry different offsets. Order by the instant,
         // before grouping/pagination; keep unknown dates last and ties stable.
-        let mut st=db.prepare(&format!("SELECT data FROM readable_listing listing WHERE {where_sql} ORDER BY julianday(json_extract(data,'$.date')) DESC, id ASC")).map_err(err)?;
+        // 排序改走 search_documents.instant：以前是 julianday(json_extract(data,'$.date'))，
+        // 26 万行每行解析一次 JSON 再排，切文件夹要 5.4 秒。instant 有索引，
+        // 执行计划里那条 USE TEMP B-TREE FOR ORDER BY 会消失。
+        let mut st=db.prepare(&format!("SELECT listing.data FROM readable_listing listing JOIN search_documents d ON d.mail_id=listing.id WHERE {where_sql} ORDER BY d.instant DESC, listing.id ASC")).map_err(err)?;
         let rows = st
             .query_map(
                 params![
