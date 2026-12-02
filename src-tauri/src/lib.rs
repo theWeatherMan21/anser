@@ -2054,6 +2054,14 @@ async fn export_diagnostic_log(state: tauri::State<'_, AppState>, path: String) 
 fn open_log_dir(state: tauri::State<AppState>) -> Result<()> {
     diagnostics::open_directory(&state.store.root)
 }
+/// 前端计时落盘：性能数字必须能落到 anser.log 里我读得到，
+/// 不能靠「感觉卡不卡」。只写诊断文件，不在界面出现任何控件。
+#[tauri::command]
+fn record_frontend_timing(state: tauri::State<AppState>, label: String, ms: f64) {
+    state
+        .store
+        .log_diagnostic("INFO", "perf", &format!("{label} {ms:.0}ms"));
+}
 #[tauri::command]
 fn record_frontend_error(
     state: tauri::State<AppState>,
@@ -3085,6 +3093,7 @@ pub fn run() {
             diagnostic_log_status,
             export_diagnostic_log,
             open_log_dir,
+            record_frontend_timing,
             record_frontend_error,
             classify_mail_images,
             archive_location,

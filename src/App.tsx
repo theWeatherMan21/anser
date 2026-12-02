@@ -780,6 +780,26 @@ export default function App({
   openMailLinkRef.current = openMailLink;
   const openMailtoDraftRef = useRef(openMailtoDraft);
   openMailtoDraftRef.current = openMailtoDraft;
+  // 搜索计时的起点：敲键那一刻。数字落到 anser.log 的 perf 行，
+  // 界面不出现任何计时控件。
+  const perfInputAt = useRef(0);
+  const perfReported = useRef(0);
+  useEffect(() => {
+    // 列表数据到了之后再等一帧，等浏览器真正画完，才算「结果出现在屏幕上」。
+    const seq = perfReported.current;
+    void seq;
+    if (!perfInputAt.current) return;
+    const at = perfInputAt.current;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (perfInputAt.current !== at) return;
+        void call("record_frontend_timing", {
+          label: "search.paint",
+          ms: performance.now() - at,
+        }).catch(() => {});
+      }),
+    );
+  }, [data.messages]);
   const refreshAction = useRef<() => Promise<void>>(async () => {});
   refreshAction.current = async () => {
     const seq = ++request.current;
@@ -787,6 +807,12 @@ export default function App({
     const settledChanges = new Map(localChanges.current);
     try {
       const value = await mailPage({ ...currentQuery, limit: 200 });
+      if (perfInputAt.current && currentQuery.search) {
+        void call("record_frontend_timing", {
+          label: `search.fetch q="${currentQuery.search}"`,
+          ms: performance.now() - perfInputAt.current,
+        }).catch(() => {});
+      }
       if (seq === request.current && currentQuery === queryRef.current) {
         const same =
           dataScope.current === queryScope(currentQuery) &&
@@ -4463,7 +4489,10 @@ export default function App({
                       <InputGroupInput
                         ref={searchRef}
                         value={search}
-                        onChange={(e) => setSearch(e.target.value)}
+                        onChange={(e) => {
+                          perfInputAt.current = performance.now();
+                          setSearch(e.target.value);
+                        }}
                         placeholder={t("app.searchMailScope")}
                         aria-label={t("app.searchMail")}
                       />
