@@ -897,9 +897,10 @@ export default function App({
   const [refresh] = useState(() =>
     coalesceRefresh(() => refreshAction.current()),
   );
-  const [refreshLive] = useState(() =>
-    throttledRefresh(() => refreshAction.current()),
-  );
+  // 实时刷新走同一个队列：以前 refresh()（筛选项/活动变化）和
+  // refreshLive()（mail-updated 事件）是两个独立队列，同步高峰时同一个
+  // 搜索会同时发两次 mail_page，两条都在等锁，耗时翻倍。
+  const [refreshLive] = useState(() => throttledRefresh(() => refresh()));
   useEffect(() => {
     void refresh();
   }, [query, refresh]);

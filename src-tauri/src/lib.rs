@@ -1334,6 +1334,14 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
         }
     }
     network::set_sweep_active(false);
+    // 收完主动把对话图建一次：同步期间为了让列表/搜索不被 27 万行的
+    // UPDATE 拖住，一直跳过了重建。等用户下一次点列表才建的话，他第一个
+    // 动作就要等二十多秒。在这里补，用户看不到。
+    if let Ok(db) = store.db() {
+        if let Err(e) = crate::paging::materialize_graph(&db) {
+            let _ = store.log(&format!("收完重建对话图失败：{e}"));
+        }
+    }
     let _ = app.emit("mail-updated", ());
     if errors.is_empty() {
         Ok(count)
