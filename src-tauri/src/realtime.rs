@@ -263,6 +263,18 @@ pub fn start(store: Store, app: tauri::AppHandle, control: Arc<RealtimeControl>)
         let mut retired = Vec::<JoinHandle<()>>::new();
         let mut revision = control.revision.load(Ordering::Acquire);
         loop {
+            // 补历史期间不挂 IDLE：阿里云对这个账号的并发连接卡得很紧，
+            // 多一条常驻连接就换来一句 Connection Lost，实测每十几分钟踢一次。
+            // 补完自动恢复（循环下一轮会重新 spawn worker）。
+            if crate::network::sweep_active() {
+                for (_, worker) in workers.drain() {
+                    worker.control.stop();
+                    retired.push(worker.thread);
+                }
+                retired.retain(|handle| !handle.is_finished());
+                thread::sleep(Duration::from_secs(30));
+                continue;
+            }
             let restarted = control.revision.load(Ordering::Acquire);
             let full = restarted != revision;
             revision = restarted;
