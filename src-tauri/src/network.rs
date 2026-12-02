@@ -1449,7 +1449,11 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     .copied()
                     .filter(|uid| prior_cached.contains(uid))
                     .collect::<Vec<_>>();
-                for chunk in cached.chunks(20000) {
+                // 20000 个 UID 拼一条 FETCH，阿里云直接 Connection Lost，
+                // 而这里一失败就 `?` 掉整轮——「全部文件夹收取本轮结束，新增 0 封」
+                // 就是这么来的：每轮都死在 Direct 的标记回读，收取永远轮不到。
+                // 现在拆成小批，失败只放弃本文件夹的标记回读，不中断收取。
+                for chunk in cached.chunks(500) {
                     stage = "回读已读与星标状态".into();
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
@@ -1463,10 +1467,29 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         .map(u32::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
-                    let fetched = session
+                    let fetched = match session
                         .run_command_and_read_response(format!("UID FETCH {set} (UID FLAGS)"))
-                        .map_err(err)?;
-                    let flags = remote_flags(&fetched)?
+                    {
+                        Ok(fetched) => fetched,
+                        Err(e) => {
+                            let _ = store.log(&format!(
+                                "{} 文件夹「{}」回读已读/星标中断（{}），跳过这一段，收取继续",
+                                a.email, folder, e
+                            ));
+                            break;
+                        }
+                    };
+                    let flags = match remote_flags(&fetched) {
+                        Ok(flags) => flags,
+                        Err(e) => {
+                            let _ = store.log(&format!(
+                                "{} 文件夹「{}」标记解析失败（{}），跳过这一段，收取继续",
+                                a.email, folder, e
+                            ));
+                            break;
+                        }
+                    };
+                    let flags = flags
                         .into_iter()
                         .filter(|(uid, _, _)| chunk.contains(uid))
                         .map(|(uid, read, star)| (format!("{validity}:{uid}"), read, star))

@@ -806,9 +806,10 @@ export function ConversationReader({
   );
   const bottom = useCallback(() => {
     const scroll = scrollRef.current;
-    if (scroll) scroll.scrollTo(0, scroll.scrollHeight);
+    const root = scroll?.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
+    if (root) root.scrollTo(0, root.scrollHeight);
     anchoring.current = false;
-    automaticScrollTop.current = scroll?.scrollTop || 0;
+    automaticScrollTop.current = root?.scrollTop || 0;
     pinned.current = true;
     setNewBelow(false);
   }, [scrollRef]);
@@ -832,7 +833,8 @@ export function ConversationReader({
         behavior: "instant" as ScrollBehavior,
       });
       anchoring.current = false;
-      automaticScrollTop.current = scroll.scrollTop;
+      automaticScrollTop.current =
+        (scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll).scrollTop;
       pinned.current = false;
       setReadingId(id);
       return true;
@@ -918,28 +920,32 @@ export function ConversationReader({
     const scroll = scrollRef.current,
       content = stream.current;
     if (!scroll || !content) return;
-    const root = scroll.closest('[data-slot="scroll-area"]')!;
+    const root = scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
     const changed = () => {
       if (anchoring.current) {
         // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
         // 点开旧邮件时用被点的那封当锚点，会把视图拉回旧邮件，正是爹地
         // 复报的「显示的不是最新的那封」。
+        //
+        // 滚动读写一律走 root：scrollRef 指向的是内容层，真正的滚动节点是
+        // 外层 ScrollArea。jumpTo 之外如果还用 scroll 算差值，正文一加载
+        // 高度变化就把视图再推偏一次。
         const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
         const turn = turns[turns.length - 1];
         if (!turn) return;
-        scroll.scrollTop +=
-          turn.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        root.scrollTop +=
+          turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
         pinned.current = false;
-      } else if (pinned.current) scroll.scrollTo(0, scroll.scrollHeight);
-      automaticScrollTop.current = scroll.scrollTop;
+      } else if (pinned.current) root.scrollTo(0, root.scrollHeight);
+      automaticScrollTop.current = root.scrollTop;
     };
     const scrolled = () => {
       // WebKit also emits scroll during iframe/body layout. Only explicit
       // user input releases the initial selected-message anchor.
       if (anchoring.current) return;
-      if (Math.abs(scroll.scrollTop - automaticScrollTop.current) < 2) return;
+      if (Math.abs(root.scrollTop - automaticScrollTop.current) < 2) return;
       pinned.current =
-        scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 96;
+        root.scrollHeight - root.scrollTop - root.clientHeight < 96;
       if (pinned.current) setNewBelow(false);
     };
     const interact = () => {
