@@ -15,9 +15,9 @@
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
 | 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
-| 已装 | `/Applications/雁信.app`，二进制 mtime 12-01 22:39:52，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
+| 已装 | `/Applications/雁信.app`，二进制 mtime 12-02 11:11:38，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`（messages 131326 行） |
-| 本地提交 | 19 个自有 commit 在 `ed87ed2` 之上，HEAD `b743456`（0.1.55：预览补全 + 定位/拖动/全量同步/对账） |
+| 本地提交 | 23 个自有 commit 在 `ed87ed2` 之上，HEAD `acf9739`（0.1.55：预览补全 + 编码修复 + 定位/拖动/收齐/对账） |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
@@ -48,7 +48,7 @@
 | R20 | 修「点上一封有时候会弹回来」 | 12-01 09:26 | ✅ | `2084056` scrollIntoView + readingId 失配兜底 |
 | R21 | 附件默认折叠，点箭头展开 | 11-30 16:43 | ✅ | `ac28c5e` |
 | R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | ⚠️ | 无专项 commit，需真机确认是否随 R17 定位改造消失 |
-| R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 | ✅ | 0.1.54 三处写入口全部过 `tidy_preview`：`apply_header_extra`、批量回读旧邮件的 `!needs_header` 分支、在线-only（header-only 文件夹）ingest 分支。实测：清理后脏预览计数 0，随后 4 分钟多轮批量收取（500 封/轮）保持 0；`preview-sanitized-v7` 已置位 |
+| R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 / **12-02 11:11** | ✅ | 两批：①0.1.54 三处写入口全过 `tidy_preview`（`apply_header_extra`、`!needs_header` 批量分支、header-only ingest），脏预览 0、`preview-sanitized-v7` 置位；②**12-02 另一类乱码**——`�` 满屏，根因是 charset：土耳其/欧洲信是 windows-1254 却按 UTF-8 解、中文正文 512 字节切片切在三字节汉字中间。现在按 Content-Type 的 charset 用 encoding_rs 解码、UTF-8 截断回退到最后一个完整字符、预览含 U+FFFD 一律丢弃；顺带修了「纯英文正文被误判成 base64 后整条丢弃」（判定加「无空格」条件）。实测全库 U+FFFD **0**、MIME 头脏 **0**；各文件夹前 100 行 INBOX 100% / Teemo 100% / Poland 99% / Jevon 97% / SOA 94% / Marketing 93% |
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
 | R26 | 左侧邮箱文件夹可拖动重排 | 11-30 18:41 / 12-01 09:57 复报 | 🔁 | `f3ed215` 实现 + `d92872c` 修排序覆盖；爹地两次报「还是不能拖」。`b743456` 改两处：4px 阈值算平面距离（原来只看 clientY，斜向拖永远进不了拖拽态）+ `user-select:none`/`touch-action:none`（WebKit 把按住拖动当文本选择）。**待真机确认** |
