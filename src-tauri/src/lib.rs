@@ -1202,16 +1202,11 @@ fn sync_watch_inbox(
 }
 #[tauri::command]
 fn sync_progress(state: tauri::State<'_, AppState>) -> network::SyncProgress {
-    let mut progress = network::sync_progress();
-    let store = state.store.clone();
-    progress.server_total = store
-        .setting("server-mail-total")
-        .ok()
-        .flatten()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    progress.local_total = store.count_local_mail().unwrap_or(0);
-    progress
+    // 两个数都来自 network 的当前文件夹进度：服务器这个文件夹多少封、
+    // 本地已经有这个文件夹多少封。以前这里用全库 sources 行数配一个
+    // 单文件夹的 setting，两边不同源，显示出来就是「已收 30 万 / 服务器 12 万」。
+    let _ = state;
+    network::sync_progress()
 }
 
 fn sync_scope(

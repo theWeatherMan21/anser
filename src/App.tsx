@@ -3114,7 +3114,13 @@ export default function App({
                       </span>
                     </div>
                     {syncProgress.server_total > 0 && (
-                      <div className="sync-overlay-totals">
+                      <div
+                        className="sync-overlay-totals"
+                        title={syncProgress.folder}
+                      >
+                        {/* 两个数是同一个文件夹的：本地已有 / 服务器总共。
+                            不写文件夹名就没人知道 95,169 / 128,440 说的是谁。 */}
+                        {syncProgress.folder} ·{" "}
                         {t("app.syncTotals", {
                           value0: syncProgress.local_total.toLocaleString(),
                           value1: syncProgress.server_total.toLocaleString(),

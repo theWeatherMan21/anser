@@ -1205,6 +1205,8 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 Some(v) => store.folder_uids(&a.id, &folder, v)?,
                 None => std::collections::HashSet::new(),
             };
+            // 进度条两个数在这里定格：都是「当前这个文件夹」的服务器数与本地数。
+            set_folder_totals(ids.len() as u32, local_uids.len() as u32);
             if !local_uids.is_empty() {
                 let missing_now = ids.iter().filter(|uid| !local_uids.contains(uid)).count();
                 let _ = store.log(&format!(
@@ -1230,7 +1232,13 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             // has its own fast loop; letting it write here made the numbers
             // jump between rounds every few seconds.
             if only.is_none() {
-                begin_folder_progress(&folder, folder_index, folder_count);
+                // 侧栏显示的是 displayName（「Jevon 组」），进度条也得跟着用它，
+                // 否则/同一个文件夹在两处出现两种名字，其中一种是 &fsQ- 原文。
+                begin_folder_progress(
+                    &crate::remote::display_name(&folder),
+                    folder_index,
+                    folder_count,
+                );
             }
             let mut partial = false;
             // Header-only folders (the 24-万-message archives) are downloaded in
@@ -6504,15 +6512,28 @@ fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
         SYNC_ROUND.load(Ordering::Relaxed).max(1)
     };
     if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        let previous = slot.clone();
         *slot = Some(SyncProgress {
             active: true,
             folder: folder.to_string(),
             index,
             folders,
             round,
-            server_total: 0,
-            local_total: 0,
+            server_total: previous.as_ref().map_or(0, |p| p.server_total),
+            local_total: previous.as_ref().map_or(0, |p| p.local_total),
         });
+    }
+}
+
+/// 进度条上的两个数必须是同一个文件夹的同一口径：服务器这个文件夹一共
+/// 多少封、本地已经有这个文件夹的多少封。以前「已收」是全库 sources 行数
+/// （连停用的都算），「服务器」是某个文件夹的值，30 万对 12 万，纯粹骗人。
+pub fn set_folder_totals(server_total: u32, local_total: u32) {
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        if let Some(state) = slot.as_mut() {
+            state.server_total = server_total;
+            state.local_total = local_total;
+        }
     }
 }
 
