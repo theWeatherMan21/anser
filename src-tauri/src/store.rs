@@ -722,7 +722,8 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
 
     pub fn count_local_mail(&self) -> Result<u32> {
         self.db()?
-            .query_row("SELECT count(*) FROM sources", [], |row| {
+            // 只算启用中的来源：停用的文件夹（已删/已隔离）不该进「已收」。
+            .query_row("SELECT count(*) FROM sources WHERE active=1", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|count| count.max(0) as u32)

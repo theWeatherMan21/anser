@@ -417,6 +417,8 @@ export default function App({
       round: number;
       server_total: number;
       local_total: number;
+      all_server_total: number;
+      all_local_total: number;
     }>({
       active: false,
       folder: "",
@@ -425,6 +427,8 @@ export default function App({
       round: 0,
       server_total: 0,
       local_total: 0,
+      all_server_total: 0,
+      all_local_total: 0,
     }),
     [syncVisible, setSyncVisible] = useState(false),
     [loading, setLoading] = useState(true),
@@ -1015,6 +1019,8 @@ export default function App({
         round: number;
         server_total: number;
         local_total: number;
+        all_server_total: number;
+        all_local_total: number;
       }>("sync_progress")
         .then((next) => {
           if (!live) return;
@@ -1026,7 +1032,9 @@ export default function App({
             prev.round === next.round &&
             prev.folders === next.folders &&
             prev.server_total === next.server_total &&
-            prev.local_total === next.local_total
+            prev.local_total === next.local_total &&
+            prev.all_server_total === next.all_server_total &&
+            prev.all_local_total === next.all_local_total
               ? prev
               : next,
           );
@@ -3108,6 +3116,7 @@ export default function App({
                         title={syncProgress.folder}
                       >
                         {t("app.syncingMessages")}
+                        {syncProgress.folder ? ` · ${syncProgress.folder}` : ""}
                       </span>
                       <span>
                         {syncProgress.index} / {syncProgress.folders}
@@ -3116,15 +3125,18 @@ export default function App({
                     {syncProgress.server_total > 0 && (
                       <div
                         className="sync-overlay-totals"
-                        title={syncProgress.folder}
-                      >
-                        {/* 两个数是同一个文件夹的：本地已有 / 服务器总共。
-                            不写文件夹名就没人知道 95,169 / 128,440 说的是谁。 */}
-                        {syncProgress.folder} ·{" "}
-                        {t("app.syncTotals", {
-                          value0: syncProgress.local_total.toLocaleString(),
-                          value1: syncProgress.server_total.toLocaleString(),
+                        title={t("app.syncTotals", {
+                          value0: syncProgress.all_local_total.toLocaleString(),
+                          value1: syncProgress.all_server_total.toLocaleString(),
                         })}
+                      >
+                        {/* 数字是整库口径：本地已有 / 服务器总量，差值就是还差
+                            多少没到。当前在收哪个文件夹写在上面那行标题里。 */}
+                        {syncProgress.all_server_total > 0 &&
+                          t("app.syncTotals", {
+                            value0: syncProgress.all_local_total.toLocaleString(),
+                            value1: syncProgress.all_server_total.toLocaleString(),
+                          })}
                       </div>
                     )}
                   </div>

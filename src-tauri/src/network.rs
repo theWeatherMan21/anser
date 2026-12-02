@@ -6481,6 +6481,10 @@ pub struct SyncProgress {
     /// Messages the server reports for the folders swept so far, and how many
     /// of them are stored locally — the pair that answers "did it all arrive".
     pub server_total: u32,
+    /// 整个邮箱口径：本地已有多少封、服务器上一共多少封。侧栏那行数字
+    /// 要的是这两个（爹地要看总进度），单文件夹的数只在下面那行当前文件夹。
+    pub all_server_total: u32,
+    pub all_local_total: u32,
     pub local_total: u32,
 }
 
@@ -6500,6 +6504,8 @@ pub fn sync_progress() -> SyncProgress {
             round: 0,
             server_total: 0,
             local_total: 0,
+            all_server_total: 0,
+            all_local_total: 0,
         });
     progress
 }
@@ -6521,6 +6527,8 @@ fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
             round,
             server_total: previous.as_ref().map_or(0, |p| p.server_total),
             local_total: previous.as_ref().map_or(0, |p| p.local_total),
+            all_server_total: previous.as_ref().map_or(0, |p| p.all_server_total),
+            all_local_total: previous.as_ref().map_or(0, |p| p.all_local_total),
         });
     }
 }

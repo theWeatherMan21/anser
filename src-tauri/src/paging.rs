@@ -483,7 +483,11 @@ impl Store {
                     r.get(0)
                 })
                 .map_err(err)?;
+            // 同步正在跑（或补历史）时也不重建：删 27 万行 conversation_members
+            // 再全量重插要抢写锁，会把任何一次列表/搜索拖到几十秒。新到的几封
+            // 暂时各自成组无所谓，同步停下之后自然会建一次。
             if !skip_graph_rebuild
+                && !crate::network::sync_progress().active
                 && mode == ListMode::Conversations
                 && graph_revision(&tx)? != projection_revision(&tx)?
             {
