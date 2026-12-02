@@ -894,7 +894,13 @@ export function ConversationReader({
           jumpedThread.current = selected.mail.id;
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
           jumpedNewest.current = newestId;
-          if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          // 750 封的对话要几百毫秒才把 turn 挂满 DOM，setMessages 之后立刻
+          // 设 scrollTop=scrollHeight 量到的是旧高度，结果停在最上面（爹地
+          // 复报三次的「没停在最新」）。分几拍滚到底：既覆盖首帧，也覆盖
+          // 正文/图片逐步撑高的过程。
+          for (const delay of [0, 60, 250, 600, 1200, 2400]) {
+            window.setTimeout(() => bottom(), delay);
+          }
           jumpTo(newestId);
           // 正文加载会撑高布局，跳的那一刻高度还没定；这里持续对齐到
           // 「最新那封的头距离阅读区顶端 < 4px」为止，用户一动就停。
