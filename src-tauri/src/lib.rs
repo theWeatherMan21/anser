@@ -1316,6 +1316,8 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
     // 以前只跑一轮（每文件夹 300 秒上限），14 万封要手动点上百次刷新。
     // 现在点一次刷新就一直收，中途再点一次就是停止（sync_cancelled）。
     let mut round_no = 0u32;
+    // 补历史期间把收件箱轮询退到 10 分钟一次，补完恢复。
+    network::set_sweep_active(true);
     loop {
         round_no += 1;
         let mut round = 0u32;
@@ -1334,6 +1336,7 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
             break;
         }
     }
+    network::set_sweep_active(false);
     let _ = app.emit("mail-updated", ());
     if errors.is_empty() {
         Ok(count)
@@ -1788,6 +1791,10 @@ async fn backfill_recent_previews(
     tauri::async_runtime::spawn_blocking(move || {
         let account = store.account(&id)?;
         if !account.enabled {
+            return Ok(0);
+        }
+        // 补历史正在跑：预览不是当务之急，别和它抢同一条连接和同一份时间。
+        if network::sweep_active() {
             return Ok(0);
         }
         let filled = network::backfill_recent_previews(&store, &account, limit.unwrap_or(120))?;

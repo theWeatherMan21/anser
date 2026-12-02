@@ -307,6 +307,25 @@ const WATCH_REFRESH: Duration = Duration::from_secs(60);
 const WATCH_KEEPALIVE: Duration = Duration::from_secs(29 * 60);
 // Longest break between two independent inbox checks.
 const WATCH_POLL_FLOOR: Duration = Duration::from_secs(60);
+// 补历史期间收件箱轮询要退到很稀：一次目录检查实测 5–27 秒，每分钟跑一次
+// 等于把一半时间从补历史手里抢走。补完立刻恢复。
+static SWEEP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sweep_active(on: bool) {
+    SWEEP_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sweep_active() -> bool {
+    SWEEP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn poll_floor() -> Duration {
+    if SWEEP_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        Duration::from_secs(600)
+    } else {
+        WATCH_POLL_FLOOR
+    }
+}
 
 fn take_changed(activity: &Arc<Mutex<MailboxActivity>>) -> bool {
     activity.lock().is_ok_and(|mut state| state.take_changed())
@@ -343,7 +362,7 @@ fn watch_session<T: TimedStream>(
     // listener never competes with a second INBOX session for notifications.
     let mut pending = Some(WatchSignal::CatchUp);
     let mut next_refresh = std::time::Instant::now() + refresh;
-    let mut next_poll = std::time::Instant::now() + interval().max(WATCH_POLL_FLOOR);
+    let mut next_poll = std::time::Instant::now() + interval().max(poll_floor());
     while !control.stopped() {
         if let Some(trigger) = pending.take() {
             sync(trigger, session)?;
@@ -358,7 +377,7 @@ fn watch_session<T: TimedStream>(
             next_refresh = std::time::Instant::now() + refresh;
             // A completed download is itself a full inbox check; the next
             // independent poll starts a whole interval later.
-            next_poll = std::time::Instant::now() + interval().max(WATCH_POLL_FLOOR);
+            next_poll = std::time::Instant::now() + interval().max(poll_floor());
             continue;
         }
         let now = std::time::Instant::now();
@@ -373,7 +392,7 @@ fn watch_session<T: TimedStream>(
             continue;
         }
         if now >= next_poll {
-            next_poll = now + interval().max(WATCH_POLL_FLOOR);
+            next_poll = now + interval().max(poll_floor());
             pending = Some(WatchSignal::Poll);
             continue;
         }
@@ -1179,6 +1198,24 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             } else {
                 std::collections::HashSet::new()
             };
+            // 本地已有的 UID 一次读进来。以前逐封 source_available 查库，
+            // 17.8 万封全走一遍，一轮 465 秒只进了 100 封——时间全花在
+            // 早就下过的邮件上。
+            let local_uids = match validity {
+                Some(v) => store.folder_uids(&a.id, &folder, v)?,
+                None => std::collections::HashSet::new(),
+            };
+            if !local_uids.is_empty() {
+                let missing_now = ids.iter().filter(|uid| !local_uids.contains(uid)).count();
+                let _ = store.log(&format!(
+                    "{} 文件夹「{}」目录 {} 个 UID，本地已有 {}，待收 {} 封",
+                    a.email,
+                    folder,
+                    ids.len(),
+                    local_uids.len(),
+                    missing_now
+                ));
+            }
             let folder_started = std::time::Instant::now();
             server_mail_total = server_mail_total.saturating_add(ids.len() as u32);
             if only.is_none() && server_mail_total > 0 {
@@ -1244,6 +1281,13 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 }};
             }
             for &uid in &ids {
+                // 已有的一律跳过，只把 UID 记进全集（reconcile 需要完整目录）。
+                if let Some(v) = validity {
+                    if local_uids.contains(&uid) {
+                        remote_ids.push(format!("{v}:{uid}"));
+                        continue;
+                    }
+                }
                 let current = lookup.account(&a.id)?;
                 if !current.enabled || !current.same_connection(a) {
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
@@ -6538,10 +6582,14 @@ fn sync_header_batch<T: std::io::Read + Write>(
         .map(|item| item.uid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    // 4096 rather than 512 for the body slice: mail whose body opens with a
-    // base64-encoded stylesheet needs the longer run before the message text
-    // starts, and at 512 those mails landed with an empty list preview.
-    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.4096>)";
+    // 一封 93 毫秒全花在这条语句要服务器返回的六样东西上：完整 HEADER（含
+    // Received/DKIM/SPF，动辄几 KB）、BODYSTRUCTURE（服务器得解析整棵 MIME 树）、
+    // 两个 800 字节的分段、4096 正文。500 封一批要 46 秒，先删没用的：
+    //   · HEADER 改成 FIELDS，只留列表和会话要用的 9 个头
+    //   · BODYSTRUCTURE 摘掉，附件图标打开那封时再取
+    //   · [1]、[1.1] 摘掉，它们多数只是 boundary 和 MIME 头
+    // 正文保留 2048（512 时 base64 样式表开头的信列表会空白）。
+    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)";
     let batch_started = std::time::Instant::now();
     let fetches = session.uid_fetch(set, query).map_err(err)?;
     let fetch_ms = batch_started.elapsed().as_millis() as u64;

@@ -694,6 +694,32 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         Ok(rows)
     }
 
+    /// 某个文件夹本地已有的 UID 集合（一次性读，供收取时求差集用）。
+    /// 以前逐封 `source_available` 查库，17.8 万封全部走一遍，时间全花在
+    /// 已存在的邮件上，一轮 465 秒只进了 100 封。
+    pub fn folder_uids(&self, account_id: &str, folder: &str, validity: u32) -> Result<std::collections::HashSet<u32>> {
+        let db = self.db()?;
+        let mut query = db
+            .prepare(
+                "SELECT remote_id FROM sources WHERE account_id = ?1 AND folder = ?2 AND active = 1",
+            )
+            .map_err(err)?;
+        let prefix = format!("{validity}:");
+        let rows = query
+            .query_map(rusqlite::params![account_id, folder], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(err)?;
+        let mut set = std::collections::HashSet::new();
+        for row in rows {
+            let remote = row.map_err(err)?;
+            if let Some(uid) = remote.strip_prefix(&prefix).and_then(|s| s.parse::<u32>().ok()) {
+                set.insert(uid);
+            }
+        }
+        Ok(set)
+    }
+
     pub fn count_local_mail(&self) -> Result<u32> {
         self.db()?
             .query_row("SELECT count(*) FROM sources", [], |row| {
