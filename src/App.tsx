@@ -797,6 +797,9 @@ export default function App({
           label: "search.paint",
           ms: performance.now() - at,
         }).catch(() => {});
+        // 这一次的计时到此为止，下一次敲键重新记起点。不重置的话
+        // 后续查询会把「从第一次输入到现在的累计时长」当成单次耗时。
+        perfInputAt.current = 0;
       }),
     );
   }, [data.messages]);

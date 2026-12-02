@@ -296,7 +296,8 @@ impl Store {
         if from.zip(before).is_some_and(|(a, b)| a >= b) {
             return Err("结束时间必须晚于开始时间".into());
         }
-        self.read_listing(request.query.list_mode, |tx,revision| {
+        let searching = !request.query.search.trim().is_empty();
+        self.read_listing_opts(request.query.list_mode, searching, &mut |tx,revision| {
             let anchor:Option<(Option<f64>,Option<String>)>=tx.query_row("SELECT d.instant,cm.root FROM readable_listing listing JOIN search_documents d ON d.mail_id=listing.id LEFT JOIN conversation_members cm ON cm.mail_id=listing.id WHERE listing.id=?1 AND (?2='' OR listing.account_id=?2)",params![id,request.query.account_id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(err)?;
             let (instant,root)=anchor.ok_or("当前邮件已无可用来源，无法跳转")?;
             let mut values=bindings(request,from,before,true);
@@ -327,7 +328,8 @@ impl Store {
         if old.as_ref().is_some_and(|c| c.scope != fingerprint) {
             return Err("分页范围已变化，请重新搜索".into());
         }
-        self.read_listing(request.query.list_mode, |tx, revision| {
+        let searching = !request.query.search.trim().is_empty();
+        self.read_listing_opts(request.query.list_mode, searching, &mut |tx, revision| {
             let reset = old.as_ref().is_some_and(|c| c.revision != revision);
             let cursor = old.as_ref().filter(|_| !reset);
             let cte = units(request, true);
@@ -440,6 +442,18 @@ impl Store {
         mode: ListMode,
         mut read: impl FnMut(&Connection, i64) -> Result<T>,
     ) -> Result<T> {
+        self.read_listing_opts(mode, false, &mut read)
+    }
+    /// `skip_graph_rebuild` 给搜索用。同步一边写一边改 graph_revision，搜索每次
+    /// 进来都会看到「投影过期」→ 删掉 27 万行 conversation_members 再全量重插，
+    /// 还要抢写锁，实测把一次搜索拖到 4 秒以上。搜索结果用旧投影分组就够，
+    /// 顶多新到的那几封暂时单独成组，不该为一个词的检索重建整张图。
+    fn read_listing_opts<T>(
+        &self,
+        mode: ListMode,
+        skip_graph_rebuild: bool,
+        read: &mut impl FnMut(&Connection, i64) -> Result<T>,
+    ) -> Result<T> {
         let mut db = self.db()?;
         // No write lock during filtering/counting/reading. If topology changed,
         // materialize once separately and then pin a new coherent WAL snapshot.
@@ -450,7 +464,9 @@ impl Store {
                     r.get(0)
                 })
                 .map_err(err)?;
-            if mode == ListMode::Conversations && graph_revision(&tx)? != projection_revision(&tx)?
+            if !skip_graph_rebuild
+                && mode == ListMode::Conversations
+                && graph_revision(&tx)? != projection_revision(&tx)?
             {
                 drop(tx);
                 materialize_graph(&db)?;
