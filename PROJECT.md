@@ -93,6 +93,9 @@
 
 现在 `preview_extract.py` 的 `extract()` 在返回前三道闸：boundary 开头、MIME 头、U+FFFD，任一命中就返回 None；`fill_recent.py` 写完自查并打印脏计数。**以后任何写库脚本都要走这个函数，不许自己拼解析。**
 
+- **2026-12-02 当日收盘状态**（婉宜记，供次日接手）
+  - 已修并验证：R31 卡顿（主进程 83.8% → 4.8%，WebKit 93.7% → 0%，根因是 `syncProgress` 每 2 秒返回新对象导致顶层 setState + 200 行列表全量重算，改浅比较 + 5 秒轮询）；R34 切文件夹（5.4s → 19ms，`search_documents` 加 `source_folder` 冗余列 + `search_acc_folder_time` 复合索引，排序改用 `instant`，执行计划无 TEMP B-TREE）；R11 进度条（改成整库口径「已收 / 服务器总量」，服务器数按文件夹存 `server-total:<folder>` 再求和，本地加 `active=1`）；磁盘 IO（同步期 `wal_autocheckpoint=0`，收完 `checkpoint_wal()` TRUNCATE，344 MB/s → 21–113 MB/s）；重复请求（`refreshLive` 并入 `refresh` 队列）；收完主动 `materialize_graph` 防止用户首次点击承担重建。
+  - **未解决**：R22 长对话打开闪几下（三次没修对，现有方案是 `locating` 状态隐藏后淡入，未真机验证）；搜索慢（15:58 实测 `72454` 前端 24 秒，直连查询 0.008 秒，已加 `mail_page` 后端计时日志待实测定位）。
 - **R32 发信后整屏跳到发信队列**：`App.tsx` 的 `onQueued={() => setPage("outbox")}` 应拿掉，发完留在原地、只弹一句提示。（12-02 记录，未改）
 - **R22 长对话打开时会闪几下**：两次修都没对——第一次是 ResizeObserver 每帧对齐，第二次用 6 个 setTimeout 分拍滚到底，反而 2.4 秒内跳 6 次还把「持续对齐」开关打掉导致翻不动。已在 `2441a5a` 回滚到 14:08 版本。下次的思路：打开时一次 `scrollTop = scrollHeight`，之后的增量靠同帧 `root.scrollTop = root.scrollHeight` 贴底，**不要定时器**。
 - 签名与规则**数据已在库里**（`preferences` 的 `signature:<账号>`、`rules` 表 9 条），但没有从 Mail 导入的 App 内入口——那些数据是一次性脚本灌进去的。爹地换账号或改签名时还得找婉宜，需要一个「从 Mail 导入签名 / 规则」的设置项。
