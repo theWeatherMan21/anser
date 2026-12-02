@@ -6147,7 +6147,10 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
             .count();
-        if payload * 100 / total > 92 {
+        // base64 正文里没有空格；纯英文句子（"Dear all, the shipment is ready…"）
+        // 的字母比例同样超过 92%，只看比例会把它当 base64 解、解不出来就整条丢。
+        let spaced = collected.chars().filter(|c| c.is_whitespace()).count();
+        if payload * 100 / total > 92 && spaced * 100 / total < 5 {
             return match decode_base64_slice(&collected, charset) {
                 Some(decoded) => render_preview(&decoded)
                     .filter(|preview| readable(preview))
