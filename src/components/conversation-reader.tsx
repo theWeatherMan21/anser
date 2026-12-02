@@ -894,13 +894,7 @@ export function ConversationReader({
           jumpedThread.current = selected.mail.id;
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
           jumpedNewest.current = newestId;
-          // 750 封的对话要几百毫秒才把 turn 挂满 DOM，setMessages 之后立刻
-          // 设 scrollTop=scrollHeight 量到的是旧高度，结果停在最上面（爹地
-          // 复报三次的「没停在最新」）。分几拍滚到底：既覆盖首帧，也覆盖
-          // 正文/图片逐步撑高的过程。
-          for (const delay of [0, 60, 250, 600, 1200, 2400]) {
-            window.setTimeout(() => bottom(), delay);
-          }
+          if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
           jumpTo(newestId);
           // 正文加载会撑高布局，跳的那一刻高度还没定；这里持续对齐到
           // 「最新那封的头距离阅读区顶端 < 4px」为止，用户一动就停。
@@ -927,38 +921,23 @@ export function ConversationReader({
       content = stream.current;
     if (!scroll || !content) return;
     const root = scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
-    let settle: ReturnType<typeof setTimeout> | undefined;
-    const alignBottom = () => {
-      if (!anchoring.current) {
-        if (pinned.current) root.scrollTo(0, root.scrollHeight);
-        automaticScrollTop.current = root.scrollTop;
-        return;
-      }
-      // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
-      // 点开旧邮件时用被点的那封当锚点，会把视图拉回旧邮件，正是爹地
-      // 复报的「显示的不是最新的那封」。
-      //
-      // 滚动读写一律走 root：scrollRef 指向的是内容层，真正的滚动节点是
-      // 外层 ScrollArea。正文一加载高度变化就把视图再推偏一次。
-      const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
-      const turn = turns[turns.length - 1];
-      if (!turn) return;
-      const delta =
-        turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
-      // 死区：差不到 4px 就不要重设 scrollTop。以前是无条件 +=，正文里
-      // 一张图、一段字体加载都触发一次重绘，750 封的对话就是闪几十下。
-      if (Math.abs(delta) < 4) {
-        automaticScrollTop.current = root.scrollTop;
-        return;
-      }
-      root.scrollTop += delta;
-      pinned.current = false;
-      automaticScrollTop.current = root.scrollTop;
-    };
     const changed = () => {
-      // 高度连续变化时不要一次变化对一次齐，合并到最后一次之后 150ms。
-      clearTimeout(settle);
-      settle = setTimeout(alignBottom, 150);
+      if (anchoring.current) {
+        // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
+        // 点开旧邮件时用被点的那封当锚点，会把视图拉回旧邮件，正是爹地
+        // 复报的「显示的不是最新的那封」。
+        //
+        // 滚动读写一律走 root：scrollRef 指向的是内容层，真正的滚动节点是
+        // 外层 ScrollArea。jumpTo 之外如果还用 scroll 算差值，正文一加载
+        // 高度变化就把视图再推偏一次。
+        const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
+        const turn = turns[turns.length - 1];
+        if (!turn) return;
+        root.scrollTop +=
+          turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
+        pinned.current = false;
+      } else if (pinned.current) root.scrollTo(0, root.scrollHeight);
+      automaticScrollTop.current = root.scrollTop;
     };
     const scrolled = () => {
       // WebKit also emits scroll during iframe/body layout. Only explicit
@@ -1004,7 +983,6 @@ export function ConversationReader({
     schedule();
     return () => {
       cancelAnimationFrame(frame);
-      clearTimeout(settle);
       observer.disconnect();
       scroll.removeEventListener("scroll", scrolled);
       root.removeEventListener("wheel", interact, true);
