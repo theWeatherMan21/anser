@@ -1264,6 +1264,8 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         drop(registration);
                         header_batch.clear();
                         match result {
+                            // 爹地要全速收完：不做批间限流。收完之后如果还卡，
+                            // 那是别的路径的问题，不该拿收件速度去换。
                             Ok(()) => {}
                             Err(_) if control.is_some_and(|control| control.stopped()) => {
                                 if account_stopped(store, a) {
