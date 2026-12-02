@@ -1284,7 +1284,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 // 已有的一律跳过，只把 UID 记进全集（reconcile 需要完整目录）。
                 if let Some(v) = validity {
                     if local_uids.contains(&uid) {
-                        remote_ids.push(format!("{v}:{uid}"));
+                        // 不在这里 push：17.8 万封每封 format! 一次是白扔掉
+                        // 一秒多，而且 Vec 会反复扩容。reconcile 之前用 ids
+                        // 一次性重建全集（见下方），这里只需放过。
+                        let _ = v;
                         continue;
                     }
                 }
@@ -1613,6 +1616,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 let _ = store.set_setting("sync-backlog", "1");
             }
             if !partial {
+                // 全集一次生成：循环里为了省时间没逐封 push，这里补回来。
+                if let Some(v) = validity {
+                    remote_ids = ids.iter().map(|uid| format!("{v}:{uid}")).collect();
+                }
                 store.reconcile_folder(&a.id, &folder, &remote_ids)?;
                 let _ = store.prune_sync_failures(&a.id, &folder, &ids);
                 store.restore_folder_trust(a, &folder)?;
