@@ -1435,13 +1435,14 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         };
         let matched = messages.len() as u64;
         messages.truncate(q.limit.clamp(1, 5000) as usize);
-        self.snapshot_metadata(&db, messages, matched)
+        self.snapshot_metadata(&db, messages, matched, false)
     }
     pub(crate) fn snapshot_metadata(
         &self,
         db: &Connection,
         messages: Vec<Mail>,
         matched: u64,
+        allow_stale: bool,
     ) -> Result<Snapshot> {
         let revision: i64 = db
             .query_row("SELECT version FROM query_revision WHERE id=1", [], |r| {
@@ -1453,7 +1454,11 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             .lock()
             .map_err(err)?
             .as_ref()
-            .filter(|(cached_revision, _)| *cached_revision == revision)
+            // allow_stale：搜索用。侧栏那几个统计（总量/未读/文件夹）和
+            // 搜索结果无关，但同步每批都改 revision，缓存永远失效，于是
+            // 每次搜索都要把 26 万行重新统计四遍——实测 13 秒。搜索时
+            // 直接用上一次的结果，慢一版不会有人注意。
+            .filter(|(cached_revision, _)| allow_stale || *cached_revision == revision)
             .map(|(_, counts)| counts.clone());
         let (stats, folders, remote_folder_unread, account_starred_unread) = if let Some(counts) =
             cached

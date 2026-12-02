@@ -446,7 +446,8 @@ impl Store {
                     unknown: 0,
                 }
             };
-            let snapshot = self.snapshot_metadata(&tx, messages, matched)?;
+            let searching = !request.query.search.trim().is_empty();
+            let snapshot = self.snapshot_metadata(&tx, messages, matched, searching)?;
             return Ok(Page {
                 snapshot,
                 next_cursor,
