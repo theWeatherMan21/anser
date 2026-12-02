@@ -667,7 +667,21 @@ export function ComposeDialog({
   const sourceMode =
     format === "html" || (format === "markdown" && markdownSource);
   async function translateBody() {
-    if (translating || !aiEnabled || !value) return;
+    if (translating) return;
+    // 这两个提前返回以前是静默的：爹地点了按钮，屏幕上什么都不会发生，
+    // 报错只写进按钮的 tooltip（hover 才看得见）。现在全部给可见反馈。
+    if (!aiEnabled) {
+      const message = t("compose.translateNotConfigured");
+      setTranslateError(message);
+      toast.error(message);
+      return;
+    }
+    if (!value) {
+      const message = t("compose.translateEmptyBody");
+      setTranslateError(message);
+      toast.error(message);
+      return;
+    }
     const plain = richMode
       ? htmlToText(value.html || "") || value.body
       : value.body;
@@ -863,6 +877,11 @@ export function ComposeDialog({
             <TooltipContent>
               {translateError || t("compose.translateBody")}
             </TooltipContent>
+            {translateError ? (
+              <span className="compose-translate-error" role="alert">
+                {translateError}
+              </span>
+            ) : null}
           </Tooltip>
         </div>
       )}

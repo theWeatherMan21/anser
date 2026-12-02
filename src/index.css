@@ -10954,3 +10954,13 @@ body.site-body #root {
   color: var(--muted-foreground);
   font-size: 13px;
 }
+
+/* 写信翻译的报错要就地可见：以前只在按钮 tooltip 里，hover 才出现，
+   看起来就是「点了没反应」。 */
+.compose-translate-error {
+  margin-left: 8px;
+  color: var(--destructive);
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 260px;
+}

@@ -2181,5 +2181,6 @@
   "account.reconcileUnreachable": "打不开",
   "mail.sync.stopAll": "停止收取",
   "mail.sync.allDone": "已收到对齐，本轮共新增 {value0} 封",
-  "mail.sync.folderOnly": "只同步这个文件夹"
+  "mail.sync.folderOnly": "只同步这个文件夹",
+  "compose.translateNotConfigured": "大模型翻译还没启用，去「设置与账号 → AI 智能助手」打开并保存模型配置"
 }
