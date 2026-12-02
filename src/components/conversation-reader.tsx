@@ -734,25 +734,32 @@ export function ConversationReader({
   // 打开对话时把最新那封对齐到顶端；正文（HTML/iframe）加载会改变高度，
   // 所以按「实测偏差 < 4px」判定，而不是固定帧数。
   const alignNewest = useCallback(
-    (budget = 90) => {
+    (budget = 600) => {
       const scroll = scrollRef.current;
       const content =
         stream.current ?? scroll?.querySelector<HTMLElement>(".conversation-stream");
       if (!scroll || !content || userScrolled.current) return;
+      // scrollRef 不一定是真正的滚动节点（ScrollArea 把滚动放在外层），
+      // 拿它算 delta 会永远「没对齐」，于是一路重试到预算用光。
+      const root =
+        scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
       const turns = [
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
       ];
       const newest = turns[turns.length - 1];
       if (!newest) {
+        // 一个 750 封的对话要几秒钟才把最后一个 turn 挂上去，纯帧计数会等不到。
+        // 先把视图滚到底，用户至少能看见最新那封，等节点出现再精确对齐。
+        root.scrollTop = root.scrollHeight;
         if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
         return;
       }
       const delta =
-        newest.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        newest.getBoundingClientRect().top - root.getBoundingClientRect().top;
       if (Math.abs(delta) < 4) {
         anchoring.current = false;
         pinned.current = false;
-        automaticScrollTop.current = scroll.scrollTop;
+        automaticScrollTop.current = root.scrollTop;
         return;
       }
       newest.scrollIntoView({
@@ -885,6 +892,7 @@ export function ConversationReader({
           jumpedThread.current = selected.mail.id;
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
           jumpedNewest.current = newestId;
+          if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
           jumpTo(newestId);
           // 正文加载会撑高布局，跳的那一刻高度还没定；这里持续对齐到
           // 「最新那封的头距离阅读区顶端 < 4px」为止，用户一动就停。
