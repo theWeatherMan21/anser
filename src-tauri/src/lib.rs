@@ -1315,6 +1315,8 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
     let mut round_no = 0u32;
     // 补历史期间把收件箱轮询退到 10 分钟一次，补完恢复。
     network::set_sweep_active(true);
+    // 整轮补历史期间只顺序追加 WAL，不往 4.5GB 主库里随机写。
+    Store::set_no_auto_checkpoint(true);
     loop {
         round_no += 1;
         let mut round = 0u32;
@@ -1334,6 +1336,11 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
         }
     }
     network::set_sweep_active(false);
+    Store::set_no_auto_checkpoint(false);
+    // 收完一次性写回并截断 WAL：唯一一次大的随机写，放在用户不等的时刻。
+    if let Err(e) = store.checkpoint_wal() {
+        let _ = store.log(&format!("收完写回 WAL 失败：{e}"));
+    }
     // 收完主动把对话图建一次：同步期间为了让列表/搜索不被 27 万行的
     // UPDATE 拖住，一直跳过了重建。等用户下一次点列表才建的话，他第一个
     // 动作就要等二十多秒。在这里补，用户看不到。

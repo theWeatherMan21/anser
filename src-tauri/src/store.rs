@@ -13,6 +13,9 @@ struct CachedCounts {
     remote_folder_unread: Vec<RemoteFolderUnread>,
     account_starred_unread: Vec<AccountUnread>,
 }
+static NO_AUTO_CHECKPOINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -257,12 +260,33 @@ impl Store {
         let c = Connection::open(self.root.join("mail.sqlite3")).map_err(err)?;
         c.busy_timeout(std::time::Duration::from_secs(60))
             .map_err(err)?;
+        // 同步期间关掉自动 checkpoint：每写满 4MB 就往 4.5GB 的主库里随机
+        // 写一遍，磁盘写到 344MB/s，界面全排在 IO 后面。改成只顺序追加 WAL，
+        // 收完再一次性 checkpoint + TRUNCATE。
+        if Self::no_auto_checkpoint() {
+            let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
+        }
         // WAL + NORMAL: a crash can lose the last commits but never corrupt the
         // database. Under FULL every batch commit fsyncs, which stretched the
         // writer's lock window on big folders.
         c.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         Ok(c)
+    }
+    pub(crate) fn set_no_auto_checkpoint(on: bool) {
+        NO_AUTO_CHECKPOINT.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn no_auto_checkpoint() -> bool {
+        NO_AUTO_CHECKPOINT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// 收完做一次整体写回并截断 WAL：这是唯一一次大的随机写，发生在
+    /// 用户已经不用等的时候。
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        let db = self.db()?;
+        db.pragma_update(None, "wal_autocheckpoint", 1000)
+            .map_err(err)?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(err)?;
+        Ok(())
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let db = self.db()?;
