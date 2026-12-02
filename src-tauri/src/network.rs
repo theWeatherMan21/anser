@@ -1509,7 +1509,9 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                             .and_then(|s| s.parse::<u32>().ok())
                     })
                     .collect::<Vec<_>>();
-                for chunk in missing.chunks(20000) {
+                // 与标记回读同理：两万个 UID 一条 FETCH 会被服务器掐断，
+                // 而这里一失败就整轮报废。小批 + 失败只放弃本文件夹的日期补齐。
+                for chunk in missing.chunks(500) {
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
@@ -1533,11 +1535,18 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         .map(u32::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
-                    let response = session
-                        .run_command_and_read_response(format!(
-                            "UID FETCH {set} (UID INTERNALDATE)"
-                        ))
-                        .map_err(err)?;
+                    let response = match session.run_command_and_read_response(format!(
+                        "UID FETCH {set} (UID INTERNALDATE)"
+                    )) {
+                        Ok(response) => response,
+                        Err(e) => {
+                            let _ = store.log(&format!(
+                                "{} 文件夹「{}」补齐旧邮件日期中断（{}），跳过这一段，收取继续",
+                                a.email, folder, e
+                            ));
+                            break;
+                        }
+                    };
                     for (uid, date) in internal_dates(&response)? {
                         store.set_server_date(
                             &a.id,

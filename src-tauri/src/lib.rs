@@ -1240,6 +1240,9 @@ fn sync_scope(
             let _ = app.emit("mail-updated", ());
         }
     };
+    // 每轮留一行起点，否则出问题时只能拿本机计数猜这一轮有没有真的在跑。
+    let started_at = std::time::Instant::now();
+    let _ = store.log(&format!("{} {}开始", account.email, scope));
     let result = run(&updated);
     if is_sync_stopped(store, &account, &result) {
         let _ = store.log(&format!(
@@ -1255,8 +1258,11 @@ fn sync_scope(
             account.last_sync = Some(chrono::Utc::now().to_rfc3339());
             account.error = None;
             let _ = store.log(&format!(
-                "{} {}本轮结束，新增 {} 封邮件",
-                account.email, scope, count
+                "{} {}本轮结束，新增 {} 封邮件，用时 {} 秒",
+                account.email,
+                scope,
+                count,
+                started_at.elapsed().as_secs()
             ));
             // The provider keeps accepting the in-memory token, so mail flow is
             // unaffected; record the denied write once per episode instead of
@@ -1306,14 +1312,26 @@ fn sync_scope(
 fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
     let mut count = 0;
     let mut errors = Vec::new();
-    for a in store.accounts()?.into_iter().filter(|a| a.enabled) {
-        match sync_one(store, app, a.clone()) {
-            Ok(n) => {
-                count += n;
+    // 「收到对齐」：一轮下来一封新的都没有，才算追平；否则接着跑下一轮。
+    // 以前只跑一轮（每文件夹 300 秒上限），14 万封要手动点上百次刷新。
+    // 现在点一次刷新就一直收，中途再点一次就是停止（sync_cancelled）。
+    let mut round_no = 0u32;
+    loop {
+        round_no += 1;
+        let mut round = 0u32;
+        for a in store.accounts()?.into_iter().filter(|a| a.enabled) {
+            match sync_one(store, app, a.clone()) {
+                Ok(n) => round += n,
+                Err(e) => errors.push(format!("{}：{}", a.email, e)),
             }
-            Err(e) => {
-                errors.push(format!("{}：{}", a.email, e));
-            }
+        }
+        count += round;
+        let _ = store.log(&format!(
+            "全部文件夹第 {} 轮：新增 {} 封，累计 {} 封",
+            round_no, round, count
+        ));
+        if round == 0 || network::sync_cancelled() {
+            break;
         }
     }
     let _ = app.emit("mail-updated", ());
