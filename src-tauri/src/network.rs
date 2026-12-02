@@ -6010,7 +6010,45 @@ fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
 /// A body part transferred as base64 arrives as a prefix of that payload. The
 /// 512-byte slice is usually a truncated base64 block, so pad and decode what we
 /// can — the first ~370 bytes are always enough for a one-line preview.
-fn decode_base64_slice(text: &str) -> Option<String> {
+/// 正文声明的字符集：土耳其/欧洲客户的信是 windows-1254 / iso-8859-9，
+/// 一律按 UTF-8 解会把 Çağla 变成 �a�la。
+fn declared_charset(text: &str) -> Option<&'static encoding_rs::Encoding> {
+    let head: String = text.chars().take(4096).collect();
+    for line in head.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(at) = lower.find("charset=") else {
+            continue;
+        };
+        let label: String = line[at + 8..]
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            return Some(encoding);
+        }
+    }
+    None
+}
+
+/// 按编码解出字符串。UTF-8 被切片切在字符中间时丢掉尾部半个字符，
+/// 不要塞一个 U+FFFD 进列表——满屏 � 比空着更难看，空着还能等重取。
+fn decode_bytes(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> String {
+    if encoding == encoding_rs::UTF_8 {
+        return match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(error) => {
+                String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+            }
+        };
+    }
+    encoding.decode(bytes).0.into_owned()
+}
+
+fn decode_base64_slice(text: &str, charset: Option<&'static encoding_rs::Encoding>) -> Option<String> {
     let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if squashed.len() < 32
         || !squashed
@@ -6045,7 +6083,10 @@ fn decode_base64_slice(text: &str) -> Option<String> {
         }
     }
     let bytes = bytes?;
-    let decoded = String::from_utf8_lossy(&bytes).to_string();
+    let decoded = decode_bytes(
+        &bytes,
+        charset.unwrap_or(encoding_rs::UTF_8),
+    );
     // Judge garbage by replacement characters, not by "how much of this is
     // letters": an HTML body is mostly markup punctuation and used to fail the
     // letter ratio even though it decodes perfectly.
@@ -6073,7 +6114,14 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
     } else {
         raw
     };
-    let text = String::from_utf8_lossy(raw);
+    // 正文声明的字符集优先：阿里云上土耳其/欧洲客户的信是 windows-1254，
+    // 一律按 UTF-8 解会把人名解成一片 �。
+    let charset = declared_charset(&String::from_utf8_lossy(raw));
+    let owned_text = match charset {
+        Some(encoding) if encoding != encoding_rs::UTF_8 => decode_bytes(raw, encoding),
+        _ => String::from_utf8_lossy(raw).into_owned(),
+    };
+    let text = owned_text.as_str();
     // The server hands back the whole MIME part for some messages, headers
     // included. Judging the payload ratio over the headers made a base64 body
     // look like prose (76% "letters"), so step past them first.
@@ -6084,7 +6132,7 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         .or_else(|| text.find("\n\n").map(|at| &text[at + 2..]))
         .unwrap_or(&text);
     let body = if multipart || stripped.trim().is_empty() {
-        text.as_ref()
+        text
     } else {
         stripped
     };
@@ -6100,14 +6148,16 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
             .count();
         if payload * 100 / total > 92 {
-            return match decode_base64_slice(&collected) {
-                Some(decoded) => render_preview(&decoded).filter(|preview| readable(preview)),
+            return match decode_base64_slice(&collected, charset) {
+                Some(decoded) => render_preview(&decoded)
+                    .filter(|preview| readable(preview))
+                    .filter(|preview| !preview.contains('\u{FFFD}')),
                 None => None,
             };
         }
     }
     let cleaned = render_preview(&collect_body(text, 1200))?;
-    if readable(&cleaned) {
+    if readable(&cleaned) && !cleaned.contains('\u{FFFD}') {
         Some(cleaned)
     } else {
         None
@@ -9506,3 +9556,57 @@ mod saving_inventory_tests {
 
 
 
+
+#[cfg(test)]
+mod charset_tests {
+    use super::{declared_charset, snippet_text};
+
+    fn part(charset: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "Content-Type: text/plain; charset={charset}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn reads_the_declared_charset() {
+        assert_eq!(
+            declared_charset("Content-Type: text/plain; charset=\"windows-1254\"\r\n\r\nx")
+                .map(|e| e.name()),
+            Some("windows-1254")
+        );
+        assert!(declared_charset("no headers here").is_none());
+    }
+
+    #[test]
+    fn decodes_a_turkish_body_instead_of_showing_replacement_characters() {
+        // Ç a ğ l a — 0xC7 0x61 0xF0 0x6C 0x61 in Windows-1254.
+        let raw = part(
+            "windows-1254",
+            b"Merhaba, From: \xC7\x61\xF0\x6C\x61 AKSU. Bu e-posta bir deneme.\r\n",
+        );
+        let out = snippet_text(&raw).expect("turkish body must decode");
+        assert!(out.contains("Çağla AKSU"), "{out}");
+        assert!(!out.contains('\u{FFFD}'), "{out}");
+    }
+
+    #[test]
+    fn drops_a_utf8_slice_cut_mid_character_instead_of_emitting_a_replacement_char() {
+        // “座” is E5 BA A7; cut it after the first byte.
+        let mut body = "Dear 附件报关单请查收核对 Levi Lin 座".as_bytes().to_vec();
+        body.truncate(body.len() - 2);
+        let raw = part("utf-8", &body);
+        let out = snippet_text(&raw);
+        if let Some(preview) = out {
+            assert!(!preview.contains('\u{FFFD}'), "{preview}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_preview_that_could_only_be_rendered_with_replacement_characters() {
+        let raw = part("utf-8", b"From: \xC7\x61\xF0\x6C\x61 AKSU\xFF\xFE broken bytes here");
+        assert!(snippet_text(&raw).is_none());
+    }
+}
