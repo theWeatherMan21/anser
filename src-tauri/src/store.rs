@@ -720,6 +720,20 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         Ok(set)
     }
 
+    /// 所有文件夹的服务器总数之和（每个文件夹单独存，见 server-total:*）。
+    pub fn server_mail_total_all(&self) -> Result<u32> {
+        let db = self.db()?;
+        let mut st = db
+            .prepare("SELECT data FROM preferences WHERE key LIKE 'server-total:%'")
+            .map_err(err)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut total: u64 = 0;
+        for row in rows {
+            total = total.saturating_add(row.map_err(err)?.parse::<u64>().unwrap_or(0));
+        }
+        Ok(total.min(u32::MAX as u64) as u32)
+    }
+
     pub fn count_local_mail(&self) -> Result<u32> {
         self.db()?
             // 只算启用中的来源：停用的文件夹（已删/已隔离）不该进「已收」。

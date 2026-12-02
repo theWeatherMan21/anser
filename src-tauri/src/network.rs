@@ -1220,6 +1220,13 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             }
             let folder_started = std::time::Instant::now();
             server_mail_total = server_mail_total.saturating_add(ids.len() as u32);
+            // 每个文件夹的服务器总数单独存一份：这样进度条任何时刻都能把
+            // 所有文件夹加起来，而不是只算「本轮扫到哪儿」。以前只累加本轮，
+            // 一轮没跑完时「服务器」是残缺的，本地却是全库，两边对不上。
+            let _ = store.set_setting(
+                &format!("server-total:{}", folder),
+                &(ids.len() as u32).to_string(),
+            );
             if only.is_none() && server_mail_total > 0 {
                 // Publish the running total: the sidebar can show a whole
                 // mailbox number minutes after startup, not 50 minutes later.
