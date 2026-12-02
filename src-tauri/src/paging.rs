@@ -351,6 +351,7 @@ impl Store {
         self.read_listing_opts(request.query.list_mode, searching, &mut |tx, revision| {
             let reset = old.as_ref().is_some_and(|c| c.revision != revision);
             let cursor = old.as_ref().filter(|_| !reset);
+            let t_start = std::time::Instant::now();
             let cte = units(request, true);
             let size = request.query.limit.clamp(1, 200) as usize;
             let mut page_values = bindings(request, from, before, true);
@@ -378,9 +379,11 @@ impl Store {
                 FROM summary LEFT JOIN page_ids p ON 1
                 LEFT JOIN message_listing listing ON listing.id=p.id
                 ORDER BY p.instant DESC,p.id ASC");
+            let t_prepare = std::time::Instant::now();
             let mut stmt = tx.prepare(&sql).map_err(err)?;
             let mut rows = stmt.query(params_from_iter(page_values.iter())).map_err(err)?;
             let first = rows.next().map_err(err)?.ok_or("分页内部状态无效")?;
+            let t_query = std::time::Instant::now();
             let matched: u64 = first.get(7).map_err(err)?;
             if cursor.is_some() && !first.get::<_, bool>(8).map_err(err)? {
                 return Err("分页位置无效，请重新搜索".into());
@@ -446,8 +449,26 @@ impl Store {
                     unknown: 0,
                 }
             };
+            let t_rows = std::time::Instant::now();
             let searching = !request.query.search.trim().is_empty();
             let snapshot = self.snapshot_metadata(&tx, messages, matched, searching)?;
+            // 搜索分段计时：一次 13 秒的搜索到底花在「分组 CTE / 主查询 /
+            // 逐行解析 / 侧栏统计」哪一段，靠这个分辨，不靠推断。
+            if searching {
+                let t_snap = std::time::Instant::now();
+                let _ = self.log_diagnostic(
+                    "INFO",
+                    "perf",
+                    &format!(
+                        "mail_page.seg q=\"{}\" prepare={}ms query={}ms rows={}ms snapshot={}ms",
+                        request.query.search.trim(),
+                        t_prepare.duration_since(t_start).as_millis(),
+                        t_query.duration_since(t_prepare).as_millis(),
+                        t_rows.duration_since(t_query).as_millis(),
+                        t_snap.duration_since(t_rows).as_millis(),
+                    ),
+                );
+            }
             return Ok(Page {
                 snapshot,
                 next_cursor,
