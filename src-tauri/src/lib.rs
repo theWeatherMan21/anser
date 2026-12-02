@@ -1201,13 +1201,25 @@ fn sync_watch_inbox(
     result
 }
 #[tauri::command]
-fn sync_progress(state: tauri::State<'_, AppState>) -> network::SyncProgress {
+async fn sync_progress(
+    state: tauri::State<'_, AppState>,
+) -> Result<network::SyncProgress> {
+    // 这个命令每 5 秒被前端调一次，以前同步执行、在主线程上跑 count(*)，
+    // 一次几百毫秒，正好卡在用户点击之前。改到 blocking 线程池。
+    let store = state.store.clone();
+    Ok(
+        tauri::async_runtime::spawn_blocking(move || sync_progress_inner(&store))
+            .await
+            .unwrap_or_else(|_| network::sync_progress()),
+    )
+}
+fn sync_progress_inner(store: &crate::store::Store) -> network::SyncProgress {
     let mut progress = network::sync_progress();
     // 总数是整库口径：本地 = 所有启用来源的行数（以前漏了 active=1，
     // 把停用的也算进去，才会出现 30 万对 12 万）；服务器 = 本轮各文件夹
     // UID 数之和。两者同源同轮，差值才是「还差多少没到」。
-    progress.all_local_total = state.store.count_local_mail().unwrap_or(0);
-    progress.all_server_total = state.store.server_mail_total_all().unwrap_or(0);
+    progress.all_local_total = store.count_local_mail().unwrap_or(0);
+    progress.all_server_total = store.server_mail_total_all().unwrap_or(0);
     progress
 }
 

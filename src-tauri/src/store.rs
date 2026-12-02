@@ -13,6 +13,9 @@ struct CachedCounts {
     remote_folder_unread: Vec<RemoteFolderUnread>,
     account_starred_unread: Vec<AccountUnread>,
 }
+static LOCAL_COUNT_CACHE: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
+    std::sync::Mutex::new(None);
+
 static NO_AUTO_CHECKPOINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -33,7 +36,7 @@ impl Store {
             counters_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,hash TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(account_id,hash)); CREATE TABLE IF NOT EXISTS sources(account_id TEXT,folder TEXT,remote_id TEXT,mail_id TEXT,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(account_id,folder,remote_id)); CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,position INTEGER,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,time TEXT,message TEXT); CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,status TEXT,data TEXT,raw BLOB); CREATE INDEX IF NOT EXISTS messages_account ON messages(account_id);").map_err(err)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,hash TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(account_id,hash)); CREATE TABLE IF NOT EXISTS sources(account_id TEXT,folder TEXT,remote_id TEXT,mail_id TEXT,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(account_id,folder,remote_id)); CREATE INDEX IF NOT EXISTS sources_active ON sources(active,mail_id); CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,position INTEGER,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,time TEXT,message TEXT); CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,status TEXT,data TEXT,raw BLOB); CREATE INDEX IF NOT EXISTS messages_account ON messages(account_id);").map_err(err)?;
         let has_position: bool = db
             .prepare("PRAGMA table_info(accounts)")
             .map_err(err)?
@@ -759,13 +762,28 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
     }
 
     pub fn count_local_mail(&self) -> Result<u32> {
-        self.db()?
+        // 33 万行的 count(*) 每次几百毫秒，而前端每 5 秒轮询一次进度。
+        // 60 秒缓存一次就够：进度条不需要秒级精确，界面响应更要紧。
+        let now = std::time::Instant::now();
+        {
+            let guard = LOCAL_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, n)) = *guard {
+                if now.duration_since(at).as_secs() < 60 {
+                    return Ok(n);
+                }
+            }
+        }
+        let count = self.db()?
             // 只算启用中的来源：停用的文件夹（已删/已隔离）不该进「已收」。
             .query_row("SELECT count(*) FROM sources WHERE active=1", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|count| count.max(0) as u32)
-            .map_err(err)
+            .map_err(err)?;
+        *LOCAL_COUNT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((now, count));
+        Ok(count)
     }
 
     /// Messages in one folder that still have no list preview, newest first.
