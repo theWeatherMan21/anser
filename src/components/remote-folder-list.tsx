@@ -113,7 +113,10 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     const target = event.target as HTMLElement | null;
     if (!target || target.closest("[data-no-drag]")) return;
     const row = target.closest<HTMLElement>(".remote-folder-row");
-    if (!row || row.dataset.folderReorder !== "true") return;
+    // 以前这里要求 dataset.folderReorder === "true"，但全项目没有任何地方
+    // 设置过这个属性——所以 beginDrag 永远在第一行就 return，爹地点了三次
+    // 都说「拖不动」。要不要拖只看有没有 onReorder（第 112 行已判断）。
+    if (!row) return;
     pending.current = {
       path: row.dataset.folderPath ?? "",
       parent: row.dataset.folderParent ?? "",
