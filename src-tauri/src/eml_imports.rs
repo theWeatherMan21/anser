@@ -241,7 +241,9 @@ impl Store {
                     Ok(ImportJob {
                         id: r.get(0)?,
                         account_id: r.get(1)?,
-                        folder: r.get(2)?,
+                        // 导入任务来自 IMAP 文件夹，库里存的是 modified UTF-7
+                        // 原文（Jevon &fsQ-），界面上要显示成「Jevon 组」。
+                        folder: crate::remote::display_name(&r.get::<_, String>(2)?),
                         status: r.get(3)?,
                         bytes: r.get(4)?,
                         error: r.get(5)?,
