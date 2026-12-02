@@ -318,6 +318,25 @@ impl Store {
         })
     }
     pub fn mail_page(&self, request: &PageRequest) -> Result<Page> {
+        let started = std::time::Instant::now();
+        let page = self.mail_page_inner(request);
+        // 后端耗时落盘：前端测到 24 秒时，得能一眼分出是查询慢还是
+        // 等锁/等 IPC 慢。只写诊断文件。
+        if !request.query.search.trim().is_empty() {
+            self.log_diagnostic(
+                "INFO",
+                "perf",
+                &format!(
+                    "mail_page q=\"{}\" {:.0}ms ok={}",
+                    request.query.search.trim(),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    page.is_ok()
+                ),
+            );
+        }
+        page
+    }
+    fn mail_page_inner(&self, request: &PageRequest) -> Result<Page> {
         let from = date_bound(&request.date_from)?;
         let before = date_bound(&request.date_before)?;
         if from.zip(before).is_some_and(|(a, b)| a >= b) {
