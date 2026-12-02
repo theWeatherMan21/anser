@@ -715,6 +715,10 @@ export function ConversationReader({
     [selected.mail.id]: selected,
   });
   const [error, setError] = useState("");
+  // 打开长对话时先藏住阅读区，让底下的拉底、跳转、对齐、ResizeObserver
+  // 修正全部在不可见状态下跑完、稳定后再淡入。爹地看到的是「点开停顿极短，
+  // 然后直接是最后一封」，而不是闪几下。
+  const [locating, setLocating] = useState(false);
   const [retry, setRetry] = useState(0);
   const [newBelow, setNewBelow] = useState(false);
   const [loadedThread, setLoadedThread] = useState("");
@@ -892,6 +896,9 @@ export function ConversationReader({
         // 后续 revision 变化（同步、刷新）不再动滚动位置。
         if (jumpedThread.current !== selected.mail.id) {
           jumpedThread.current = selected.mail.id;
+          setLocating(true);
+          // 兜底：再怎么折腾，3 秒后必须露出来，绝不能卡白屏。
+          window.setTimeout(() => setLocating(false), 3000);
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
           jumpedNewest.current = newestId;
           if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -921,6 +928,7 @@ export function ConversationReader({
       content = stream.current;
     if (!scroll || !content) return;
     const root = scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
+    let stable: number | undefined;
     const changed = () => {
       if (anchoring.current) {
         // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
@@ -933,8 +941,16 @@ export function ConversationReader({
         const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
         const turn = turns[turns.length - 1];
         if (!turn) return;
-        root.scrollTop +=
+        const delta =
           turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
+        // 位置已经对上了：150ms 内没有新的高度变化就露出来。
+        if (Math.abs(delta) < 4) {
+          clearTimeout(stable);
+          stable = window.setTimeout(() => setLocating(false), 150);
+          automaticScrollTop.current = root.scrollTop;
+          return;
+        }
+        root.scrollTop += delta;
         pinned.current = false;
       } else if (pinned.current) root.scrollTo(0, root.scrollHeight);
       automaticScrollTop.current = root.scrollTop;
@@ -983,6 +999,7 @@ export function ConversationReader({
     schedule();
     return () => {
       cancelAnimationFrame(frame);
+      clearTimeout(stable);
       observer.disconnect();
       scroll.removeEventListener("scroll", scrolled);
       root.removeEventListener("wheel", interact, true);
@@ -1109,7 +1126,7 @@ export function ConversationReader({
           </ScrollArea>
         ) : (
           <ScrollArea
-            className="reader-scroll conversation-scroll"
+            className={`reader-scroll conversation-scroll${locating ? " locating" : ""}`}
             type="always"
             viewportRef={scrollRef}
             viewportProps={

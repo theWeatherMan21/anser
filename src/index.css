@@ -10964,3 +10964,11 @@ body.site-body #root {
   line-height: 1.4;
   max-width: 260px;
 }
+
+/* 打开长对话时先藏住内容，等滚动与高度都稳定再淡入，避免看见过程里的连跳 */
+.conversation-scroll .conversation-stream {
+  transition: opacity 0.12s ease-out;
+}
+.conversation-scroll.locating .conversation-stream {
+  opacity: 0;
+}
