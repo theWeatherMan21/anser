@@ -5828,7 +5828,8 @@ export default function App({
         }}
         accounts={data.accounts}
         onSent={() => void refresh()}
-        onQueued={() => setPage("outbox")}
+        // 发完信不要整屏跳到发信队列：爹地要的是留在原地看这封信的结果。
+        // 队列状态由顶层的发送提示和「发送记录」入口承担。
       />
       <Dialog
         open={!!recon}
