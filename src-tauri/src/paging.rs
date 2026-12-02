@@ -545,7 +545,8 @@ mod tests {
         let store = Store::new(root).expect("打开库");
         let words = std::env::var("ANSER_BENCH_WORDS")
             .unwrap_or_else(|_| "Nor,MERSIN,terramar".into());
-        for word in words.split(',') {
+        // 每个词跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
+        for word in words.split(',').flat_map(|w| [w, w]) {
             let mut q = crate::tests::query();
             q.search = word.to_string();
             let request = PageRequest {
@@ -556,12 +557,10 @@ mod tests {
             };
             let started = std::time::Instant::now();
             let result = store.mail_page(&request);
-            println!(
-                "BENCH {} {:?} ok={}",
-                word,
-                started.elapsed(),
-                result.is_ok()
-            );
+            match &result {
+                Ok(_) => println!("BENCH {} {:?} ok", word, started.elapsed()),
+                Err(e) => println!("BENCH {} {:?} ERR {e}", word, started.elapsed()),
+            }
         }
     }
     use crate::{
