@@ -5067,6 +5067,12 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
     if a.protocol != "imap" || limit == 0 {
         return Ok(0);
     }
+    // 同步在跑的时候不补预览：它会另开一条 IMAP 连接、抢同一条网络和
+    // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。等同步这轮结束，
+    // 前端 40 秒的轮询自然会补上，不差这一会儿。
+    if sync_progress().active {
+        return Ok(0);
+    }
     let pending = store.pending_previews(&a.id, folder, limit)?;
     backfill_rows(store, a, folder, pending)
 }
@@ -5088,6 +5094,10 @@ fn backfill_rows(
     examine_verified(&mut session, folder)?;
     let mut filled = 0u32;
     let mut answers = 0u32;
+    // 解析失败以前是每封写一条日志，实测 14 秒的采样全耗在 Store::log 上，
+    // 比查询本身还重。改成累计计数 + 末尾一条汇总。
+    let mut missing = 0u32;
+    let mut missing_sample: Vec<String> = Vec::new();
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Small batches: a 120-UID FETCH comes back short from this provider and
     // silently drops the tail of the set, which looked like "these mails have
@@ -5151,12 +5161,15 @@ fn backfill_rows(
                 answers += fetches.len() as u32;
                 for fetch in fetches.iter() {
                     if snippet_of(fetch).is_none() && answers < 400 {
-                        let _ = store.log(&format!(
-                            "预览解析失败：uid={:?} 正文切片={:?} 分段数={}",
-                            fetch.uid,
-                            fetch.text().map(|t| t.len()),
-                            fetch.parts().count()
-                        ));
+                        missing += 1;
+                        if missing_sample.len() < 5 {
+                            missing_sample.push(format!(
+                                "uid={:?} 切片={:?} 分段={}",
+                                fetch.uid,
+                                fetch.text().map(|t| t.len()),
+                                fetch.parts().count()
+                            ));
+                        }
                     }
                     let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text))
                     else {
@@ -5204,7 +5217,7 @@ fn backfill_rows(
             continue;
         }
         let Ok(fetches) = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[TEXT]<0.4096>)") else {
-            let _ = store.log(&format!("预览补救：uid {uid} 请求失败"));
+            missing += 1;
             continue;
         };
         let mut wrote = false;
@@ -5224,18 +5237,20 @@ fn backfill_rows(
             }
         }
         if !wrote {
-            let _ = store.log(&format!(
-                "预览补救：uid {uid} 正文切片 4096 仍提不出可读文本（{} 封）",
-                targets.len()
-            ));
+            missing += targets.len() as u32;
         }
     }
     best_effort_imap_logout(session);
     let left = pending.len().saturating_sub(filled as usize);
-    if filled > 0 || left > 0 {
+    if filled > 0 || left > 0 || missing > 0 {
         let _ = store.log(&format!(
-            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），请求 {} 封／服务端应答 {answers} 条，{left} 封取不到正文",
-            pending.len()
+            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），请求 {} 封／服务端应答 {answers} 条，{left} 封取不到正文，解析失败 {missing} 次{}",
+            pending.len(),
+            if missing_sample.is_empty() {
+                String::new()
+            } else {
+                format!("（样本：{}）", missing_sample.join(" | "))
+            }
         ));
     }
     Ok(filled)
