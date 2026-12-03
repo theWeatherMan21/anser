@@ -385,14 +385,14 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && !request.query.attachments_only
         && request.query.tag.is_empty();
     if folder_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 800),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 5000),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
         units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
     }
     if narrow {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 800),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 5000),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
@@ -602,8 +602,10 @@ impl Store {
                     "INFO",
                     "perf",
                     &format!(
-                        "mail_page.seg q=\"{}\" prepare={}ms query={}ms rows={}ms snapshot={}ms",
+                        "mail_page.seg q=\"{}\" folder=\"{}\" mode={:?} prepare={}ms query={}ms rows={}ms snapshot={}ms",
                         request.query.search.trim(),
+                        request.query.folder,
+                        request.query.list_mode,
                         t_prepare.duration_since(t_start).as_millis(),
                         t_query.duration_since(t_prepare).as_millis(),
                         t_rows.duration_since(t_query).as_millis(),
@@ -691,12 +693,23 @@ mod tests {
             for round in 0..2 {
                 let mut fq = crate::tests::query();
                 fq.folder = folder.clone();
+                // App 里切文件夹是带账号的（选中某个账号），bench 必须照抄，
+                // 否则测的是「全部账号」这个 App 永远不会走的路径。
+                if let Ok(acc) = std::env::var("ANSER_BENCH_ACCOUNT") {
+                    fq.account_id = acc;
+                }
                 let freq = PageRequest {
                     query: fq,
                     cursor: String::new(),
                     date_from: String::new(),
                     date_before: String::new(),
                 };
+                // 打出实际走的 SQL，确认是不是快路径（含 top_roots）。
+                let sql = units(&freq, true);
+                println!(
+                    "BENCH folder#{round} path={}",
+                    if sql.contains("top_roots") { "fast" } else { "full" }
+                );
                 let started = std::time::Instant::now();
                 let result = store.mail_page(&freq);
                 match &result {
