@@ -105,6 +105,11 @@ pub fn initialize(db: &Connection) -> Result<()> {
         -- 全部成员行展开再做 ROW_NUMBER 排序，26 万行 1.3 秒。
         CREATE INDEX IF NOT EXISTS conv_counts_time ON conversation_counts(trashed,last_instant DESC);
         CREATE INDEX IF NOT EXISTS conv_counts_folder ON conversation_counts(source_folder,last_instant DESC);
+        -- 一个对话可以横跨多个文件夹（库里有 2,169 个），所以「对话在哪个
+        -- 文件夹、最近一封是什么时候」必须是独立的多对多表，不能塞进
+        -- conversation_counts（它的主键是 root，一个对话只能有一行）。
+        CREATE TABLE IF NOT EXISTS conversation_folder_index(root TEXT NOT NULL,account_id TEXT NOT NULL,source_folder TEXT NOT NULL,last_instant REAL,PRIMARY KEY(root,account_id,source_folder));
+        CREATE INDEX IF NOT EXISTS cfi_folder ON conversation_folder_index(account_id,source_folder,last_instant DESC,root);
         DROP TRIGGER IF EXISTS listing_update;
         CREATE TRIGGER listing_update AFTER UPDATE OF data,account_id,id ON messages BEGIN
             UPDATE message_listing SET id=NEW.id,account_id=NEW.account_id,data=json_set(NEW.data,'$.body','') WHERE id=OLD.id;
@@ -158,13 +163,25 @@ fn projection_revision(db: &Connection) -> Result<i64> {
 pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(err)?;
     let revision = graph_revision(&tx)?;
-    if revision != projection_revision(&tx)? {
+    // 新加的 conversation_folder_index 在老库里是空的；只看修订号会跳过
+    // 重建，切文件夹就永远报「没有对话」。这里把「索引表为空」也当作需要
+    // 重建的信号。
+    let index_empty = tx
+        .query_row("SELECT COUNT(*) FROM conversation_folder_index", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| n == 0)
+        .unwrap_or(true);
+    if revision != projection_revision(&tx)? || index_empty {
         let (graph, members) = conversation::projection(&tx)?;
         tx.execute_batch("DELETE FROM conversation_members; DELETE FROM conversation_counts;")
             .map_err(err)?;
         {
             let mut insert = tx
-                .prepare("INSERT INTO conversation_members VALUES(?1,?2,?3)")
+                // 必须写明列：表后来多了 account_id/source_folder/instant 三列，
+                // 不带列名的 VALUES 会因为列数不匹配整条失败（错误被外层吞掉，
+                // 表现就是 conversation_folder_index 一直是空的）。
+                .prepare("INSERT INTO conversation_members(mail_id,root,trashed) VALUES(?1,?2,?3)")
                 .map_err(err)?;
             for m in members {
                 insert
@@ -193,6 +210,14 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
                  FROM conversation_members cm
                  JOIN search_documents d ON d.mail_id=cm.mail_id
                  GROUP BY cm.root,cm.trashed;",
+            )
+            .map_err(err)?;
+            tx.execute_batch(
+                "DELETE FROM conversation_folder_index;
+                 INSERT INTO conversation_folder_index(root,account_id,source_folder,last_instant)
+                 SELECT DISTINCT cm.root,d.account_id,d.source_folder,MAX(d.instant) OVER (PARTITION BY cm.root,d.account_id,d.source_folder)
+                 FROM conversation_members cm
+                 JOIN search_documents d ON d.mail_id=cm.mail_id;",
             )
             .map_err(err)?;
         }
@@ -360,7 +385,7 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && !request.query.attachments_only
         && request.query.tag.is_empty();
     if folder_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE source_folder=?9 AND trashed=0 ORDER BY last_instant DESC LIMIT 800),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 800),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
