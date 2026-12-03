@@ -263,12 +263,13 @@ impl Store {
         let c = Connection::open(self.root.join("mail.sqlite3")).map_err(err)?;
         c.busy_timeout(std::time::Duration::from_secs(60))
             .map_err(err)?;
-        // 同步期间关掉自动 checkpoint：每写满 4MB 就往 4.5GB 的主库里随机
-        // 写一遍，磁盘写到 344MB/s，界面全排在 IO 后面。改成只顺序追加 WAL，
-        // 收完再一次性 checkpoint + TRUNCATE。
-        if Self::no_auto_checkpoint() {
-            let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
-        }
+        // 所有连接一律关掉自动 checkpoint。这是每连接的 pragma，只在某个
+        // 连接上设 0 没用——同步每批都新开连接，新连接拿到的还是默认 1000
+        // 页，于是 WAL 一路涨到 400MB+，下一次提交要把几百 MB 写回主库，
+        // 实测有一次提交 16 秒，用户此时点什么都排在它后面。
+        // 改成：平时只顺序追加 WAL，由 sync 侧按体积主动 PASSIVE checkpoint，
+        // 收完再 TRUNCATE。
+        let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
         // WAL + NORMAL: a crash can lose the last commits but never corrupt the
         // database. Under FULL every batch commit fsyncs, which stretched the
         // writer's lock window on big folders.
@@ -284,6 +285,20 @@ impl Store {
     }
     /// 收完做一次整体写回并截断 WAL：这是唯一一次大的随机写，发生在
     /// 用户已经不用等的时候。
+    /// WAL 涨到阈值就摊一次 PASSIVE checkpoint（不阻塞读者）。别攒到
+    /// 几百 MB 一次性还账，那一次就是十几秒。
+    pub fn maybe_checkpoint_wal(&self, threshold_mb: u64) {
+        let path = self.root.join("mail.sqlite3-wal");
+        let big = std::fs::metadata(&path)
+            .map(|m| m.len() / (1024 * 1024) >= threshold_mb)
+            .unwrap_or(false);
+        if !big {
+            return;
+        }
+        if let Ok(db) = self.db() {
+            let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
     pub fn checkpoint_wal(&self) -> Result<()> {
         let db = self.db()?;
         db.pragma_update(None, "wal_autocheckpoint", 1000)

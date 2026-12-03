@@ -1278,6 +1278,9 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         );
                         drop(registration);
                         header_batch.clear();
+                        // 每批写完后看 WAL 体积：涨到 100MB 就摊一次
+                        // PASSIVE checkpoint，别攒成几百 MB 一次性还账。
+                        store.maybe_checkpoint_wal(100);
                         match result {
                             // 爹地要全速收完：不做批间限流。收完之后如果还卡，
                             // 那是别的路径的问题，不该拿收件速度去换。
