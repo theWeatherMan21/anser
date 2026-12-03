@@ -428,21 +428,33 @@ impl Store {
                 && (request.query.search_field.is_empty()
                     || request.query.search_field == "body")
             {
-                let coverage_sql = format!(
-                    "SELECT COALESCE(SUM(d.body_known),0),COUNT(*)-COALESCE(SUM(d.body_known),0) {}",
-                    filtered(false)
-                );
-                tx.query_row(
-                    &coverage_sql,
-                    params_from_iter(bindings(request, from, before, false).iter()),
-                    |r| {
+                // 覆盖率只数「这一页命中的那些邮件」，直接用这一页的 mail_id
+                // 去查（最多 200 个主键）。以前这里走 filtered(false)——同一套
+                // 过滤条件再展开一遍且不物化，等于把 26 万行重新扫一次，实测
+                // 这一句就要 15 秒。
+                if messages.is_empty() {
+                    Coverage {
+                        known: 0,
+                        unknown: 0,
+                    }
+                } else {
+                    let placeholders = vec!["?"; messages.len()].join(",");
+                    let coverage_sql = format!(
+                        "SELECT COALESCE(SUM(body_known),0),COUNT(*)-COALESCE(SUM(body_known),0)
+                         FROM search_documents WHERE mail_id IN ({placeholders})"
+                    );
+                    let params: Vec<&dyn rusqlite::ToSql> = messages
+                        .iter()
+                        .map(|m| &m.id as &dyn rusqlite::ToSql)
+                        .collect();
+                    tx.query_row(&coverage_sql, params_from_iter(params), |r| {
                         Ok(Coverage {
                             known: r.get(0)?,
                             unknown: r.get(1)?,
                         })
-                    },
-                )
-                .map_err(err)?
+                    })
+                    .map_err(err)?
+                }
             } else {
                 Coverage {
                     known: 0,
@@ -457,7 +469,8 @@ impl Store {
             let snapshot = self.snapshot_metadata(&tx, messages, matched, true)?;
             // 搜索分段计时：一次 13 秒的搜索到底花在「分组 CTE / 主查询 /
             // 逐行解析 / 侧栏统计」哪一段，靠这个分辨，不靠推断。
-            if searching {
+            // 切文件夹也要记：以前只有搜索打点，切文件夹一直是瞎的。
+            if true {
                 let t_snap = std::time::Instant::now();
                 let _ = self.log_diagnostic(
                     "INFO",
