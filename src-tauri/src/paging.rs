@@ -60,17 +60,51 @@ pub fn initialize(db: &Connection) -> Result<()> {
         if !has {
             let _ = tx.execute("ALTER TABLE conversation_counts ADD COLUMN last_instant REAL", []);
         }
+        let has = tx
+            .prepare("SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='source_folder'")
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(true);
+        if !has {
+            let _ = tx.execute(
+                "ALTER TABLE conversation_counts ADD COLUMN source_folder TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
+        for (column, decl) in [
+            ("account_id", "TEXT NOT NULL DEFAULT ''"),
+            ("source_folder", "TEXT NOT NULL DEFAULT ''"),
+            ("instant", "REAL"),
+        ] {
+            let has = tx
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('conversation_members') WHERE name='{column}'"
+                ))
+                .and_then(|mut s| s.exists([]))
+                .unwrap_or(true);
+            if !has {
+                let _ = tx.execute(
+                    &format!("ALTER TABLE conversation_members ADD COLUMN {column} {decl}"),
+                    [],
+                );
+            }
+        }
     }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS query_revision(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
         INSERT OR IGNORE INTO query_revision VALUES(1,1);
         CREATE TABLE IF NOT EXISTS graph_projection(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
         INSERT OR IGNORE INTO graph_projection VALUES(1,-1);
-        CREATE TABLE IF NOT EXISTS conversation_members(mail_id TEXT PRIMARY KEY,root TEXT NOT NULL,trashed INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS conversation_members(mail_id TEXT PRIMARY KEY,root TEXT NOT NULL,trashed INTEGER NOT NULL,account_id TEXT NOT NULL DEFAULT '',source_folder TEXT NOT NULL DEFAULT '',instant REAL);
         CREATE INDEX IF NOT EXISTS conversation_members_root ON conversation_members(root,trashed);
-        CREATE TABLE IF NOT EXISTS conversation_counts(root TEXT NOT NULL,trashed INTEGER NOT NULL,count INTEGER NOT NULL,last_instant REAL,PRIMARY KEY(root,trashed));
+        -- 切具体文件夹也要能走索引取最近 N 个对话，否则只能全表展开再排序。
+        CREATE INDEX IF NOT EXISTS cm_folder_time ON conversation_members(account_id,source_folder,instant DESC,root);
+        -- 切文件夹的查询只按 source_folder 过滤（账号由 where 子句兜），
+        -- 没有 account_id 前缀就用不上上面那条复合索引。
+        CREATE INDEX IF NOT EXISTS cm_folder_only ON conversation_members(source_folder,instant DESC,root);
+        CREATE TABLE IF NOT EXISTS conversation_counts(root TEXT NOT NULL,trashed INTEGER NOT NULL,count INTEGER NOT NULL,last_instant REAL,source_folder TEXT NOT NULL DEFAULT '',PRIMARY KEY(root,trashed));
         -- 切文件夹要按「最近一封」倒序取前 200 个对话。没有这一列时，只能把
         -- 全部成员行展开再做 ROW_NUMBER 排序，26 万行 1.3 秒。
         CREATE INDEX IF NOT EXISTS conv_counts_time ON conversation_counts(trashed,last_instant DESC);
+        CREATE INDEX IF NOT EXISTS conv_counts_folder ON conversation_counts(source_folder,last_instant DESC);
         DROP TRIGGER IF EXISTS listing_update;
         CREATE TRIGGER listing_update AFTER UPDATE OF data,account_id,id ON messages BEGIN
             UPDATE message_listing SET id=NEW.id,account_id=NEW.account_id,data=json_set(NEW.data,'$.body','') WHERE id=OLD.id;
@@ -137,11 +171,25 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
                     .execute(params![m.id, m.root, m.trashed])
                     .map_err(err)?;
             }
+            // 成员表补上账号/文件夹/时间三列：切具体文件夹时靠
+            // (account_id,source_folder,instant DESC) 覆盖索引取最近 800 个对话，
+            // 不用展开全部 26 万行。
+            tx.execute_batch(
+                "UPDATE conversation_members SET
+                   account_id=COALESCE((SELECT account_id FROM search_documents WHERE mail_id=conversation_members.mail_id),''),
+                   source_folder=COALESCE((SELECT source_folder FROM search_documents WHERE mail_id=conversation_members.mail_id),''),
+                   instant=(SELECT instant FROM search_documents WHERE mail_id=conversation_members.mail_id);",
+            )
+            .map_err(err)?;
             // last_instant 直接从刚插好的成员表算：按 root 取最新一封的时间。
             // 一次 GROUP BY，比回去改 projection 的返回结构小得多。
             tx.execute_batch(
-                "INSERT INTO conversation_counts(root,trashed,count,last_instant)
-                 SELECT cm.root,cm.trashed,COUNT(*),MAX(d.instant)
+                "INSERT INTO conversation_counts(root,trashed,count,last_instant,source_folder)
+                 SELECT cm.root,cm.trashed,COUNT(*),MAX(d.instant),
+                   COALESCE((SELECT d2.source_folder FROM conversation_members cm2
+                             JOIN search_documents d2 ON d2.mail_id=cm2.mail_id
+                             WHERE cm2.root=cm.root AND cm2.trashed=cm.trashed
+                             ORDER BY d2.instant DESC LIMIT 1),'')
                  FROM conversation_members cm
                  JOIN search_documents d ON d.mail_id=cm.mail_id
                  GROUP BY cm.root,cm.trashed;",
@@ -301,6 +349,23 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && request.query.remote_folder.is_empty()
         && request.query.tag.is_empty()
         && request.query.account_id.is_empty();
+    // 切具体文件夹（folder 非空、无搜索无其它筛选）也走快路径：靠
+    // (account_id,source_folder,instant DESC) 覆盖索引按文件夹取最近 800 个
+    // 对话。以前 folder 非空就落回老路径，把 26 万成员行全部展开排序，
+    // 实测 1.3 秒——爹地点的正是这个动作。
+    let folder_only = !request.query.folder.is_empty()
+        && request.query.search.trim().is_empty()
+        && !request.query.unread_only
+        && !request.query.starred_only
+        && !request.query.attachments_only
+        && request.query.tag.is_empty();
+    if folder_only {
+        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE source_folder=?9 AND trashed=0 ORDER BY last_instant DESC LIMIT 800),
+        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
+        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
+        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
+        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
+    }
     if narrow {
         return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 800),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
@@ -596,7 +661,26 @@ mod tests {
         if let Ok(db) = store.db() {
             let _ = materialize_graph(&db);
         }
-        // 空词 = 切文件夹的路径（无搜索、无筛选）。
+        // 具体文件夹路径：爹地点 Jevon 走的就是这条。
+        if let Ok(folder) = std::env::var("ANSER_BENCH_FOLDER") {
+            for round in 0..2 {
+                let mut fq = crate::tests::query();
+                fq.folder = folder.clone();
+                let freq = PageRequest {
+                    query: fq,
+                    cursor: String::new(),
+                    date_from: String::new(),
+                    date_before: String::new(),
+                };
+                let started = std::time::Instant::now();
+                let result = store.mail_page(&freq);
+                match &result {
+                    Ok(_) => println!("BENCH folder#{round} {:?} ok", started.elapsed()),
+                    Err(e) => println!("BENCH folder#{round} {:?} ERR {e}", started.elapsed()),
+                }
+            }
+        }
+        // 空词 = 全部邮件（无搜索、无筛选）。
         let words = std::env::var("ANSER_BENCH_WORDS")
             .unwrap_or_else(|_| ",Nor,MERSIN,terramar".into());
         // 每项跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
