@@ -50,13 +50,27 @@ struct Cursor {
 }
 pub fn initialize(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(err)?;
+    // 老库的 conversation_counts 没有 last_instant，CREATE TABLE IF NOT EXISTS
+    // 不会补列，必须先 ALTER；重复执行会报 duplicate column，吞掉即可。
+    {
+        let has = tx
+            .prepare("SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='last_instant'")
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(true);
+        if !has {
+            let _ = tx.execute("ALTER TABLE conversation_counts ADD COLUMN last_instant REAL", []);
+        }
+    }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS query_revision(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
         INSERT OR IGNORE INTO query_revision VALUES(1,1);
         CREATE TABLE IF NOT EXISTS graph_projection(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);
         INSERT OR IGNORE INTO graph_projection VALUES(1,-1);
         CREATE TABLE IF NOT EXISTS conversation_members(mail_id TEXT PRIMARY KEY,root TEXT NOT NULL,trashed INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS conversation_members_root ON conversation_members(root,trashed);
-        CREATE TABLE IF NOT EXISTS conversation_counts(root TEXT NOT NULL,trashed INTEGER NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(root,trashed));
+        CREATE TABLE IF NOT EXISTS conversation_counts(root TEXT NOT NULL,trashed INTEGER NOT NULL,count INTEGER NOT NULL,last_instant REAL,PRIMARY KEY(root,trashed));
+        -- 切文件夹要按「最近一封」倒序取前 200 个对话。没有这一列时，只能把
+        -- 全部成员行展开再做 ROW_NUMBER 排序，26 万行 1.3 秒。
+        CREATE INDEX IF NOT EXISTS conv_counts_time ON conversation_counts(trashed,last_instant DESC);
         DROP TRIGGER IF EXISTS listing_update;
         CREATE TRIGGER listing_update AFTER UPDATE OF data,account_id,id ON messages BEGIN
             UPDATE message_listing SET id=NEW.id,account_id=NEW.account_id,data=json_set(NEW.data,'$.body','') WHERE id=OLD.id;
@@ -123,12 +137,16 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
                     .execute(params![m.id, m.root, m.trashed])
                     .map_err(err)?;
             }
-            let mut counts = tx
-                .prepare("INSERT INTO conversation_counts VALUES(?1,?2,?3)")
-                .map_err(err)?;
-            for ((root, trashed), count) in graph.counts {
-                counts.execute(params![root, trashed, count]).map_err(err)?;
-            }
+            // last_instant 直接从刚插好的成员表算：按 root 取最新一封的时间。
+            // 一次 GROUP BY，比回去改 projection 的返回结构小得多。
+            tx.execute_batch(
+                "INSERT INTO conversation_counts(root,trashed,count,last_instant)
+                 SELECT cm.root,cm.trashed,COUNT(*),MAX(d.instant)
+                 FROM conversation_members cm
+                 JOIN search_documents d ON d.mail_id=cm.mail_id
+                 GROUP BY cm.root,cm.trashed;",
+            )
+            .map_err(err)?;
         }
         tx.execute(
             "UPDATE graph_projection SET revision=?1 WHERE id=1",
@@ -271,6 +289,24 @@ fn units(request: &PageRequest, materialized: bool) -> String {
     let materialized = if materialized { "MATERIALIZED " } else { "" };
     if request.query.list_mode == ListMode::Messages {
         return format!("WITH units AS {materialized}(SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {source})");
+    }
+    // 无搜索、无筛选时走快路径：直接用 conversation_counts 的
+    // (trashed,last_instant DESC) 索引取最近 800 个对话，再只展开这些对话
+    // 的成员。以前是把 26 万成员行全部展开再 ROW_NUMBER 排序，实测 1.3 秒。
+    let narrow = request.query.search.trim().is_empty()
+        && !request.query.unread_only
+        && !request.query.starred_only
+        && !request.query.attachments_only
+        && request.query.folder.is_empty()
+        && request.query.remote_folder.is_empty()
+        && request.query.tag.is_empty()
+        && request.query.account_id.is_empty();
+    if narrow {
+        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 800),
+        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
+        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
+        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
+        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
     }
     format!("WITH eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
@@ -556,9 +592,14 @@ mod tests {
             std::env::var("ANSER_BENCH_DIR").expect("需要 ANSER_BENCH_DIR"),
         );
         let store = Store::new(root).expect("打开库");
+        // 先把投影建好（老库的 last_instant 是空的，否则快路径不生效）。
+        if let Ok(db) = store.db() {
+            let _ = materialize_graph(&db);
+        }
+        // 空词 = 切文件夹的路径（无搜索、无筛选）。
         let words = std::env::var("ANSER_BENCH_WORDS")
-            .unwrap_or_else(|_| "Nor,MERSIN,terramar".into());
-        // 每个词跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
+            .unwrap_or_else(|_| ",Nor,MERSIN,terramar".into());
+        // 每项跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
         for word in words.split(',').flat_map(|w| [w, w]) {
             let mut q = crate::tests::query();
             q.search = word.to_string();
