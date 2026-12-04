@@ -524,6 +524,18 @@ impl Store {
                     r.get(0)
                 })
                 .unwrap_or(false);
+            let diag_pragmas: String = tx
+                .query_row(
+                    "SELECT 'temp_store='||(SELECT * FROM pragma_temp_store())||',cache='||(SELECT * FROM pragma_cache_size())",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| format!("pragma err {e}"));
+            self.log_diagnostic(
+                "INFO",
+                "perf",
+                &format!("mail_page.env readable_all={readable_all} {diag_pragmas}"),
+            );
             let cte = units_ex(request, true, readable_all);
             let size = request.query.limit.clamp(1, 200) as usize;
             let mut page_values = bindings(request, from, before, true);
@@ -702,7 +714,19 @@ impl Store {
             // 清空（clear_folder_progress 置 None），默认值是 active=false，
             // 于是批间那一瞬间进来的搜索会看到「不同步」，正好触发一次
             // 27 万行重建——实测就是这么等了 13 秒。
+            // 启动后 90 秒内不重建对话图：同步还没开跑的那段时间
+            // sweep_active() 是 false，首屏这一下就会被判定成「可以建」，
+            // 于是 27 万行删了重插，用户面对 29 秒空白窗口（实测
+            // boot.first-refresh 到 mail_page 之间整整 29 秒没有任何输出）。
+            // 首屏先用现有投影渲染，重建交给同步结束后的后台。
+            static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let warm = STARTED
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs()
+                < 90;
             if !skip_graph_rebuild
+                && !warm
                 && !crate::network::sweep_active()
                 && mode == ListMode::Conversations
                 && graph_revision(&tx)? != projection_revision(&tx)?
