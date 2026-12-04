@@ -807,8 +807,17 @@ export default function App({
       }),
     );
   }, [data.messages]);
+  const bootRefreshed = useRef(false);
   const refreshAction = useRef<() => Promise<void>>(async () => {});
   refreshAction.current = async () => {
+    // 冷启动首屏：窗口显示到第一次 mail_page 之间到底等了多久，这里落盘。
+    if (!bootRefreshed.current) {
+      bootRefreshed.current = true;
+      void call("record_frontend_timing", {
+        label: "boot.first-refresh",
+        ms: performance.now(),
+      }).catch(() => {});
+    }
     const seq = ++request.current;
     const currentQuery = queryRef.current;
     const settledChanges = new Map(localChanges.current);
