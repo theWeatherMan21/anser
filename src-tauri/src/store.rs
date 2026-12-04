@@ -1513,8 +1513,12 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             // readable_listing 是带三个 NOT EXISTS 的视图，26 万行逐行展开
             // 要 1.4 秒；直接查 search_documents 是 0.09 秒。隔离过的源在
             // 下面的 folders 统计里已经排除，这里只数「有未读的邮件」。
+            // 上面的注释早就写了「readable_listing 26 万行逐行展开要 1.4 秒，
+            // 直接查 search_documents 是 0.09 秒」，但这行没跟着改——首屏
+            // snapshot 1.6 秒基本都耗在这。不可信源由下面的 folders 统计排除，
+            // 这里只数「有未读的邮件」，语义不变。
             stats.unread = db.query_row(
-                    &format!("SELECT COUNT(*) FROM readable_listing listing JOIN search_documents d ON d.mail_id=listing.id
+                    &format!("SELECT COUNT(*) FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id
                      WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"),
                     [],
                     |row| row.get(0),
