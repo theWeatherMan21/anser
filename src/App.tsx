@@ -683,20 +683,11 @@ export default function App({
   // header has no body), and the sync never really goes idle, so a "sync just
   // finished" trigger never fires. Poll instead: ask for the newest rows of the
   // whole account on a timer and let the backend skip whatever is already filled.
+  // 预览补救暂停：后端 backfill_previews 已直接返回 0。这里同步停掉 40 秒
+  // 轮询，否则每 40 秒还会白白发一轮命令、打断正在进行的列表查询。
   useEffect(() => {
     if (!native || demo) return;
-    const tick = () => {
-      for (const account of data.accounts.filter((entry) => entry.enabled)) {
-        void call<number>("backfill_recent_previews", { id: account.id, limit: 60 }).catch(
-          () => {},
-        );
-      }
-    };
-    const timer = setInterval(tick, 40_000);
-    return () => clearInterval(timer);
-    // Depend on the account count, not the array: `data.accounts` is a fresh
-    // array on every refresh, which rebuilt this effect and reset the timer
-    // before it could ever fire.
+    return;
   }, [native, demo, data.accounts.length]);
   useEffect(() => {
     if (!native || demo) return;

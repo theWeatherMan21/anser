@@ -100,6 +100,9 @@ pub fn initialize(db: &Connection) -> Result<()> {
         -- 切文件夹的查询只按 source_folder 过滤（账号由 where 子句兜），
         -- 没有 account_id 前缀就用不上上面那条复合索引。
         CREATE INDEX IF NOT EXISTS cm_folder_only ON conversation_members(source_folder,instant DESC,root);
+        -- ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC) 没有这条
+        -- 就要把 2.5 万行扔进临时 B-tree 排一次（实测 2.5 秒磁盘 IO）。
+        CREATE INDEX IF NOT EXISTS cm_root_instant ON conversation_members(root,instant DESC);
         CREATE TABLE IF NOT EXISTS conversation_counts(root TEXT NOT NULL,trashed INTEGER NOT NULL,count INTEGER NOT NULL,last_instant REAL,source_folder TEXT NOT NULL DEFAULT '',PRIMARY KEY(root,trashed));
         -- 切文件夹要按「最近一封」倒序取前 200 个对话。没有这一列时，只能把
         -- 全部成员行展开再做 ROW_NUMBER 排序，26 万行 1.3 秒。
@@ -319,6 +322,9 @@ fn bindings(
     ]
 }
 fn filtered_where(indexed: bool) -> String {
+    filtered_where_ex(indexed, false)
+}
+fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
     // The projection carries scalar filters; only Sent's role/source fallback
     // still needs the small body-free JSON record.
     let mut where_sql = search::listing_predicate(indexed);
@@ -344,6 +350,16 @@ fn filtered_where(indexed: bool) -> String {
     );
     // Match readable_listing without evaluating the quarantined-source view
     // for every saved message. Saved originals are always readable.
+    // folder_health 为空 = 没有任何被判为不可信的源 = 所有邮件都可读，
+    // 这个谓词恒真。以前不管有没有数据都逐行跑两次大表 JOIN（sources
+    // 36 万行），而库里 saved_locally=0 的有 33 万行——首屏 3 秒几乎全耗
+    // 在这。空表时直接短路成恒真，语义完全等价。
+    // folder_health 为空 = 没有任何源被判为不可信 = 所有邮件都可读。这个判定
+    // 交给 Rust 查一次（readable_all），而不是在 SQL 里逐行跑子查询——实测
+    // 25,645 行 × 3 个子查询 = 2.3 秒，首屏 3 秒几乎全在这。
+    if readable_all {
+        return format!("({where_sql}) AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)");
+    }
     let readable = "(d.saved_locally=1
         OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh
             ON rh.account_id=rs.account_id AND rh.folder=rs.folder
@@ -352,16 +368,19 @@ fn filtered_where(indexed: bool) -> String {
             WHERE rt.mail_id=d.mail_id AND rt.active=1))";
     format!("({readable}) AND {where_sql} AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)")
 }
-fn filtered(indexed: bool) -> String {
+fn filtered(indexed: bool, readable_all: bool) -> String {
     format!(
         "FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id WHERE {}",
-        filtered_where(indexed)
+        filtered_where_ex(indexed, readable_all)
     )
 }
 fn units(request: &PageRequest, materialized: bool) -> String {
+    units_ex(request, materialized, false)
+}
+fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> String {
     let indexed = search::phrase(&request.query.search).is_some();
-    let source = filtered(indexed);
-    let where_sql = filtered_where(indexed);
+    let source = filtered(indexed, readable_all);
+    let where_sql = filtered_where_ex(indexed, readable_all);
     let materialized = if materialized { "MATERIALIZED " } else { "" };
     if request.query.list_mode == ListMode::Messages {
         return format!("WITH units AS {materialized}(SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {source})");
@@ -388,7 +407,7 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && !request.query.attachments_only
         && request.query.tag.is_empty();
     if folder_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 5000),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 800),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
@@ -406,14 +425,14 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && !request.query.attachments_only
         && request.query.tag.is_empty();
     if account_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE account_id=?1 GROUP BY root ORDER BY MAX(last_instant) DESC LIMIT 5000),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE account_id=?1 GROUP BY root ORDER BY MAX(last_instant) DESC LIMIT 800),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
         units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
     }
     if narrow {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 5000),
+        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 800),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
@@ -499,7 +518,13 @@ impl Store {
             let reset = old.as_ref().is_some_and(|c| c.revision != revision);
             let cursor = old.as_ref().filter(|_| !reset);
             let t_start = std::time::Instant::now();
-            let cte = units(request, true);
+            // 一次查询决定要不要生成「源可信」谓词，别让 SQL 逐行算子查询。
+            let readable_all: bool = tx
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM folder_health)", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(false);
+            let cte = units_ex(request, true, readable_all);
             let size = request.query.limit.clamp(1, 200) as usize;
             let mut page_values = bindings(request, from, before, true);
             page_values.extend([
@@ -731,6 +756,9 @@ mod tests {
                     "BENCH folder#{round} path={}",
                     if sql.contains("top_roots") { "fast" } else { "full" }
                 );
+                if std::env::var("ANSER_BENCH_SQL").is_ok() {
+                    println!("SQL>>>{sql}<<<");
+                }
                 let started = std::time::Instant::now();
                 let result = store.mail_page(&freq);
                 match &result {

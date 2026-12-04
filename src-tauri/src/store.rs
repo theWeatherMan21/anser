@@ -281,6 +281,10 @@ impl Store {
         // 改成：平时只顺序追加 WAL，由 sync 侧按体积主动 PASSIVE checkpoint，
         // 收完再 TRUNCATE。
         let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
+        // 临时表放内存。列表查询的 ROW_NUMBER() OVER(PARTITION BY root ORDER
+        // BY instant) 会把两万多行扔进临时 B-tree，默认落盘时全程等 IO：
+        // 同一个查询 3.05s → 0.69s，全程无 CPU 变化，纯 IO 差异。
+        let _ = c.pragma_update(None, "temp_store", 2);
         // WAL + NORMAL: a crash can lose the last commits but never corrupt the
         // database. Under FULL every batch commit fsyncs, which stretched the
         // writer's lock window on big folders.

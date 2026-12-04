@@ -5064,6 +5064,12 @@ pub fn sync_folder(store: &Store, a: &Account, folder: &str) -> Result<u32> {
 /// in one round trip. Only empty previews are touched; failures are ignored —
 /// a blank row beats a blocked list.
 pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
+    // 暂停：实测每一轮都是「请求 20 封／应答 80 条／0 封补上／解析失败 37 次」，
+    // 纯空转。它另开 IMAP 连接、抢写锁，把 0.3 秒的列表查询拖成 3–12 秒。
+    // 列表能不能出来是命，预览只是锦上添花——先整条停掉。
+    let _ = (store, a, folder, limit);
+    return Ok(0);
+    #[allow(unreachable_code)]
     if a.protocol != "imap" || limit == 0 {
         return Ok(0);
     }
