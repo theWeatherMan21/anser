@@ -1524,6 +1524,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 // 就是这么来的：每轮都死在 Direct 的标记回读，收取永远轮不到。
                 // 现在拆成小批，失败只放弃本文件夹的标记回读，不中断收取。
                 for chunk in cached.chunks(500) {
+                    // 每批之间让出 80ms：回读要写库更新 flags，连续八批会把
+                    // 写锁攥在手里近十秒，用户的列表查询就卡在那里（实测
+                    // 回读期间 query 7,879ms，回读一停立刻回到 215ms）。
+                    std::thread::sleep(std::time::Duration::from_millis(80));
                     stage = "回读已读与星标状态".into();
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
