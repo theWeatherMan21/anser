@@ -110,6 +110,9 @@ pub fn initialize(db: &Connection) -> Result<()> {
         -- conversation_counts（它的主键是 root，一个对话只能有一行）。
         CREATE TABLE IF NOT EXISTS conversation_folder_index(root TEXT NOT NULL,account_id TEXT NOT NULL,source_folder TEXT NOT NULL,last_instant REAL,PRIMARY KEY(root,account_id,source_folder));
         CREATE INDEX IF NOT EXISTS cfi_folder ON conversation_folder_index(account_id,source_folder,last_instant DESC,root);
+        -- 「选中账号 + 全部邮件」按账号取最近对话；source_folder 夹在中间
+        -- 的复合索引用不上排序，只能全表 GROUP BY MAX()（实测 307ms）。
+        CREATE INDEX IF NOT EXISTS cfi_account_time ON conversation_folder_index(account_id,last_instant DESC);
         DROP TRIGGER IF EXISTS listing_update;
         CREATE TRIGGER listing_update AFTER UPDATE OF data,account_id,id ON messages BEGIN
             UPDATE message_listing SET id=NEW.id,account_id=NEW.account_id,data=json_set(NEW.data,'$.body','') WHERE id=OLD.id;
@@ -386,6 +389,24 @@ fn units(request: &PageRequest, materialized: bool) -> String {
         && request.query.tag.is_empty();
     if folder_only {
         return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 5000),
+        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
+        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
+        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
+        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
+    }
+    // 选中某个账号、但停在「全部邮件」——这是爹地开机后最常见的一屏
+    // （默认视图 + 默认账号）。以前 narrow 要求 account_id 为空、folder_only
+    // 要求 folder 非空，两个都不满足就走全量展开，实测 3.7 秒。
+    let account_only = !request.query.account_id.is_empty()
+        && request.query.folder.is_empty()
+        && request.query.remote_folder.is_empty()
+        && request.query.search.trim().is_empty()
+        && !request.query.unread_only
+        && !request.query.starred_only
+        && !request.query.attachments_only
+        && request.query.tag.is_empty();
+    if account_only {
+        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE account_id=?1 GROUP BY root ORDER BY MAX(last_instant) DESC LIMIT 5000),
         eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
