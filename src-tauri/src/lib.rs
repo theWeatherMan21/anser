@@ -2905,6 +2905,10 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             });
             std::thread::spawn(move || {
+                // 首屏优先：窗口刚出现 6 毫秒就开同步，会把首屏查询和磁盘
+                // 一起堵死（实测冷启动 13 秒，其中 query 5.3 秒）。先静默
+                // 25 秒让界面把列表画出来，用户看到内容以后再开始收信。
+                std::thread::sleep(std::time::Duration::from_secs(25));
                 let mut schedule = productivity::SyncSchedule::default();
                 loop {
                     let now = chrono::Utc::now().timestamp();
