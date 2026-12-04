@@ -2651,7 +2651,10 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            let boot = std::time::Instant::now();
             let store = Store::new(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
+            // 冷启动 5.3 秒全在这一段里，先量出来是开库慢还是后面慢。
+            let _ = store.log(&format!("启动计时：打开数据库与建表 {}ms", boot.elapsed().as_millis()));
             diagnostics::append(
                 &store.root,
                 "INFO",
