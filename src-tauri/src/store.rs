@@ -285,6 +285,12 @@ impl Store {
         // BY instant) 会把两万多行扔进临时 B-tree，默认落盘时全程等 IO：
         // 同一个查询 3.05s → 0.69s，全程无 CPU 变化，纯 IO 差异。
         let _ = c.pragma_update(None, "temp_store", 2);
+        // 页缓存默认 -2000 = 2MB，而库有 5.5GB。同一个查询实测：
+        //   2MB 5.56s / 256MB 1.62s / 1GB 1.65s / 1GB+mmap2GB 1.18s
+        // 2MB 等于每次查询都从头读磁盘，热数据一个页都留不住——这就是
+        // 「命令行 0.2 秒、App 里 3–5 秒」来回跳的真正原因。
+        let _ = c.pragma_update(None, "cache_size", -1048576_i64);
+        let _ = c.pragma_update(None, "mmap_size", 2147483648_i64);
         // WAL + NORMAL: a crash can lose the last commits but never corrupt the
         // database. Under FULL every batch commit fsyncs, which stretched the
         // writer's lock window on big folders.
