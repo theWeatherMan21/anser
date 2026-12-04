@@ -36,6 +36,15 @@ impl Store {
             counters_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
+        // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
+        // 索引明明都在也要逐个比对 schema——实测 2,666ms，冷启动一半的时间
+        // 花在这。用 user_version 做门禁：版本没变就整段跳过。
+        const SCHEMA_VERSION: i32 = 20261204;
+        let schema_version: i32 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        let needs_schema = schema_version < SCHEMA_VERSION;
+        if needs_schema {
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,hash TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(account_id,hash)); CREATE TABLE IF NOT EXISTS sources(account_id TEXT,folder TEXT,remote_id TEXT,mail_id TEXT,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(account_id,folder,remote_id)); CREATE INDEX IF NOT EXISTS sources_active ON sources(active,mail_id); CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,position INTEGER,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,time TEXT,message TEXT); CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,status TEXT,data TEXT,raw BLOB); CREATE INDEX IF NOT EXISTS messages_account ON messages(account_id);").map_err(err)?;
         let has_position: bool = db
             .prepare("PRAGMA table_info(accounts)")
@@ -202,6 +211,8 @@ impl Store {
         crate::compose_files::initialize(&db)?;
         crate::notification_open::initialize(&db)?;
         s.migrate_folder_roles()?;
+        db.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
+        }
         if let Err(error) = s.cleanup_archive_migration() {
             s.log(&format!("存档迁移清理待完成：{error}"))?;
         }
