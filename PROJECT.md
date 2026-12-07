@@ -7,17 +7,17 @@
 
 把开源邮件客户端 Anser（雁信）改成爹地自己天天用的主力邮箱：**Mail 的手感 + 全量本地收件 + 只翻当前这封的 AI 翻译**，在他自己这台 Mac 上点开就能用。
 
-## 1 · 事实基线（2026-12-01 18:0x 实读）
+## 1 · 事实基线（2026-12-07 18:1x 实读）
 
 | 项 | 值 |
 |---|---|
 | 源码 | `~/dev/anser`（12-01 18:0x 从 `~/.hermes/cache/scratch/anser-audit/anser` 迁出） |
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
-| 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致） |
-| 已装 | `/Applications/雁信.app`，二进制 mtime 12-02 11:11:38，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过 |
-| 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`（messages 131326 行） |
-| 本地提交 | 23 个自有 commit 在 `ed87ed2` 之上，HEAD `acf9739`（0.1.55：预览补全 + 编码修复 + 定位/拖动/收齐/对账） |
+| 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致；12-07 三批修复未升版本） |
+| 已装 | `/Applications/雁信.app`，二进制 mtime 12-02 11:11:38，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**12-07 修复未装机，装机件早于本轮改动** |
+| 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`：330,707 封 / 364,838 条活动来源 / 5.5 GB / mtime 12-04 15:47（`immutable=1` 只读实读） |
+| 本地提交 | HEAD `1dc3d9e`（12-07 三批：`b098e99` 分页、`69aad2b` 同步、`1dc3d9e` 预览；均未 push） |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
@@ -33,7 +33,7 @@
 | R05 | 邮件签名从 Mail 搬过来，**图片要显示图片不显示路径** | 11-30 15:37 | ❌ | 应用内签名支持富文本 + 内嵌图片渲染；但**没有任何从 Mail 读取/导入签名的代码**（全仓 grep 不到 `mailsignature` / `~/Library/Mail`），迁移这一步没做 |
 | R06 | 规则从 Mail 搬过来，**含生效顺序** | 11-30 15:37 | ❌ | 规则引擎有 priority / stop-on-match；同样**没有 Mail 规则导入器**（`SyncedRules.plist` 无读取代码），迁移没做 |
 | R07 | 字体设置从 Mail 搬过来 | 11-30 15:37 | ✅ | `050f286` 正文默认 Helvetica Neue 14（对齐 Mail） |
-| R08 | 全量同步：**所有文件夹，不是只有收件箱**，总数要对得上服务器 | 11-30 16:46 / 17:47 / 17:50 / 12-01 10:08 | 🔁 代码就绪待真机 | `ac28c5e` 已接全文件夹 sweep；爹地 12-01 10:08 仍报「邮件没收全」，`336f01b` 继续改。`b743456` 加 `folder_reconciliation` 命令 + 账号右键「查看同步对账」：逐文件夹 EXAMINE 取 EXISTS 对比本机计数，差额标琥珀色。**待爹地在真机右键看一眼数字** |
+| R08 | 全量同步：**所有文件夹，不是只有收件箱**，总数要对得上服务器 | 11-30 16:46 / 17:47 / 17:50 / 12-01 10:08 | 🔁 代码就绪待真机 | `ac28c5e` 已接全文件夹 sweep；爹地 12-01 10:08 仍报「邮件没收全」，`336f01b` 继续改。`b743456` 加 `folder_reconciliation` 命令 + 账号右键「查看同步对账」。12-07 修「不完整轮次仍 reconcile」「FETCH 传输错误复用失步连接」「EXISTS>0 + 空 SEARCH 被当空目录」三处，合成 UID 对账夹具 7/0、network 55/0。**真实服务端 UID 集合仍因 Keychain/连接争用未对账，待真机** |
 | R09 | 拉取失败自动重试：首次失败后 300ms 冷却，重试 10 次仍失败才通知 | 11-30 16:21 | ✅ | `8392a9d` |
 | R10 | 同步速度提到 Mail 插件水平（稳定 ~5MB/s、峰值 20MB/s），考虑把插件逻辑内置进 App | 12-01 14:41 / 14:44 | ❌ | 未做。插件基准 `mail_style.py` 实测一次取 5 万封 UID+FLAGS 的速度可复现 |
 | R11 | 同步进度条做成 Mail 式：**悬浮覆盖在雁信 logo 上**，显示总数，不许和新邮件按钮贴住 | 12-01 15:19 / 16:17 / 17:43 | ✅ | 0.1.54：`SyncProgress` 加 `round`，新一輪重建進度條並淡入、兩輪之間延遲 1.6s 才隱藏（不再閃跳）；下方新增「已收 X / 伺服器 Y」。待爹地解鎖後目視確認節奏 |
@@ -47,24 +47,26 @@
 | R19 | 悬浮按钮旁边再加「上一封 / 下一封」，三个都跳到对应邮件头部 | 11-30 18:20 | ✅ | `c0e36b0` |
 | R20 | 修「点上一封有时候会弹回来」 | 12-01 09:26 | ✅ | `2084056` scrollIntoView + readingId 失配兜底 |
 | R21 | 附件默认折叠，点箭头展开 | 11-30 16:43 | ✅ | `ac28c5e` |
-| R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | ⚠️ | 无专项 commit，需真机确认是否随 R17 定位改造消失 |
+| R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | 🔁 | 12-07 代码审查（未改代码）定位到两处：① `conversation-reader.tsx` 四处把 Radix `[data-slot="scroll-area"]` **Root** 当滚动节点（`.reader-scroll{overflow:hidden}`，真正可滚的是 Viewport），所以 `scrollTop/scrollHeight` 写入全是空操作，`alignNewest` 只能每帧 `scrollIntoView` 重试最多 600 帧；② `jumpTo` 在内容稳定前把 `anchoring` 置 false，`locating` 的正常解锁路径（150ms 稳定计时）走不到，只能等 3 秒兜底。**未盲改**：本卡严格隔离、无法无头运行生产 WKWebView，改 UI 无法验收；jsdom 回归也因此在 HEAD 稳定红 2 项（见体验工作点） |
 | R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 / **12-02 11:11** | ✅ | 两批：①0.1.54 三处写入口全过 `tidy_preview`（`apply_header_extra`、`!needs_header` 批量分支、header-only ingest），脏预览 0、`preview-sanitized-v7` 置位；②**12-02 另一类乱码**——`�` 满屏，根因是 charset：土耳其/欧洲信是 windows-1254 却按 UTF-8 解、中文正文 512 字节切片切在三字节汉字中间。现在按 Content-Type 的 charset 用 encoding_rs 解码、UTF-8 截断回退到最后一个完整字符、预览含 U+FFFD 一律丢弃；顺带修了「纯英文正文被误判成 base64 后整条丢弃」（判定加「无空格」条件）。实测全库 U+FFFD **0**、MIME 头脏 **0**；各文件夹前 100 行 INBOX 100% / Teemo 100% / Poland 99% / Jevon 97% / SOA 94% / Marketing 93% |
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
 | R26 | 左侧邮箱文件夹可拖动重排 | 11-30 18:41 / 12-01 09:57 复报 | 🔁 | `f3ed215` 实现 + `d92872c` 修排序覆盖；爹地两次报「还是不能拖」。`b743456` 改两处：4px 阈值算平面距离（原来只看 clientY，斜向拖永远进不了拖拽态）+ `user-select:none`/`touch-action:none`（WebKit 把按住拖动当文本选择）。**待真机确认** |
-| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ✅ | 0.1.55：进入文件夹即 `backfill_folder_previews(120)`；另有 40 秒轮询 `backfill_recent_previews(60)` 按**入库顺序**补新邮件（按 UID 排序会取错批次，68%→96%）。实测：INBOX 前 100 行 96%、最近入库 100 封 96%、脏预览 0 |
+| R27 | 正文在打开前预缓存/预读一部分（列表就能显示正文） | 12-01 10:40 | ⚠️ | 0.1.55 的 40 秒轮询已停用（不恢复旧空转任务）。12-07 改为受控补全：打开文件夹 `backfill_folder_previews(120)`；同步中 / 全量 sweep / 进程内 CAS / 文件夹闸门任一忙即返回 0（不碰 Keychain、不开连接）；新增 `preview_retry` 持久退避（无正文 5m→3d、未应答 1m→1d），`pending_previews` / `pending_recent_previews` / 同步 `preview_missing` 全过滤；补 CONTENT-TYPE/GB18030 解码。合成 IMAP 夹具 6/0 + 退避单测 1/0；真实库只读 330,707 封、空预览 133,061、脏预览 0、U+FFFD 0。**真实服务端补全与到期重取未验证** |
 | R28 | 「全部都修」（指 10:38 那批：预览正文、翻译、同步） | 12-01 10:40 | 🔁 | 见 R08/R14/R23 |
 | R29 | 同步逻辑参考自家 mail 同步插件（local-097a7157…） | 12-01 10:39 / 11:21 | ⚠️ | 已用其批量 FETCH 策略；未做逐项对照 |
 | R30 | **别一直重构/装机重复：改完再构建** | 12-01 16:54 | ✅ | 已执行：本轮只攒改动一次构建一次装机 |
 
 ## 3 · 当前真正的缺口（按优先级）
 
-1. **R23 预览乱码** — 762 条，单账号，raw MIME 当预览。做法：跑 `fix_previews.py` 重取 512 字节解码回写；同时把 `tidy_preview` 的脏判定扩到 `--_` 边界串，避免新数据再脏。
-2. **R11 状态条跳动** — 2 秒轮询 `sync_progress`，多账号并发时 `folders` 基数和 `index` 会回退。做法：进度按「账号×文件夹」固定快照 + 单调递增 index，前端只在变化时重绘；一轮结束保留末值不闪。
-3. **R08 全量同步对账** — 需要对每个文件夹取 `SELECT`/`STATUS` 的 MESSAGES 总数，与本地 `messages` 计数逐文件夹对照，差多少写进日志并在 UI 显示。
-4. **R26 文件夹拖动** — 真机复测；pointer 事件在 WebView 里的 `pointerdown` 是否被滚动容器吞掉，要用真实点击验证。
-5. **R12 手动同步入口** — 加一个「检查邮件」按钮（照 Mail 的 ⇧⌘N 语义）。
-6. **R10 速度/内置插件** — 需要评估，属架构级，先出方案再动。
+1. **R22 对话打开滚动** — 12-07 代码审查定位到滚动节点取错（Root vs Radix Viewport，四处 `scrollTop` 写入为空操作）与 `locating` 只能靠 3 秒兜底；没有真机/无头生产 WKWebView 通道，**不盲改**。需先建立能验收的通道（真机点开长对话，R22 连续五帧无跳变）再动代码。
+2. **真实服务端对账与预览补全** — 需要 Keychain 凭据登录 IMAP，会与用户 App 争用同账号连接；合成夹具已绿（同步 7/0、预览 6/0），但服务端 UID 集合与真实补全未验证。
+3. **R27/R23 真机验收** — 预览管道与字符集修复已有合成证据和只读库证据；打开文件夹后列表是否即时出现可读正文、真实服务端退避到期重取，仍需真机。
+4. **R26 文件夹拖动** — 真机复测；pointer 事件在 WebView 里是否被滚动容器吞掉，要用真实点击验证。
+5. **R05/R06 Mail 签名与规则导入** — 数据已在库里，但没有 App 内「从 Mail 导入」入口，换账号/改签名还得找婉宜。
+6. **R10 速度/内置插件** — 架构级，先出方案再动。
+
+已收口、不再列为缺口：R12 手动同步入口（顶栏刷新/全部文件夹同步已存在）、R11 进度条、R23 预览乱码（代码与只读库证据齐）。
 
 ### 同步吞吐的硬上限（12-02 三方实测，别再重复试）
 
@@ -99,7 +101,8 @@
   - **12-03 补记**：切文件夹与搜索第二轮。真凶链：① `snapshot_metadata` 每次搜索重算四个全表统计（同步每批改 revision → 缓存必失效，13s）；② `trusted_sources`/`readable_listing` 视图逐行展开 NOT EXISTS（6.1s）；③ 侧栏未读从 35 万行 sources 出发找 1,424 封；④ `body_coverage` 用 `filtered(false)` 重扫 26 万行（15s）；⑤ 切文件夹把 26 万成员行全展开再 ROW_NUMBER（1.3s）；⑥ `wal_autocheckpoint` 是每连接 pragma，只在同步那条设 0，新连接仍 1000 → WAL 509MB、单次提交 16s；⑦ `backfill_rows` 每封一条 Store::log（采样 14s 全在这）+ 预览补救与同步并发；⑧ 快路径 LIMIT 800 翻到第 5 页就空。修法：统计恒用旧缓存、未读从结果出发 join、覆盖率只查本页 200 主键、`conversation_folder_index` 多对多表（修掉「一对话只能一个文件夹」导致 2,159 个跨文件夹对话消失）、db() 无条件关 autocheckpoint + 每 100MB PASSIVE、日志批量化、同步期跳过预览补救、上限 5000。bench 打印 path=fast/full、支持 ANSER_BENCH_ACCOUNT/FOLDER；副本必须 sqlite3 ".backup"（cp 丢 WAL，差 244 封）。
   - **12-04 冷启动专项**：实测「点开图标 → 邮件列表」原来 **47 秒**。拆开看：窗口 1.7 秒就出来了（`启动完成，主窗口已显示`），前端 **121ms** 就发 `boot.first-refresh`，剩下的全耗在①启动第 0 秒 `realtime::start` 挂 IDLE 立刻补查收件箱 + `sync_all` 同时开跑，两条后台和首屏抢同一条 IMAP 连接与写锁；②默认那一屏是「选中账号 + 全部邮件」，`narrow` 要求 `account_id` 为空、`folder_only` 要求 `folder` 非空，两条快路径都不满足 → 全量展开 26 万成员行（3.7s）。修：`realtime::start` 和 `sync_all` 各延后 25 秒、加 `account_only` 快路径（`cfi_account_time` 索引，3.7s→255ms）。诊断工具：`record_frontend_timing` 的 `boot.first-refresh`、`mail_page.seg` 里的 `folder=`/`mode=`。
   - **12-04 启动 13s→0.6s 收尾**：拆开后三段是「开库与建表 2680ms / 窗口 31ms / 列表 543ms」。真凶是 `Store::new` 每次启动把 20 多个 `initialize()` 的 `CREATE TABLE/INDEX IF NOT EXISTS` 在 5.5GB 库上过一遍——索引都在也要逐个读 schema 比对。改 `PRAGMA user_version` 门禁（`SCHEMA_VERSION=20261204`），版本没变整段跳过，maintenance 类照跑：**2680ms → 22ms**（120 倍）。首次启动仍会跑一遍 DDL 并写版本，属正常。三段计时落点：`启动计时：打开数据库与建表 Xms`、`启动完成，主窗口已显示`、`boot.first-refresh`。
-  - **12-04 收尾：2MB 页缓存是全部症状的总根因**。`PRAGMA cache_size` 默认 -2000 = **2MB**，而库是 5.5GB——每次查询都得从磁盘把数据重读一遍，热数据一个页都留不住。同一台机器同一个库同一条查询只改参数：**2MB 5.56s / 256MB 1.62s / 1GB 1.65s / 1GB+mmap2GB 1.18s**。开库统一设 `cache_size=-1048576`、`mmap_size=2147483648`、`temp_store=2`（排序不落盘，单独一条也有 3.05s→0.69s）。修完实测：窗口 967ms、首屏列表 2.70s、首屏查询 501ms、稳态 **117–152ms**（连测十次无一次过 200ms）。另清掉 `snapshot_metadata` 里最后一条 `readable_listing` 视图（注释写着该改、代码没跟着改），`snapshot` 1618ms→659ms。教训：**「命令行快、App 里慢十倍」优先查连接 pragma，不是查 SQL**——bench 用的是自己 `Store::new` 建的连接，配置一样，所以 bench 也测不出 App 里的问题，必须看运行时打印的 `pragma_*` 值。
+  - **12-04 收尾：2MB 页缓存是查询慢的主根因（不是全部症状的唯一根因）**。`PRAGMA cache_size` 默认 -2000 = **2MB**，而库是 5.5GB——每次查询都得从磁盘把数据重读一遍，热数据一个页都留不住。同一台机器同一个库同一条查询只改参数：**2MB 5.56s / 256MB 1.62s / 1GB 1.65s / 1GB+mmap2GB 1.18s**。开库统一设 `cache_size=-1048576`、`mmap_size=2147483648`、`temp_store=2`（排序不落盘，单独一条也有 3.05s→0.69s）。修完实测：窗口 967ms、首屏列表 2.70s、首屏查询 501ms、稳态 **117–152ms**（连测十次无一次过 200ms）。另清掉 `snapshot_metadata` 里最后一条 `readable_listing` 视图（注释写着该改、代码没跟着改），`snapshot` 1618ms→659ms。教训：**「命令行快、App 里慢十倍」优先查连接 pragma，不是查 SQL**——bench 用的是自己 `Store::new` 建的连接，配置一样，所以 bench 也测不出 App 里的问题，必须看运行时打印的 `pragma_*` 值。**分页截断（三条 LIMIT 300）、启动 DDL 2680ms、同步不完整轮次 reconcile、游标 1 ULP 是各自独立的缺陷，12-07 分三卡修复；「唯一根因」的说法不成立。**
+  - **12-07 三批修复与隔离验收（未装机、未 push）**：①分页删除三条 `LIMIT 300` 候选上限，独立全集 361/361，真实库副本 46,220 对话 / 232 页 missing 0 / extra 0；另修游标 `instant` 的 serde_json 1 ULP 解码。②同步修复 flags/日期回读遇 push 只 break、FETCH 传输错误复用失步连接、`EXISTS>0` + 空 `SEARCH` 被 `reconcile([])` 三处，合成 UID 对账 7/0、network 55/0。③预览从硬编码停用改为受控补全 + `preview_retry` 持久退避 + CONTENT-TYPE/GB18030 兜底，夹具 6/0 + 退避单测 1/0。完整 lib 547/13/10（13 项与基线逐项同名、新增 0）；前端 jsdom 590/2（2 项为 R22 旧回归，非本轮引入）。侧栏未读：存在隔离源时 `snapshot_metadata` 改用 `readable_listing`（被隔离的在线-only 邮件不再计入），统计缓存只在 revision 未变时命中；真实副本重算 387–575ms、同 revision 命中 88–188µs。一条命令复跑 `scripts/verify-anser.sh`（自动项绿 / 新增失败 0；真实 UI 渲染明确 blocked）。**真实 WKWebView 界面、R22 五帧、真实服务端 UID 对账与预览补全、装机均未验证。**
   - **未解决**：R22 长对话打开闪几下（三次没修对，现有方案是 `locating` 状态隐藏后淡入，未真机验证）。
 - **R32 发信后整屏跳到发信队列**：`App.tsx` 的 `onQueued={() => setPage("outbox")}` 应拿掉，发完留在原地、只弹一句提示。（12-02 记录，未改）
 - **R22 长对话打开时会闪几下**：两次修都没对——第一次是 ResizeObserver 每帧对齐，第二次用 6 个 setTimeout 分拍滚到底，反而 2.4 秒内跳 6 次还把「持续对齐」开关打掉导致翻不动。已在 `2441a5a` 回滚到 14:08 版本。下次的思路：打开时一次 `scrollTop = scrollHeight`，之后的增量靠同帧 `root.scrollTop = root.scrollHeight` 贴底，**不要定时器**。

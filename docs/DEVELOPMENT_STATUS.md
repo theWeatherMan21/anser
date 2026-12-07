@@ -2,6 +2,15 @@
 
 依据 PRD 第 5、8、9 节、实施记录和当前代码核查。当前仍为 Alpha；功能代码已存在与真实场景验收通过分别记录。早期回归使用临时存储/演示数据；2026-10-05 用户授权后增加当前腾讯企业邮箱与 QQ 邮箱互发测试，未向其他地址发送，未删除真实邮件。
 
+## 进行中 · 隔离体验验证与构建证据（2026-12-07，未发布）
+
+- **自动项全绿（新增失败 0）**。`scripts/verify-anser.sh` 一条命令复跑：分页 24/0（6 ignored）、同步夹具 7/0、预览夹具 6/0、退避 1/0、network 55/0，均 exit 0；完整 lib 547/13/10（exit 101），13 项与基线逐项同名、新增 0；前端 jsdom 590/2（1 个失败文件，新增失败文件 0）。红/绿证据、数据范围与差集见 [体验验证工作点](working/features/EXPERIENCE_VERIFICATION_WORKING.md)。
+- **真实界面未完成 / 阻塞**。严格静默隔离下未启动或操作用户桌面实例：启动到列表绘制、搜索、切文件夹、三封对话完整打开、R22 连续五帧均未执行。没有无头生产 WKWebView 通道；SQL、`boot.first-refresh`、jsdom 与 Chrome 预览不冒充绘制/真机证据。代码审查发现 D6（`conversation-reader.tsx` 四处把 Radix ScrollArea Root 当滚动节点，`scrollTop` 写入空操作）与 D7（`locating` 正常解锁路径被 `jumpTo` 置 false 绕过，只能靠 3 秒兜底）；未盲改，待真机通道。
+- **体验基线（0.1.55 生产日志，只读）**：开库建表 9–43ms、`boot.first-refresh` 104–176ms、稳态 `mail_page` 106–477ms；15:46:15 有 4 封邮件「解析写入 127988ms」写锁停顿，对应预览补救/同步争用，预览卡已用夹具覆盖修复但真实服务端未验。
+- **构建**：自动项通过后只跑一次 `pnpm build`（结果与退出码见工作点）。未 `tauri build`、未签名、未装机、未 push。
+- **PROJECT.md 已按事实修正**：R27（轮询停用 + 受控补全/退避）、R22（🔁 + D6/D7）、R08（12-07 同步修复与真实对账阻塞）、「2MB 页缓存是唯一根因」改为「查询慢的主根因」并列出独立缺陷、未读/分页事实与验收状态、事实基线（HEAD/库规模）。
+- **未验证 / 阻塞**：真实服务端 UID 对账与预览补全（Keychain/连接争用）、装机/发布/push/云端构建。
+
 ## 进行中 · 列表预览生成与失败退避红绿回归（2026-12-07，未发布）
 
 - **代码完成**。`backfill_previews` 从「整条 `return Ok(0)`」改为受控补全：`sync_progress().active` / `sync_cancelled()` / 进程内 `PREVIEW_BUSY` CAS / `folder_gate.try_lock()` 任一不满足立即返回 0（同步持锁时不开连接、不碰 Keychain）；一次补全只开一条 IMAP 连接，512/4096 两批 FETCH，批答已覆盖的 UID 不再逐封重问，末尾不再重复 leftovers sweep。新增 `preview_backoff.rs` 与 `preview_retry` 表（`SCHEMA_VERSION` 20261207）：无正文 5 分钟→3 天、未应答 1 分钟→1 天，成功即删；`pending_previews` / `pending_recent_previews` / 同步 sweep 的 `preview_missing` 都过滤未到期记录。预览解码优先用切片内 `charset=`，其次用同批 FETCH 的 CONTENT-TYPE 头，两者都没有时对非 UTF-8 的 8bit 正文按 GB18030/GBK 解一次；`snippet_from_response` 同样取头线索。40 秒轮询保持停用（未恢复旧空转任务），打开文件夹的 `backfill_folder_previews` 走新路径。
