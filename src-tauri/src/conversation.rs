@@ -57,7 +57,10 @@ fn index(links: &[Link]) -> Index {
         // so for those oversized headers only the direct parent counts.
         let long_references = link.references.len() > 3;
         let parent_tokens: &[String] = if long_references {
-            link.references.last().map(std::slice::from_ref).unwrap_or(&[])
+            link.references
+                .last()
+                .map(std::slice::from_ref)
+                .unwrap_or(&[])
         } else {
             &link.references
         };

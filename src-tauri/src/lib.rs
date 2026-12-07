@@ -34,6 +34,7 @@ mod notifications;
 mod openpgp;
 mod operations;
 mod paging;
+mod preview_backoff;
 mod productivity;
 mod proxy;
 mod read_cache;
@@ -1201,9 +1202,7 @@ fn sync_watch_inbox(
     result
 }
 #[tauri::command]
-async fn sync_progress(
-    state: tauri::State<'_, AppState>,
-) -> Result<network::SyncProgress> {
+async fn sync_progress(state: tauri::State<'_, AppState>) -> Result<network::SyncProgress> {
     // 这个命令每 5 秒被前端调一次，以前同步执行、在主线程上跑 count(*)，
     // 一次几百毫秒，正好卡在用户点击之前。改到 blocking 线程池。
     let store = state.store.clone();
@@ -2654,7 +2653,10 @@ pub fn run() {
             let boot = std::time::Instant::now();
             let store = Store::new(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
             // 冷启动 5.3 秒全在这一段里，先量出来是开库慢还是后面慢。
-            let _ = store.log(&format!("启动计时：打开数据库与建表 {}ms", boot.elapsed().as_millis()));
+            let _ = store.log(&format!(
+                "启动计时：打开数据库与建表 {}ms",
+                boot.elapsed().as_millis()
+            ));
             diagnostics::append(
                 &store.root,
                 "INFO",
@@ -3199,6 +3201,8 @@ pub fn run() {
         });
 }
 #[cfg(test)]
-mod tests;
+mod preview_fixture;
 #[cfg(test)]
 mod sync_uid_fixture;
+#[cfg(test)]
+mod tests;

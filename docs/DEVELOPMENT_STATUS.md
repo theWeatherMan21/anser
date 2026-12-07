@@ -2,6 +2,13 @@
 
 依据 PRD 第 5、8、9 节、实施记录和当前代码核查。当前仍为 Alpha；功能代码已存在与真实场景验收通过分别记录。早期回归使用临时存储/演示数据；2026-10-05 用户授权后增加当前腾讯企业邮箱与 QQ 邮箱互发测试，未向其他地址发送，未删除真实邮件。
 
+## 进行中 · 列表预览生成与失败退避红绿回归（2026-12-07，未发布）
+
+- **代码完成**。`backfill_previews` 从「整条 `return Ok(0)`」改为受控补全：`sync_progress().active` / `sync_cancelled()` / 进程内 `PREVIEW_BUSY` CAS / `folder_gate.try_lock()` 任一不满足立即返回 0（同步持锁时不开连接、不碰 Keychain）；一次补全只开一条 IMAP 连接，512/4096 两批 FETCH，批答已覆盖的 UID 不再逐封重问，末尾不再重复 leftovers sweep。新增 `preview_backoff.rs` 与 `preview_retry` 表（`SCHEMA_VERSION` 20261207）：无正文 5 分钟→3 天、未应答 1 分钟→1 天，成功即删；`pending_previews` / `pending_recent_previews` / 同步 sweep 的 `preview_missing` 都过滤未到期记录。预览解码优先用切片内 `charset=`，其次用同批 FETCH 的 CONTENT-TYPE 头，两者都没有时对非 UTF-8 的 8bit 正文按 GB18030/GBK 解一次；`snippet_from_response` 同样取头线索。40 秒轮询保持停用（未恢复旧空转任务），打开文件夹的 `backfill_folder_previews` 走新路径。
+- **自动测试通过（红绿）**。新增 `preview_fixture.rs`：隔离临时库 + 进程内合成 IMAP4rev1 服务器，覆盖新邮件、历史空预览、失败退避、中文与多 charset、同步并发。修复前 `0 passed / 3 failed`（exit 101：pending=1/filled=0、无 `preview_retry` 表、GB18030 正文 preview=None）；修复后 `6 passed / 0 failed`（exit 0），退避阶梯单测 1 项通过；完整 lib `547 passed / 13 failed / 10 ignored`（exit 101），13 项失败与父卡基线逐项同名、新增失败 0。退避场景实测：首轮 filled=1/unreadable=1/unanswered=1，`uid2 due_in=300s`、`uid3 due_in=60s`，第二轮真实 sweep `text-fetches=0`，拨回时间后 `pending=2` 恢复重试。同步并发场景：持锁时两个补全入口均 `Ok(0)` 且 IMAP 连接计数 0；真实 `sync_imap_scope` 跑到 EXAMINE 时主线程 `gate.try_lock()` 失败。
+- **真实数据范围（只读）**。`immutable=1` 只读 5.5G 生产库：330,707 封 / 364,838 条活动来源，空预览 133,061 封（INBOX 22），脏预览 0、预览含 U+FFFD 0；`preview_retry` 表尚不存在（旧版 App 未运行新代码）。未写生产库、未启动或操作用户 App、未登录真实 IMAP。
+- **未验证 / 阻塞**。真实服务端预览补全与退避到期重试需 Keychain 凭据并会与用户正在运行的 App 争用同账号连接，按卡面列为阻塞；原生 UI、装机、push、云端构建未验证。`cargo fmt` 顺带格式化了 HEAD 中 4 个无关文件（纯换行）。详见 [预览退避工作点](working/features/PREVIEW_BACKOFF_WORKING.md)。
+
 ## 进行中 · 全量同步与中断恢复红绿回归（2026-12-07，未发布）
 
 - **代码完成**。`network.rs` 旧邮件状态回读遇 push 只 `break` 的缺陷改为 `partial = true`（不再拿过期 UID 快照做 reconcile）；flags / 日期 FETCH 失败区分传输错误（结束本轮、丢弃失步连接）与协议拒绝/解析失败（置 partial、跳过该段、不对账）；批量回读让出改为 `any_partial` + `sync-backlog=1`。`EXISTS > 0` 而 `UID SEARCH ALL` 为空新增 `EMPTY_SEARCH_WITH_MESSAGES` 目录矛盾：隔离文件夹、保留全部来源，绝不 `reconcile([])`。`Store::folder_uids` 对隔离中的文件夹返回空可用集，与 `source_available` 口径一致，恢复时先重下并重核身份再恢复信任。

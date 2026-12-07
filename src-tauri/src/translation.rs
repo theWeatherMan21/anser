@@ -1246,7 +1246,11 @@ async fn translate_parts(
 }
 
 fn short_error(error: &str) -> String {
-    error.chars().filter(|c| !c.is_control()).take(180).collect()
+    error
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(180)
+        .collect()
 }
 
 fn activity_error(error: &str) -> &'static str {
@@ -1451,8 +1455,8 @@ mod tests {
             source: "简体中文".into(),
             target: "English".into(),
         };
-        let body = request_body_styled(&cfg, &cfg.endpoint().unwrap(), &parts(), Some(&style))
-            .unwrap();
+        let body =
+            request_body_styled(&cfg, &cfg.endpoint().unwrap(), &parts(), Some(&style)).unwrap();
         let prompt = body["messages"][0]["content"].as_str().unwrap();
         assert!(prompt.contains("简体中文"));
         assert!(prompt.contains("English"));

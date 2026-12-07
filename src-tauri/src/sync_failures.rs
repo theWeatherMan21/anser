@@ -251,7 +251,9 @@ impl Store {
             )
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![account_id, folder, cutoff], |r| r.get::<_, String>(0))
+            .query_map(params![account_id, folder, cutoff], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(err)?;
         rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(err)
     }
@@ -298,7 +300,9 @@ impl Store {
                      WHERE f.account_id=?1 AND f.notified=0 AND f.status='failed'",
                 )
                 .map_err(err)?;
-            let rows = stmt.query_map(params![account_id], decode_row).map_err(err)?;
+            let rows = stmt
+                .query_map(params![account_id], decode_row)
+                .map_err(err)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
         if !rows.is_empty() {
@@ -479,18 +483,43 @@ mod tests {
         store.save_account(&account).unwrap();
 
         store
-            .record_sync_failure(&account.id, "INBOX", "2:7", 7, "下载完整邮件", "Connection Lost", None)
+            .record_sync_failure(
+                &account.id,
+                "INBOX",
+                "2:7",
+                7,
+                "下载完整邮件",
+                "Connection Lost",
+                None,
+            )
             .unwrap();
         let first = store.take_unnotified_sync_failures(&account.id).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].uid, 7);
         // 同一次失败只通知一次。
-        assert!(store.take_unnotified_sync_failures(&account.id).unwrap().is_empty());
+        assert!(store
+            .take_unnotified_sync_failures(&account.id)
+            .unwrap()
+            .is_empty());
         // 再次失败重新排队通知。
         store
-            .record_sync_failure(&account.id, "INBOX", "2:7", 7, "下载完整邮件", "Connection Lost", None)
+            .record_sync_failure(
+                &account.id,
+                "INBOX",
+                "2:7",
+                7,
+                "下载完整邮件",
+                "Connection Lost",
+                None,
+            )
             .unwrap();
-        assert_eq!(store.take_unnotified_sync_failures(&account.id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .take_unnotified_sync_failures(&account.id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

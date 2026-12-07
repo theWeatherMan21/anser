@@ -697,7 +697,7 @@ fn unreliable_selection(e: &str) -> bool {
 }
 const MISSING_SELECTION: &str =
     "服务器未返回该文件夹的邮件数量，无法确认目录已打开；已停止读取，原来源与本地存档保留";
-fn examine_verified<T: std::io::Read + Write>(
+pub(crate) fn examine_verified<T: std::io::Read + Write>(
     session: &mut imap::Session<T>,
     folder: &str,
 ) -> Result<imap::types::Mailbox> {
@@ -1084,7 +1084,10 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     // 排在后面的文件夹也不会永远轮不到（此前 Poland/Marketing 一直 0 封）。
     let cursor_key = format!("sync-cursor:{}", a.id);
     if only.is_none() {
-        let cursor = store.setting(&cursor_key).unwrap_or_default().unwrap_or_default();
+        let cursor = store
+            .setting(&cursor_key)
+            .unwrap_or_default()
+            .unwrap_or_default();
         if !cursor.is_empty() {
             // 整份清单一起轮转（不再把 INBOX 钉在最前）：收件箱的实时监听本就独立，
             // 而新邮件不断打断历史下载时，钉死 INBOX 会让后面的文件夹永远轮不到。
@@ -1245,10 +1248,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             if only.is_none() && server_mail_total > 0 {
                 // Publish the running total: the sidebar can show a whole
                 // mailbox number minutes after startup, not 50 minutes later.
-                let _ = store.set_setting(
-                    "server-mail-total",
-                    &server_mail_total.to_string(),
-                );
+                let _ = store.set_setting("server-mail-total", &server_mail_total.to_string());
             }
             // Only the whole-mailbox sweep drives the sidebar bar. The inbox
             // has its own fast loop; letting it write here made the numbers
@@ -5118,242 +5118,257 @@ pub fn sync_folder(store: &Store, a: &Account, folder: &str) -> Result<u32> {
     sync_folder_with_updates(store, a, folder, || {})
 }
 
+/// One preview sweep's facts. Logged as one line; never per message.
+#[derive(Debug, Default)]
+pub(crate) struct PreviewOutcome {
+    pub requested: usize,
+    pub filled: u32,
+    pub unreadable: u32,
+    pub unanswered: u32,
+}
+
+/// 进程内只允许一个预览补全在跑：它会另开一条 IMAP 连接并写库，两个窗口或
+/// 两次轮询同时进来只会互相抢连接和写锁。拿到 CAS 才执行，退出（含 panic
+/// unwind）自动释放。
+static PREVIEW_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct PreviewBusy;
+impl PreviewBusy {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        PREVIEW_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for PreviewBusy {
+    fn drop(&mut self) {
+        PREVIEW_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 512 字节不够时再看 4096：base64/样式表打头的正文首屏常常读不出字。
+const PREVIEW_SLICE_PASSES: [usize; 2] = [512, 4096];
+/// 批答漏掉 UID 时才逐封重问，最多问这么多封；服务端明确应答过、只是没有
+/// 可读正文的邮件绝不逐封重问——那正是旧实现「请求 20 封／应答 80 条／
+/// 0 封补上」的来源。
+const PREVIEW_SINGLE_RETRY_CAP: usize = 8;
+
+fn preview_fetch_query(slice: usize) -> String {
+    // 同时索取 CONTENT-TYPE 头：BODY[TEXT] 不带 charset，纯 8bit 中文/土耳其
+    // 正文只能靠这个头解码。
+    format!("(UID BODY.PEEK[HEADER.FIELDS (CONTENT-TYPE)] BODY.PEEK[TEXT]<0.{slice}>)")
+}
+
+/// 对已经 EXAMINE 过的会话补一批预览。公共入口负责开连接、拿文件夹闸门和
+/// 退避过滤；夹具直接调用这里，不碰 Keychain、不发真实邮件。
+pub(crate) fn backfill_pending_with_session<T: std::io::Read + Write>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    folder: &str,
+    pending: &[(String, String)],
+) -> Result<PreviewOutcome> {
+    let mut outcome = PreviewOutcome {
+        requested: pending.len(),
+        ..Default::default()
+    };
+    if pending.is_empty() {
+        return Ok(outcome);
+    }
+    let mut by_uid: std::collections::HashMap<u32, Vec<&str>> = std::collections::HashMap::new();
+    for (remote, _) in pending {
+        if let Some(uid) = remote
+            .rsplit(':')
+            .next()
+            .and_then(|u| u.parse::<u32>().ok())
+        {
+            by_uid.entry(uid).or_default().push(remote.as_str());
+        }
+    }
+    if by_uid.is_empty() {
+        return Ok(outcome);
+    }
+    // remote_id -> preview，全部 FETCH 结束后一次性写库。不在 FETCH 循环里
+    // 开连接/写库：那正是旧实现把 0.3 秒的列表查询拖到 3–12 秒的原因。
+    let mut filled: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // 服务端确实答回了正文（BODY[TEXT] 属性）的 UID。只答了 UID/FLAGS 而
+    // 没有正文属性的，算未应答：可能是批答丢属性，需要逐封重问一次。
+    let mut answered: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for slice in PREVIEW_SLICE_PASSES {
+        let uids: Vec<u32> = by_uid
+            .iter()
+            .filter(|(uid, remotes)| {
+                let _ = uid;
+                remotes.iter().any(|remote| !filled.contains_key(*remote))
+            })
+            .map(|(uid, _)| *uid)
+            .collect();
+        if uids.is_empty() {
+            break;
+        }
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = preview_fetch_query(slice);
+        // 传输/协议错误不逐封硬闯：整轮交给退避，下一轮再试。
+        let Ok(fetches) = session.uid_fetch(&set, query.as_str()) else {
+            break;
+        };
+        for fetch in fetches.iter() {
+            let Some(uid) = fetch.uid else { continue };
+            let Some(remotes) = by_uid.get(&uid) else {
+                continue;
+            };
+            if fetch.text().is_some() {
+                answered.insert(uid);
+            }
+            let hint = fetch.header().and_then(charset_from_header);
+            let Some(preview) = snippet_of_hinted(fetch, hint) else {
+                continue;
+            };
+            let preview = Store::tidy_preview(&preview);
+            if preview.is_empty() {
+                continue;
+            }
+            for remote in remotes.iter().copied() {
+                if !filled.contains_key(remote) {
+                    filled.insert(remote.to_string(), preview.clone());
+                }
+            }
+        }
+    }
+    // 批答偶尔不带 UID 属性，那种邮件逐封重问一次即可；单封请求不依赖 UID
+    // 归属，服务端一定会答到这一封上。
+    let unanswered: Vec<u32> = by_uid
+        .keys()
+        .copied()
+        .filter(|uid| !answered.contains(uid))
+        .take(PREVIEW_SINGLE_RETRY_CAP)
+        .collect();
+    for uid in unanswered {
+        let remotes: Vec<&str> = by_uid
+            .get(&uid)
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|remote| !filled.contains_key(*remote))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if remotes.is_empty() {
+            continue;
+        }
+        let Ok(fetches) = session.uid_fetch(uid.to_string(), preview_fetch_query(4096).as_str())
+        else {
+            continue;
+        };
+        for fetch in fetches.iter() {
+            if fetch.text().is_some() {
+                answered.insert(uid);
+            }
+            let hint = fetch.header().and_then(charset_from_header);
+            let Some(preview) = snippet_of_hinted(fetch, hint) else {
+                continue;
+            };
+            let preview = Store::tidy_preview(&preview);
+            if preview.is_empty() {
+                continue;
+            }
+            for remote in &remotes {
+                if !filled.contains_key(*remote) {
+                    filled.insert((*remote).to_string(), preview.clone());
+                }
+            }
+        }
+    }
+    let now = chrono::Utc::now();
+    let mut db = store.db()?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (remote, preview) in &filled {
+        if Store::set_preview_in(&tx, &a.id, folder, remote, preview)? {
+            written.insert(remote.clone());
+            outcome.filled += 1;
+        }
+    }
+    // 没写进去的都是「服务端答了但给不出可读正文」（退避 5 分钟起）或
+    // 「服务器根本没答」（退避 1 分钟起）。同一事务批量记，日志只汇总一行。
+    for (uid, remotes) in &by_uid {
+        for remote in remotes {
+            if written.contains(*remote) {
+                continue;
+            }
+            let kind = if answered.contains(uid) {
+                "empty"
+            } else {
+                "error"
+            };
+            crate::preview_backoff::record_miss_in(&tx, &a.id, folder, remote, kind, now)?;
+            if kind == "empty" {
+                outcome.unreadable += 1;
+            } else {
+                outcome.unanswered += 1;
+            }
+        }
+    }
+    tx.commit().map_err(err)?;
+    Ok(outcome)
+}
+
+fn log_preview_outcome(store: &Store, folder: &str, outcome: &PreviewOutcome) {
+    if outcome.requested == 0 {
+        return;
+    }
+    let _ = store.log(&format!(
+        "文件夹「{folder}」预览补全：待补 {} 封，补上 {} 封，无正文 {} 封，未应答 {} 封（已按退避重试）",
+        outcome.requested, outcome.filled, outcome.unreadable, outcome.unanswered
+    ));
+}
+
 /// Fill the list previews for the newest messages of one folder *right now*.
 ///
 /// The background sweep walks UIDs from the start and is capped per round, so a
 /// 70k-message archive shows blank rows for days. The UI calls this when a
 /// folder is opened (and while scrolling) so the rows on screen get their text
-/// in one round trip. Only empty previews are touched; failures are ignored —
-/// a blank row beats a blocked list.
+/// in one round trip. Only empty previews are touched, failures are recorded in
+/// the persistent retry ledger instead of being refetched every round, and the
+/// folder gate is taken with `try_lock`: while sync owns this folder the call
+/// returns 0 immediately without opening a second IMAP connection.
 pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
-    // 暂停：实测每一轮都是「请求 20 封／应答 80 条／0 封补上／解析失败 37 次」，
-    // 纯空转。它另开 IMAP 连接、抢写锁，把 0.3 秒的列表查询拖成 3–12 秒。
-    // 列表能不能出来是命，预览只是锦上添花——先整条停掉。
-    let _ = (store, a, folder, limit);
-    return Ok(0);
-    #[allow(unreachable_code)]
     if a.protocol != "imap" || limit == 0 {
         return Ok(0);
     }
     // 同步在跑的时候不补预览：它会另开一条 IMAP 连接、抢同一条网络和
-    // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。等同步这轮结束，
-    // 前端 40 秒的轮询自然会补上，不差这一会儿。
-    if sync_progress().active {
+    // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。
+    if sync_progress().active || sweep_active() || sync_cancelled() {
         return Ok(0);
     }
+    let Some(_busy) = PreviewBusy::acquire() else {
+        return Ok(0);
+    };
+    let gate = crate::sync_control::folder_gate(&store.root, &a.id, folder)?;
+    let Ok(_folder_guard) = gate.try_lock() else {
+        // 同步或另一个补全正在读这个文件夹：跳过，等下一轮。
+        return Ok(0);
+    };
     let pending = store.pending_previews(&a.id, folder, limit)?;
-    backfill_rows(store, a, folder, pending)
-}
-
-/// Same work as `backfill_previews`, but for an explicit list of rows. Newly
-/// ingested mail has to be filled by *arrival order*, and re-deriving the list
-/// from the folder (which sorts by UID) picked the wrong messages entirely.
-fn backfill_rows(
-    store: &Store,
-    a: &Account,
-    folder: &str,
-    pending: Vec<(String, String)>,
-) -> Result<u32> {
-    if a.protocol != "imap" || pending.is_empty() {
+    if pending.is_empty() {
         return Ok(0);
     }
     let secret = crate::auth::credentials(a)?;
     let mut session = imap_session(a, &secret)?;
     examine_verified(&mut session, folder)?;
-    let mut filled = 0u32;
-    let mut answers = 0u32;
-    // 解析失败以前是每封写一条日志，实测 14 秒的采样全耗在 Store::log 上，
-    // 比查询本身还重。改成累计计数 + 末尾一条汇总。
-    let mut missing = 0u32;
-    let mut missing_sample: Vec<String> = Vec::new();
-    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Small batches: a 120-UID FETCH comes back short from this provider and
-    // silently drops the tail of the set, which looked like "these mails have
-    // no text" when it was really "these mails were never sent".
-    for chunk in pending.chunks(25) {
-        let mut by_uid: std::collections::HashMap<u32, Vec<&str>> = std::collections::HashMap::new();
-        for (remote, _) in chunk {
-            if let Some(rest) = remote.rsplit(':').next() {
-                if let Ok(uid) = rest.parse::<u32>() {
-                    by_uid.entry(uid).or_default().push(remote.as_str());
-                }
-            }
-        }
-        if by_uid.is_empty() {
-            continue;
-        }
-        // Two passes over BODY[TEXT] only: asking for BODY[1] makes the server
-        // reject the whole batch when a message is not multipart, which is why
-        // plain-text mail kept coming back empty. 4096 is the largest slice
-        // this provider accepts.
-        let passes = [
-            "(UID BODY.PEEK[TEXT]<0.512>)",
-            "(UID BODY.PEEK[TEXT]<0.4096>)",
-        ];
-        for (index, query) in passes.iter().enumerate() {
-            let uids: Vec<u32> = by_uid
-                .iter()
-                .filter(|(_, remotes)| {
-                    index == 0 || remotes.iter().all(|remote| !done.contains(*remote))
-                })
-                .map(|(uid, _)| *uid)
-                .collect();
-            if uids.is_empty() {
-                continue;
-            }
-            let set = uids
-                .iter()
-                .map(|uid| uid.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            if let Ok(fetches) = session.uid_fetch(&set, *query) {
-                answers += fetches.len() as u32;
-                apply_previews(store, a, folder, &by_uid, &mut done, &fetches, &mut filled);
-            }
-            // Batched FETCH answers were observed to arrive without the UID
-            // attribute on some messages, and those rows were lost with no
-            // error to show for it. Re-ask one UID at a time for whatever the
-            // batch did not cover: with a single UID in flight the answer needs
-            // no UID to be attributed.
-            for uid in &uids {
-                let remotes: Vec<&str> = by_uid
-                    .get(uid)
-                    .map(|list| list.iter().copied().filter(|r| !done.contains(*r)).collect())
-                    .unwrap_or_default();
-                if remotes.is_empty() {
-                    continue;
-                }
-                let Ok(fetches) = session.uid_fetch(uid.to_string(), *query) else {
-                    continue;
-                };
-                answers += fetches.len() as u32;
-                for fetch in fetches.iter() {
-                    if snippet_of(fetch).is_none() && answers < 400 {
-                        missing += 1;
-                        if missing_sample.len() < 5 {
-                            missing_sample.push(format!(
-                                "uid={:?} 切片={:?} 分段={}",
-                                fetch.uid,
-                                fetch.text().map(|t| t.len()),
-                                fetch.parts().count()
-                            ));
-                        }
-                    }
-                    let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text))
-                    else {
-                        continue;
-                    };
-                    if preview.is_empty() {
-                        continue;
-                    }
-                    for remote in &remotes {
-                        if done.contains(*remote) {
-                            continue;
-                        }
-                        if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
-                            done.insert((*remote).to_string());
-                            filled += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Final sweep for whatever the batched passes could not cover: one email at
-    // a time with the biggest slice, and any failure is logged by UID instead
-    // of vanishing into a batch answer.
-    let leftovers: Vec<u32> = pending
-        .iter()
-        .filter_map(|(remote, _)| remote.rsplit(':').next().and_then(|uid| uid.parse::<u32>().ok()))
-        .filter(|uid| {
-            pending.iter().any(|(remote, _)| {
-                remote.rsplit(':').next().and_then(|u| u.parse::<u32>().ok()) == Some(*uid)
-                    && !done.contains(remote)
-            })
-        })
-        .collect();
-    for uid in leftovers {
-        let targets: Vec<String> = pending
-            .iter()
-            .filter(|(remote, _)| {
-                remote.rsplit(':').next().and_then(|u| u.parse::<u32>().ok()) == Some(uid)
-                    && !done.contains(remote)
-            })
-            .map(|(remote, _)| remote.clone())
-            .collect();
-        if targets.is_empty() {
-            continue;
-        }
-        let Ok(fetches) = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[TEXT]<0.4096>)") else {
-            missing += 1;
-            continue;
-        };
-        let mut wrote = false;
-        for fetch in fetches.iter() {
-            let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text)) else {
-                continue;
-            };
-            if preview.is_empty() {
-                continue;
-            }
-            for remote in &targets {
-                if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
-                    done.insert(remote.clone());
-                    filled += 1;
-                    wrote = true;
-                }
-            }
-        }
-        if !wrote {
-            missing += targets.len() as u32;
-        }
-    }
+    let outcome = backfill_pending_with_session(store, a, &mut session, folder, &pending)?;
     best_effort_imap_logout(session);
-    let left = pending.len().saturating_sub(filled as usize);
-    if filled > 0 || left > 0 || missing > 0 {
-        let _ = store.log(&format!(
-            "文件夹「{folder}」按需补全 {filled} 条列表预览（可视区优先），请求 {} 封／服务端应答 {answers} 条，{left} 封取不到正文，解析失败 {missing} 次{}",
-            pending.len(),
-            if missing_sample.is_empty() {
-                String::new()
-            } else {
-                format!("（样本：{}）", missing_sample.join(" | "))
-            }
-        ));
-    }
-    Ok(filled)
+    log_preview_outcome(store, folder, &outcome);
+    Ok(outcome.filled)
 }
 
-fn apply_previews(
-    store: &Store,
-    a: &Account,
-    folder: &str,
-    by_uid: &std::collections::HashMap<u32, Vec<&str>>,
-    done: &mut std::collections::HashSet<String>,
-    fetches: &imap::types::ZeroCopy<Vec<imap::types::Fetch>>,
-    filled: &mut u32,
-) {
-    for fetch in fetches.iter() {
-        let Some(uid) = fetch.uid else { continue };
-        let Some(preview) = snippet_of(fetch).map(|text| Store::tidy_preview(&text)) else {
-            continue;
-        };
-        if preview.is_empty() {
-            continue;
-        }
-        for remote in by_uid.get(&uid).into_iter().flatten() {
-            if done.contains(*remote) {
-                continue;
-            }
-            if store.set_preview(&a.id, folder, remote, &preview).is_ok() {
-                done.insert((*remote).to_string());
-                *filled += 1;
-            }
-        }
-    }
-}
-/// Fill previews for the newest mail of an account regardless of folder — what
-/// the UI asks for after a sync round, because new mail arrives header-only.
 /// 逐文件夹对账：服务器 EXISTS 对比本机存量。
 ///
 /// 只读（EXAMINE），不改任何状态。`limit` 控制最多查多少个文件夹，避免在
@@ -5377,10 +5392,7 @@ pub fn folder_reconciliation(
     // 目录（Sent），拿它去 EXAMINE 会被服务端按别名解析到真正的发件箱
     // （&XfJT0ZAB-），凭空算出 +1501 的差额，看着像丢了一千五百封信。
     let server_names: std::collections::HashSet<String> = match session.list(None, Some("*")) {
-        Ok(items) => items
-            .iter()
-            .map(|item| item.name().to_string())
-            .collect(),
+        Ok(items) => items.iter().map(|item| item.name().to_string()).collect(),
         Err(_) => std::collections::HashSet::new(),
     };
     let mut out = Vec::new();
@@ -5425,6 +5437,12 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
     if a.protocol != "imap" || limit == 0 {
         return Ok(0);
     }
+    if sync_progress().active || sweep_active() || sync_cancelled() {
+        return Ok(0);
+    }
+    let Some(_busy) = PreviewBusy::acquire() else {
+        return Ok(0);
+    };
     let rows = store.pending_recent_previews(&a.id, limit)?;
     if rows.is_empty() {
         return Ok(0);
@@ -5437,19 +5455,55 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
             .or_default()
             .push((remote, String::new()));
     }
-    let mut filled = 0u32;
+    // 连接按需打开：所有文件夹都被同步占着时，连一条多余的 IMAP 连接都不开。
+    let mut session: Option<imap::Session<TlsStream<TcpStream>>> = None;
+    let mut total = PreviewOutcome::default();
+    let mut skipped_folders = 0usize;
+    let mut failed_folders = 0usize;
     for (folder, batch) in per_folder {
-        match backfill_rows(store, a, &folder, batch) {
-            Ok(done) => filled += done,
+        let gate = crate::sync_control::folder_gate(&store.root, &a.id, &folder)?;
+        let Ok(_folder_guard) = gate.try_lock() else {
+            skipped_folders += 1;
+            continue;
+        };
+        if session.is_none() {
+            let secret = crate::auth::credentials(a)?;
+            session = Some(imap_session(a, &secret)?);
+        }
+        let session = session.as_mut().expect("session opened above");
+        if let Err(error) = examine_verified(session, &folder) {
+            failed_folders += 1;
+            let _ = store.log(&format!("文件夹「{folder}」预览补全失败：{error}"));
+            continue;
+        }
+        match backfill_pending_with_session(store, a, session, &folder, &batch) {
+            Ok(outcome) => {
+                total.requested += outcome.requested;
+                total.filled += outcome.filled;
+                total.unreadable += outcome.unreadable;
+                total.unanswered += outcome.unanswered;
+            }
             Err(error) => {
-                let _ = store.log(&format!("文件夹「{folder}」新邮件预览补全失败：{error}"));
+                failed_folders += 1;
+                let _ = store.log(&format!("文件夹「{folder}」预览补全失败：{error}"));
             }
         }
     }
-    if filled > 0 {
-        let _ = store.log(&format!("新邮件预览补全 {filled} 条"));
+    if let Some(session) = session {
+        best_effort_imap_logout(session);
     }
-    Ok(filled)
+    if total.requested > 0 || skipped_folders > 0 || failed_folders > 0 {
+        let _ = store.log(&format!(
+            "新邮件预览补全：待补 {} 封，补上 {} 封，无正文 {} 封，未应答 {} 封，跳过 {} 个文件夹，失败 {} 个文件夹（已按退避重试）",
+            total.requested,
+            total.filled,
+            total.unreadable,
+            total.unanswered,
+            skipped_folders,
+            failed_folders
+        ));
+    }
+    Ok(total.filled)
 }
 
 pub fn sync_folder_with_updates(
@@ -6076,40 +6130,40 @@ pub fn retry_sync_failure(
 fn structure_has_attachment(body: &imap_proto::BodyStructure<'_>) -> bool {
     use imap_proto::BodyStructure;
     let common = match body {
-            BodyStructure::Basic { common, .. }
-            | BodyStructure::Text { common, .. }
-            | BodyStructure::Message { common, .. }
-            | BodyStructure::Multipart { common, .. } => common,
-        };
-        if matches!(body, BodyStructure::Multipart { .. })
-            && common.ty.ty.eq_ignore_ascii_case("multipart")
-            && common.ty.subtype.eq_ignore_ascii_case("encrypted")
-        {
-            // RFC 3156 PGP/MIME wraps ciphertext in encrypted.asc; do not report
-            // the cryptographic wrapper itself as a user attachment.
-            return false;
-        }
-        if common.ty.ty.eq_ignore_ascii_case("application")
-            && (common.ty.subtype.eq_ignore_ascii_case("pgp-signature")
-                || common.ty.subtype.eq_ignore_ascii_case("pgp-encrypted"))
-        {
-            return false;
-        }
-        if common
-            .disposition
-            .as_ref()
-            .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
-            || common.ty.params.iter().flatten().any(|(key, _)| {
-                key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("filename")
-            })
-        {
-            return true;
-        }
-        match body {
-            BodyStructure::Multipart { bodies, .. } => bodies.iter().any(structure_has_attachment),
-            BodyStructure::Message { .. } => true,
-            _ => false,
-        }
+        BodyStructure::Basic { common, .. }
+        | BodyStructure::Text { common, .. }
+        | BodyStructure::Message { common, .. }
+        | BodyStructure::Multipart { common, .. } => common,
+    };
+    if matches!(body, BodyStructure::Multipart { .. })
+        && common.ty.ty.eq_ignore_ascii_case("multipart")
+        && common.ty.subtype.eq_ignore_ascii_case("encrypted")
+    {
+        // RFC 3156 PGP/MIME wraps ciphertext in encrypted.asc; do not report
+        // the cryptographic wrapper itself as a user attachment.
+        return false;
+    }
+    if common.ty.ty.eq_ignore_ascii_case("application")
+        && (common.ty.subtype.eq_ignore_ascii_case("pgp-signature")
+            || common.ty.subtype.eq_ignore_ascii_case("pgp-encrypted"))
+    {
+        return false;
+    }
+    if common
+        .disposition
+        .as_ref()
+        .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
+        || common.ty.params.iter().flatten().any(|(key, _)| {
+            key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("filename")
+        })
+    {
+        return true;
+    }
+    match body {
+        BodyStructure::Multipart { bodies, .. } => bodies.iter().any(structure_has_attachment),
+        BodyStructure::Message { .. } => true,
+        _ => false,
+    }
 }
 
 fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
@@ -6226,15 +6280,16 @@ fn decode_bytes(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> Strin
     if encoding == encoding_rs::UTF_8 {
         return match std::str::from_utf8(bytes) {
             Ok(text) => text.to_string(),
-            Err(error) => {
-                String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
-            }
+            Err(error) => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
         };
     }
     encoding.decode(bytes).0.into_owned()
 }
 
-fn decode_base64_slice(text: &str, charset: Option<&'static encoding_rs::Encoding>) -> Option<String> {
+fn decode_base64_slice(
+    text: &str,
+    charset: Option<&'static encoding_rs::Encoding>,
+) -> Option<String> {
     let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if squashed.len() < 32
         || !squashed
@@ -6269,10 +6324,7 @@ fn decode_base64_slice(text: &str, charset: Option<&'static encoding_rs::Encodin
         }
     }
     let bytes = bytes?;
-    let decoded = decode_bytes(
-        &bytes,
-        charset.unwrap_or(encoding_rs::UTF_8),
-    );
+    let decoded = decode_bytes(&bytes, charset.unwrap_or(encoding_rs::UTF_8));
     // Judge garbage by replacement characters, not by "how much of this is
     // letters": an HTML body is mostly markup punctuation and used to fail the
     // letter ratio even though it decodes perfectly.
@@ -6284,7 +6336,17 @@ fn decode_base64_slice(text: &str, charset: Option<&'static encoding_rs::Encodin
     Some(decoded)
 }
 
-fn snippet_text(raw: &[u8]) -> Option<String> {
+pub(crate) fn snippet_text(raw: &[u8]) -> Option<String> {
+    snippet_text_with(raw, None)
+}
+
+/// 与 `snippet_text` 相同，但允许调用方传入正文声明的字符集：`BODY[TEXT]`
+/// 只给正文、不给 MIME 头，纯 8bit 的中文/土耳其正文必须靠同一批 FETCH 里
+/// 的 CONTENT-TYPE 头才知道该按什么解。
+pub(crate) fn snippet_text_with(
+    raw: &[u8],
+    hint: Option<&'static encoding_rs::Encoding>,
+) -> Option<String> {
     // The server hands back the raw body prefix, so an encoded part arrives as
     // `=20`/soft line breaks instead of spaces. Decode first, then judge.
     let escapes = raw
@@ -6301,11 +6363,25 @@ fn snippet_text(raw: &[u8]) -> Option<String> {
         raw
     };
     // 正文声明的字符集优先：阿里云上土耳其/欧洲客户的信是 windows-1254，
-    // 一律按 UTF-8 解会把人名解成一片 �。
-    let charset = declared_charset(&String::from_utf8_lossy(raw));
+    // 一律按 UTF-8 解会把人名解成一片 �。切片里没有 charset 时用 FETCH
+    // 同时取回的 CONTENT-TYPE 头。
+    let charset = declared_charset(&String::from_utf8_lossy(raw)).or(hint);
     let owned_text = match charset {
         Some(encoding) if encoding != encoding_rs::UTF_8 => decode_bytes(raw, encoding),
-        _ => String::from_utf8_lossy(raw).into_owned(),
+        _ => match std::str::from_utf8(raw) {
+            Ok(_) => String::from_utf8_lossy(raw).into_owned(),
+            // 中文邮件服务商常直接发 GBK/GB18030 的 8bit 正文，头和正文又都
+            // 不在切片里。UTF-8 解不开时按 GB18030 试一次（它是 GBK/GB2312
+            // 的超集）；解出替换字符就退回 UTF-8 截断。
+            Err(_) => {
+                let (text, _, had_errors) = encoding_rs::GBK.decode(raw);
+                if !had_errors && !text.contains('\u{FFFD}') {
+                    text.into_owned()
+                } else {
+                    String::from_utf8_lossy(raw).into_owned()
+                }
+            }
+        },
     };
     let text = owned_text.as_str();
     // The server hands back the whole MIME part for some messages, headers
@@ -6364,21 +6440,30 @@ fn readable(text: &str) -> bool {
     good * 100 / len >= 70
 }
 
+fn charset_from_header(header: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    declared_charset(&String::from_utf8_lossy(header))
+}
 
 /// MIME wrappers hide the readable text behind nested parts, so a bare
 /// `BODY[TEXT]` slice often contains only boundaries. Walk the fetched parts and
 /// fall back to the whole text section.
-fn snippet_of(fetch: &imap::types::Fetch) -> Option<String> {
+fn snippet_of_hinted(
+    fetch: &imap::types::Fetch,
+    hint: Option<&'static encoding_rs::Encoding>,
+) -> Option<String> {
     // The plain `BODY[TEXT]` slice is the one the provider formats most
     // consistently, so try it first; `BODY[1]`/`BODY[1.1]` are mostly wrappers
     // whose only text is the boundary line and MIME headers.
-    if let Some(text) = fetch.text().and_then(snippet_text) {
+    if let Some(text) = fetch.text().and_then(|raw| snippet_text_with(raw, hint)) {
         return Some(text);
     }
     let mut best: Option<String> = None;
     for part in fetch.parts() {
-        if let Some(text) = snippet_text(part) {
-            if best.as_ref().map_or(true, |current| text.len() > current.len()) {
+        if let Some(text) = snippet_text_with(part, hint) {
+            if best
+                .as_ref()
+                .map_or(true, |current| text.len() > current.len())
+            {
                 best = Some(text);
             }
         }
@@ -6498,7 +6583,9 @@ fn strip_style_blocks(text: &str) -> std::borrow::Cow<'_, str> {
     let mut rest = text;
     loop {
         let lower_rest = rest.to_lowercase();
-        let start = lower_rest.find("<style").or_else(|| lower_rest.find("<script"));
+        let start = lower_rest
+            .find("<style")
+            .or_else(|| lower_rest.find("<script"));
         let Some(start) = start else {
             out.push_str(rest);
             break;
@@ -6667,15 +6754,25 @@ fn snippet_from_response(response: &[u8], uid: u32) -> Option<String> {
             {
                 continue;
             }
+            let mut hint = None;
+            let mut text = None;
             for attribute in attributes {
-                if let AttributeValue::BodySection {
-                    section: Some(SectionPath::Full(MessageSection::Text)),
-                    data: Some(raw),
-                    ..
-                } = attribute
-                {
-                    return snippet_text(raw);
+                match attribute {
+                    AttributeValue::BodySection {
+                        section: Some(SectionPath::Full(MessageSection::Header)),
+                        data: Some(raw),
+                        ..
+                    } => hint = charset_from_header(raw),
+                    AttributeValue::BodySection {
+                        section: Some(SectionPath::Full(MessageSection::Text)),
+                        data: Some(raw),
+                        ..
+                    } => text = Some(raw),
+                    _ => {}
                 }
+            }
+            if let Some(raw) = text {
+                return snippet_text_with(raw, hint);
             }
         }
     }
@@ -6743,18 +6840,40 @@ fn sync_header_batch<T: std::io::Read + Write>(
             // Same rule as every other write path: a raw MIME part must never
             // land in the list preview (this branch is what refilled 229 dirty
             // rows right after the one-time cleanup ran).
-            let preview = fetch
-                .text()
-                .and_then(snippet_text)
+            let hint = fetch.header().and_then(charset_from_header);
+            let preview = snippet_of_hinted(&fetch, hint)
                 .map(|text| crate::store::Store::tidy_preview(&text))
                 .filter(|text| !text.is_empty());
-            if let Some(preview) = preview {
-                if let Some(remote) = item.stable_remote.as_deref() {
-                    tx.execute(
-                        "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
-                        rusqlite::params![account.id, folder, remote, preview],
-                    )
-                    .map_err(err)?;
+            match preview {
+                Some(preview) => {
+                    if let Some(remote) = item.stable_remote.as_deref() {
+                        tx.execute(
+                            "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                            rusqlite::params![account.id, folder, remote, preview],
+                        )
+                        .map_err(err)?;
+                        crate::preview_backoff::clear_in(&tx, &account.id, folder, remote)?;
+                    }
+                }
+                // 服务端确实给不出可读正文（纯图片/日历/样式表打头）：
+                // 记一次退避，下一轮 sweep 不再为它发 FETCH。
+                None => {
+                    if let Some(remote) = item.stable_remote.as_deref() {
+                        let now = chrono::Utc::now();
+                        let kind = if fetch.text().is_some() {
+                            "empty"
+                        } else {
+                            "error"
+                        };
+                        crate::preview_backoff::record_miss_in(
+                            &tx,
+                            &account.id,
+                            folder,
+                            remote,
+                            kind,
+                            now,
+                        )?;
+                    }
                 }
             }
             continue;
@@ -6773,7 +6892,12 @@ fn sync_header_batch<T: std::io::Read + Write>(
                 .any(|flag| matches!(flag, imap::types::Flag::Flagged));
             let attachments = fetch.bodystructure().map(structure_has_attachment);
             let date = fetch.internal_date().map(|date| date.to_rfc3339());
-            let snippet = snippet_of(&fetch);
+            let hint = fetch.header().and_then(charset_from_header);
+            // tidy 之后再判断：抽出来的片段如果像 MIME 结构会被清空，那就
+            // 等于没有预览，必须走退避，否则下一轮 sweep 还会重取。
+            let preview = snippet_of_hinted(&fetch, hint)
+                .map(|text| crate::store::Store::tidy_preview(&text))
+                .filter(|text| !text.is_empty());
             let (cc, priority, sender_on_behalf_of) =
                 archive::header_metadata(header).map_err(err)?;
             let remote = match item.stable_remote.clone() {
@@ -6787,7 +6911,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
                 priority: Some(&priority),
                 sender_on_behalf_of: Some(&sender_on_behalf_of),
                 server_date: date.as_deref(),
-                preview: snippet.as_deref(),
+                preview: preview.as_deref(),
             };
             let done = store.ingest_into(
                 &tx,
@@ -6800,6 +6924,25 @@ fn sync_header_batch<T: std::io::Read + Write>(
                 Some(&extra),
             )?;
             let id = done.id.clone();
+            if preview.is_some() {
+                crate::preview_backoff::clear_in(&tx, &account.id, folder, &remote)?;
+            } else if done.is_new || done.upgraded {
+                // 新入库/升级的邮件如果这 2048 字节切片里没有可读正文，记一次
+                // 退避：列表轮询下一轮不会再为它发 FETCH，等退避时间到了再试。
+                let kind = if fetch.text().is_some() {
+                    "empty"
+                } else {
+                    "error"
+                };
+                crate::preview_backoff::record_miss_in(
+                    &tx,
+                    &account.id,
+                    folder,
+                    &remote,
+                    kind,
+                    chrono::Utc::now(),
+                )?;
+            }
             for warning in done.warnings {
                 warnings.push(format!("UID {uid}：{warning}"));
             }
@@ -6866,15 +7009,8 @@ fn sync_header_batch<T: std::io::Read + Write>(
         let _ = store.clear_sync_failure(&account.id, folder, &key);
     }
     for (key, uid, error) in failed {
-        let _ = store.record_sync_failure(
-            &account.id,
-            folder,
-            &key,
-            uid,
-            "下载邮件头",
-            &error,
-            None,
-        );
+        let _ =
+            store.record_sync_failure(&account.id, folder, &key, uid, "下载邮件头", &error, None);
     }
     for warning in warnings {
         let _ = store.log(&format!("文件夹「{folder}」{warning}"));
@@ -6951,7 +7087,8 @@ mod remote_tests {
 
     #[test]
     fn snippet_decodes_html_entities() {
-        let raw = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>SO&nbsp;confirmed &amp; booked</p>";
+        let raw =
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>SO&nbsp;confirmed &amp; booked</p>";
         let out = snippet_text(raw).expect("entities must not block extraction");
         assert!(out.contains("SO confirmed & booked"), "{out}");
     }
@@ -6964,7 +7101,10 @@ mod remote_tests {
         let raw = b"\r\n------=_001_NextPart_000\r\nContent-Type: multipart/alternative;\r\n\tboundary=\"----=_002_NextPart_000\"\r\n\r\n------=_002_NextPart_000\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gdGVhbSwgdGhlIHNoaXBtZW50IGlzIHJlYWR5IGFuZCBib29rZWQgb24gZGVjaw==";
         let out = snippet_text(raw).expect("a base64 text part must be decoded");
         assert!(out.contains("Hello team, the shipment is ready"), "{out}");
-        assert!(!out.contains("SGVsbG8"), "raw base64 leaked into the preview: {out}");
+        assert!(
+            !out.contains("SGVsbG8"),
+            "raw base64 leaked into the preview: {out}"
+        );
     }
 
     #[test]
@@ -9767,10 +9907,6 @@ mod saving_inventory_tests {
     }
 }
 
-
-
-
-
 #[cfg(test)]
 mod charset_tests {
     use super::{declared_charset, snippet_text};
@@ -9820,7 +9956,10 @@ mod charset_tests {
 
     #[test]
     fn refuses_a_preview_that_could_only_be_rendered_with_replacement_characters() {
-        let raw = part("utf-8", b"From: \xC7\x61\xF0\x6C\x61 AKSU\xFF\xFE broken bytes here");
+        let raw = part(
+            "utf-8",
+            b"From: \xC7\x61\xF0\x6C\x61 AKSU\xFF\xFE broken bytes here",
+        );
         assert!(snippet_text(&raw).is_none());
     }
 }

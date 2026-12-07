@@ -41,99 +41,99 @@ impl Store {
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
         // 索引明明都在也要逐个比对 schema——实测 2,666ms，冷启动一半的时间
         // 花在这。用 user_version 做门禁：版本没变就整段跳过。
-        const SCHEMA_VERSION: i32 = 20261204;
+        const SCHEMA_VERSION: i32 = 20261207;
         let schema_version: i32 = db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
         let needs_schema = schema_version < SCHEMA_VERSION;
         if needs_schema {
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,hash TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(account_id,hash)); CREATE TABLE IF NOT EXISTS sources(account_id TEXT,folder TEXT,remote_id TEXT,mail_id TEXT,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(account_id,folder,remote_id)); CREATE INDEX IF NOT EXISTS sources_active ON sources(active,mail_id); CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,position INTEGER,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,time TEXT,message TEXT); CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,status TEXT,data TEXT,raw BLOB); CREATE INDEX IF NOT EXISTS messages_account ON messages(account_id);").map_err(err)?;
-        let has_position: bool = db
-            .prepare("PRAGMA table_info(accounts)")
-            .map_err(err)?
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(err)?
-            .any(|r| r.as_deref() == Ok("position"));
-        if !has_position {
-            db.execute(
-                "ALTER TABLE accounts ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(err)?;
-            db.execute("UPDATE accounts SET position = rowid", [])
-                .map_err(err)?;
-        }
-        let has_active: bool = db
-            .prepare("PRAGMA table_info(sources)")
-            .map_err(err)?
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(err)?
-            .any(|r| r.as_deref() == Ok("active"));
-        if !has_active {
-            db.execute(
-                "ALTER TABLE sources ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
-                [],
-            )
-            .map_err(err)?;
-        }
-        let has_parser_version = db
-            .prepare("PRAGMA table_info(messages)")
-            .map_err(err)?
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(err)?
-            .any(|r| r.as_deref() == Ok("parser_version"));
-        if !has_parser_version {
-            db.execute(
-                "ALTER TABLE messages ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(err)?;
-        }
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS messages_parser_version ON messages(parser_version)",
-            [],
-        )
-        .map_err(err)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS folder_mappings(account_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_folders(account_id TEXT NOT NULL,name TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(account_id,name)); CREATE TABLE IF NOT EXISTS contacts(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL COLLATE NOCASE UNIQUE); CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,data TEXT NOT NULL);")
-            .map_err(err)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS work_items(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, work_date TEXT NOT NULL, data TEXT NOT NULL); CREATE INDEX IF NOT EXISTS work_items_date ON work_items(work_date,id);").map_err(err)?;
-        crate::work_items::initialize(&db)?;
-        crate::openpgp::init_schema(&db)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS translation_cache(key TEXT PRIMARY KEY,data TEXT NOT NULL,updated_at INTEGER NOT NULL)").map_err(err)?;
-        for (column, definition) in [
-            ("error", "TEXT NOT NULL DEFAULT ''"),
-            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
-            ("scheduled_at", "TEXT NOT NULL DEFAULT ''"),
-            ("raw_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("send_kind", "TEXT NOT NULL DEFAULT 'scheduled'"),
-        ] {
-            let exists = db
-                .prepare("PRAGMA table_info(outbox)")
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,account_id TEXT NOT NULL,hash TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(account_id,hash)); CREATE TABLE IF NOT EXISTS sources(account_id TEXT,folder TEXT,remote_id TEXT,mail_id TEXT,active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(account_id,folder,remote_id)); CREATE INDEX IF NOT EXISTS sources_active ON sources(active,mail_id); CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,position INTEGER,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,time TEXT,message TEXT); CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,status TEXT,data TEXT,raw BLOB); CREATE INDEX IF NOT EXISTS messages_account ON messages(account_id);").map_err(err)?;
+            let has_position: bool = db
+                .prepare("PRAGMA table_info(accounts)")
                 .map_err(err)?
                 .query_map([], |r| r.get::<_, String>(1))
                 .map_err(err)?
-                .any(|r| r.as_deref() == Ok(column));
-            if !exists {
+                .any(|r| r.as_deref() == Ok("position"));
+            if !has_position {
                 db.execute(
-                    &format!("ALTER TABLE outbox ADD COLUMN {column} {definition}"),
+                    "ALTER TABLE accounts ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(err)?;
+                db.execute("UPDATE accounts SET position = rowid", [])
+                    .map_err(err)?;
+            }
+            let has_active: bool = db
+                .prepare("PRAGMA table_info(sources)")
+                .map_err(err)?
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(err)?
+                .any(|r| r.as_deref() == Ok("active"));
+            if !has_active {
+                db.execute(
+                    "ALTER TABLE sources ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
                     [],
                 )
                 .map_err(err)?;
             }
-        }
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS outbox_status_scheduled ON outbox(status,scheduled_at)",
-            [],
-        )
-        .map_err(err)?;
-        db.execute("UPDATE outbox SET status='uncertain',error='应用在发送完成前退出，请先检查服务端已发送邮件' WHERE status='sending'", []).map_err(err)?;
-        // Maintain a small listing projection atomically with every archive write,
-        // including rule application, restore and parser migrations. Bodies remain
-        // in messages and the original MIME archive; list refreshes never load them.
-        let listing =
-            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+            let has_parser_version = db
+                .prepare("PRAGMA table_info(messages)")
+                .map_err(err)?
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(err)?
+                .any(|r| r.as_deref() == Ok("parser_version"));
+            if !has_parser_version {
+                db.execute(
+                    "ALTER TABLE messages ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
                 .map_err(err)?;
-        listing.execute_batch("
+            }
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS messages_parser_version ON messages(parser_version)",
+                [],
+            )
+            .map_err(err)?;
+            db.execute_batch("CREATE TABLE IF NOT EXISTS folder_mappings(account_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS remote_folders(account_id TEXT NOT NULL,name TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(account_id,name)); CREATE TABLE IF NOT EXISTS contacts(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL COLLATE NOCASE UNIQUE); CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,data TEXT NOT NULL);")
+            .map_err(err)?;
+            db.execute_batch("CREATE TABLE IF NOT EXISTS work_items(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, work_date TEXT NOT NULL, data TEXT NOT NULL); CREATE INDEX IF NOT EXISTS work_items_date ON work_items(work_date,id);").map_err(err)?;
+            crate::work_items::initialize(&db)?;
+            crate::openpgp::init_schema(&db)?;
+            db.execute_batch("CREATE TABLE IF NOT EXISTS translation_cache(key TEXT PRIMARY KEY,data TEXT NOT NULL,updated_at INTEGER NOT NULL)").map_err(err)?;
+            for (column, definition) in [
+                ("error", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+                ("scheduled_at", "TEXT NOT NULL DEFAULT ''"),
+                ("raw_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("send_kind", "TEXT NOT NULL DEFAULT 'scheduled'"),
+            ] {
+                let exists = db
+                    .prepare("PRAGMA table_info(outbox)")
+                    .map_err(err)?
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(err)?
+                    .any(|r| r.as_deref() == Ok(column));
+                if !exists {
+                    db.execute(
+                        &format!("ALTER TABLE outbox ADD COLUMN {column} {definition}"),
+                        [],
+                    )
+                    .map_err(err)?;
+                }
+            }
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS outbox_status_scheduled ON outbox(status,scheduled_at)",
+                [],
+            )
+            .map_err(err)?;
+            db.execute("UPDATE outbox SET status='uncertain',error='应用在发送完成前退出，请先检查服务端已发送邮件' WHERE status='sending'", []).map_err(err)?;
+            // Maintain a small listing projection atomically with every archive write,
+            // including rule application, restore and parser migrations. Bodies remain
+            // in messages and the original MIME archive; list refreshes never load them.
+            let listing =
+                rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err)?;
+            listing.execute_batch("
             CREATE INDEX IF NOT EXISTS sources_mail_active ON sources(mail_id, active, folder COLLATE NOCASE, account_id);
             CREATE TABLE IF NOT EXISTS message_listing(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS listing_account ON message_listing(account_id);
@@ -158,27 +158,29 @@ impl Store {
             CREATE INDEX IF NOT EXISTS listing_online_account
                 ON message_listing(account_id) WHERE json_extract(data,'$.savedLocally')=0;
             ").map_err(err)?;
-        listing.commit().map_err(err)?;
-        crate::operations::initialize(&db)?;
-        crate::folder_health::initialize(&db)?;
-        crate::sync_failures::initialize(&db)?;
-        crate::directory_operations::initialize(&db)?;
-        crate::sent_uploads::initialize(&db)?;
-        crate::rule_operations::initialize(&db)?;
-        crate::retention::initialize(&db)?;
-        crate::archive_jobs::initialize(&db)?;
-        crate::read_cache::initialize(&db)?;
-        crate::archive_tier::initialize(&db)?;
-        crate::eml_imports::initialize(&db)?;
-        crate::rule_runs::initialize(&db)?;
-        crate::search::initialize(&db)?;
-        crate::paging::initialize(&db)?;
-        crate::local_folders::initialize(&db)?;
-        crate::mail_tags::initialize(&db)?;
-        crate::compose_files::initialize(&db)?;
-        crate::notification_open::initialize(&db)?;
-        s.migrate_folder_roles()?;
-        db.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
+            listing.commit().map_err(err)?;
+            crate::operations::initialize(&db)?;
+            crate::folder_health::initialize(&db)?;
+            crate::sync_failures::initialize(&db)?;
+            crate::preview_backoff::initialize(&db)?;
+            crate::directory_operations::initialize(&db)?;
+            crate::sent_uploads::initialize(&db)?;
+            crate::rule_operations::initialize(&db)?;
+            crate::retention::initialize(&db)?;
+            crate::archive_jobs::initialize(&db)?;
+            crate::read_cache::initialize(&db)?;
+            crate::archive_tier::initialize(&db)?;
+            crate::eml_imports::initialize(&db)?;
+            crate::rule_runs::initialize(&db)?;
+            crate::search::initialize(&db)?;
+            crate::paging::initialize(&db)?;
+            crate::local_folders::initialize(&db)?;
+            crate::mail_tags::initialize(&db)?;
+            crate::compose_files::initialize(&db)?;
+            crate::notification_open::initialize(&db)?;
+            s.migrate_folder_roles()?;
+            db.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(err)?;
         }
         // 列表投影是否完整是数据不变量，不是 schema 迁移：user_version 已是最新
         // 时上面整段会被跳过，于是「message_listing 被删掉/只写了一半」的库
@@ -227,7 +229,10 @@ impl Store {
                         ).map_err(err)?;
                         if has_query_revision {
                             listing
-                                .execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
+                                .execute(
+                                    "UPDATE query_revision SET version=version+1 WHERE id=1",
+                                    [],
+                                )
                                 .map_err(err)?;
                         }
                     }
@@ -283,7 +288,9 @@ impl Store {
             .map_err(err)?;
         self.set_setting(KEY, "1")?;
         if removed > 0 {
-            self.log(&format!("已清理 {removed} 条含 MIME 结构的列表预览，下次收取自动重建"))?;
+            self.log(&format!(
+                "已清理 {removed} 条含 MIME 结构的列表预览，下次收取自动重建"
+            ))?;
         }
         Ok(())
     }
@@ -346,7 +353,8 @@ impl Store {
         let db = self.db()?;
         db.pragma_update(None, "wal_autocheckpoint", 1000)
             .map_err(err)?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(err)?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(err)?;
         Ok(())
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -694,59 +702,60 @@ impl Store {
         Ok(())
     }
     /// Fill the list-row preview for one message that is already stored.
-/// List previews must never show MIME structure or an encoded payload. Both
-/// the header-only snippet path and the full-body parser can produce one, so
-/// every write to `messages` funnels through here.
-pub(crate) fn tidy_preview(text: &str) -> String {
-    if Self::preview_is_dirty(text) {
-        return String::new();
+    /// List previews must never show MIME structure or an encoded payload. Both
+    /// the header-only snippet path and the full-body parser can produce one, so
+    /// every write to `messages` funnels through here.
+    pub(crate) fn tidy_preview(text: &str) -> String {
+        if Self::preview_is_dirty(text) {
+            return String::new();
+        }
+        text.trim().to_string()
     }
-    text.trim().to_string()
-}
 
-/// A stored preview that shows MIME structure or an encoded payload instead of
-/// the message text. Used both when writing and when deciding whether an old
-/// row needs refetching.
-pub(crate) fn preview_is_dirty(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    if trimmed.starts_with("--")
-        || lower.contains("content-transfer-")
-        || lower.contains("content-type:")
-        || lower.contains("multipart")
-        || lower.contains("mime encoded message")
-        || lower.contains("boundary=")
-        || lower.contains("nextpart")
-    {
-        return true;
-    }
-    // Quoted-printable escapes left undecoded.
-    if trimmed.matches("=").count() > 0
-        && trimmed
-            .as_bytes()
-            .windows(3)
-            .any(|w| w[0] == b'=' && (w[1] as char).is_ascii_hexdigit() && (w[2] as char).is_ascii_hexdigit())
-    {
-        return true;
-    }
-    let squashed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if squashed.len() > 24 {
-        let payload = squashed
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(*c))
-            .count();
-        // Base64 bodies are pure payload; real prose carries spaces and
-        // punctuation once whitespace is stripped it is still mostly letters,
-        // so use a high bar.
-        if payload * 100 / squashed.len() > 96 {
+    /// A stored preview that shows MIME structure or an encoded payload instead of
+    /// the message text. Used both when writing and when deciding whether an old
+    /// row needs refetching.
+    pub(crate) fn preview_is_dirty(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        if trimmed.starts_with("--")
+            || lower.contains("content-transfer-")
+            || lower.contains("content-type:")
+            || lower.contains("multipart")
+            || lower.contains("mime encoded message")
+            || lower.contains("boundary=")
+            || lower.contains("nextpart")
+        {
             return true;
         }
+        // Quoted-printable escapes left undecoded.
+        if trimmed.matches("=").count() > 0
+            && trimmed.as_bytes().windows(3).any(|w| {
+                w[0] == b'='
+                    && (w[1] as char).is_ascii_hexdigit()
+                    && (w[2] as char).is_ascii_hexdigit()
+            })
+        {
+            return true;
+        }
+        let squashed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if squashed.len() > 24 {
+            let payload = squashed
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(*c))
+                .count();
+            // Base64 bodies are pure payload; real prose carries spaces and
+            // punctuation once whitespace is stripped it is still mostly letters,
+            // so use a high bar.
+            if payload * 100 / squashed.len() > 96 {
+                return true;
+            }
+        }
+        false
     }
-    false
-}
 
     /// Mail rows the user can see locally, across every folder and account.
     /// 一个文件夹在本机存了多少封（只算还在的）。
@@ -811,7 +820,10 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         let mut set = std::collections::HashSet::new();
         for row in rows {
             let remote = row.map_err(err)?;
-            if let Some(uid) = remote.strip_prefix(&prefix).and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(uid) = remote
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse::<u32>().ok())
+            {
                 set.insert(uid);
             }
         }
@@ -844,16 +856,15 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
                 }
             }
         }
-        let count = self.db()?
+        let count = self
+            .db()?
             // 只算启用中的来源：停用的文件夹（已删/已隔离）不该进「已收」。
             .query_row("SELECT count(*) FROM sources WHERE active=1", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|count| count.max(0) as u32)
             .map_err(err)?;
-        *LOCAL_COUNT_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((now, count));
+        *LOCAL_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, count));
         Ok(count)
     }
 
@@ -868,22 +879,28 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
         let db = self.db()?;
+        let now = chrono::Utc::now().timestamp();
         let mut q = db
             .prepare(
                 "SELECT s.remote_id, s.mail_id
                  FROM sources s JOIN messages m ON m.id = s.mail_id
                  WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1
                    AND coalesce(json_extract(m.data,'$.preview'),'')=''
+                   AND NOT EXISTS(
+                        SELECT 1 FROM preview_retry r
+                        WHERE r.account_id=s.account_id AND r.folder=s.folder
+                          AND r.remote_id=s.remote_id AND r.next_attempt_at > ?4)
                  ORDER BY CAST(substr(s.remote_id, instr(s.remote_id,':')+1) AS INTEGER) DESC
                  LIMIT ?3",
             )
             .map_err(err)?;
         let rows = q
-            .query_map(params![account, folder, limit as i64], |r| {
+            .query_map(params![account, folder, limit as i64, now], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)
     }
     /// Newest rows still missing a preview, across every folder of an account.
     /// Mail that arrives while the window is open lands header-only, so the list
@@ -894,35 +911,59 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
         let db = self.db()?;
+        let now = chrono::Utc::now().timestamp();
         let mut q = db
             .prepare(
                 "SELECT s.folder, s.remote_id
                  FROM sources s JOIN messages m ON m.id = s.mail_id
                  WHERE s.account_id=?1 AND s.active=1
                    AND coalesce(json_extract(m.data,'$.preview'),'')=''
+                   AND NOT EXISTS(
+                        SELECT 1 FROM preview_retry r
+                        WHERE r.account_id=s.account_id AND r.folder=s.folder
+                          AND r.remote_id=s.remote_id AND r.next_attempt_at > ?3)
                  ORDER BY m.rowid DESC
                  LIMIT ?2",
             )
             .map_err(err)?;
         let rows = q
-            .query_map(params![account, limit as i64], |r| {
+            .query_map(params![account, limit as i64, now], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)
     }
-    pub fn set_preview(&self, account: &str, folder: &str, remote: &str, preview: &str) -> Result<()> {
+    pub fn set_preview(
+        &self,
+        account: &str,
+        folder: &str,
+        remote: &str,
+        preview: &str,
+    ) -> Result<()> {
+        let db = self.db()?;
+        Self::set_preview_in(&db, account, folder, remote, preview)?;
+        Ok(())
+    }
+    /// 同一个事务里批量写预览时用这个：成功即清掉该邮件的退避记录。
+    pub(crate) fn set_preview_in(
+        db: &rusqlite::Connection,
+        account: &str,
+        folder: &str,
+        remote: &str,
+        preview: &str,
+    ) -> Result<bool> {
         let preview = Self::tidy_preview(preview);
         if preview.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        self.db()?
-            .execute(
-                "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
-                params![account, folder, remote, preview],
-            )
-            .map_err(err)?;
-        Ok(())
+        db.execute(
+            "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+            params![account, folder, remote, preview],
+        )
+        .map_err(err)?;
+        crate::preview_backoff::clear_in(db, account, folder, remote)?;
+        Ok(true)
     }
     #[cfg(test)]
     pub fn has_source(&self, account: &str, folder: &str, remote: &str) -> Result<bool> {
@@ -1307,8 +1348,7 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
         const RECONCILE_CHUNK: usize = 2000;
         let ids: Vec<&str> = remote_ids.iter().copied().collect();
         for chunk in ids.chunks(RECONCILE_CHUNK) {
-            let ids_json =
-                serde_json::to_string(chunk).map_err(|error| error.to_string())?;
+            let ids_json = serde_json::to_string(chunk).map_err(|error| error.to_string())?;
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(err)?;
@@ -1561,12 +1601,16 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             } else {
                 "search_documents d JOIN message_listing listing ON listing.id=d.mail_id"
             };
-            stats.unread = db.query_row(
-                    &format!("SELECT COUNT(*) FROM {unread_from}
-                     WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"),
+            stats.unread = db
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM {unread_from}
+                     WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                    ),
                     [],
                     |row| row.get(0),
-                ).map_err(err)?;
+                )
+                .map_err(err)?;
             let folders = crate::local_folders::merged_names(db)?;
             // 侧栏文件夹未读。以前是一条带 substr + json_extract + COUNT(DISTINCT)
             // 的大 SQL，每行都在算前缀匹配，26 万行要跑 6 秒，而它在每次列表/
@@ -1601,9 +1645,9 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             let mut quarantined: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             if let Ok(mut hrows) = db.prepare("SELECT account_id,folder FROM folder_health") {
-                if let Ok(rows) = hrows.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
+                if let Ok(rows) =
+                    hrows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
                     for row in rows.flatten() {
                         quarantined.insert(row);
                     }
@@ -1642,7 +1686,8 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
                         format!("{name}{delimiter}")
                     };
                     let mut direct: u64 = 0;
-                    let mut tree: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let mut tree: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for ((acc, folder), mails) in &unread {
                         if acc != account {
                             continue;
@@ -2200,8 +2245,11 @@ fn apply_header_extra(
     extra: &HeaderExtra,
 ) -> Result<()> {
     let date = extra.server_date.and_then(|d| {
-        archive::parse_date(d)
-            .or_else(|| chrono::DateTime::parse_from_rfc3339(d).ok().map(|v| v.to_rfc3339()))
+        archive::parse_date(d).or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(d)
+                .ok()
+                .map(|v| v.to_rfc3339())
+        })
     });
     // Every write to `$.preview` funnels through tidy_preview: a header-only
     // snippet can still be a raw MIME part, and that must never reach the list.

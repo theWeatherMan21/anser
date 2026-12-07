@@ -406,10 +406,7 @@ export default function App({
     } | null>(null),
     [reconLoading, setReconLoading] = useState(false),
     [syncEmail, setSyncEmail] = useState(""),
-    [
-      syncProgress,
-      setSyncProgress,
-    ] = useState<{
+    [syncProgress, setSyncProgress] = useState<{
       active: boolean;
       folder: string;
       index: number;
@@ -467,9 +464,7 @@ export default function App({
     [englishQuoteHeader, setEnglishQuoteHeader] = useState(false),
     [savingQuotePreference, setSavingQuotePreference] = useState(false);
   const aiPreference = useAiPreference(demo);
-  const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>(
-    {},
-  );
+  const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>({});
   const showWorkbenchRef = useRef(showWorkbench);
   const taskPanelExpansion = useRef(new Map<string, boolean>());
   showWorkbenchRef.current = showWorkbench;
@@ -484,7 +479,10 @@ export default function App({
         await call("save_preferences", {
           preferences: {
             ...preferences,
-            folderOrder: { ...(preferences.folderOrder ?? {}), [accountId]: names },
+            folderOrder: {
+              ...(preferences.folderOrder ?? {}),
+              [accountId]: names,
+            },
           },
         });
       } catch (error) {
@@ -683,8 +681,9 @@ export default function App({
   // header has no body), and the sync never really goes idle, so a "sync just
   // finished" trigger never fires. Poll instead: ask for the newest rows of the
   // whole account on a timer and let the backend skip whatever is already filled.
-  // 预览补救暂停：后端 backfill_previews 已直接返回 0。这里同步停掉 40 秒
-  // 轮询，否则每 40 秒还会白白发一轮命令、打断正在进行的列表查询。
+  // 预览补救暂停：不再按定时器轮询。打开文件夹时的 backfill_folder_previews
+  // 已改为带退避的受控补全（同步持锁/进程内并发时直接跳过），取不到正文的
+  // 邮件按 5 分钟→3 天退避，不再 40 秒空转重取一次。
   useEffect(() => {
     if (!native || demo) return;
     return;
@@ -716,7 +715,14 @@ export default function App({
     ).then((counts) => {
       if (counts.some((count) => count > 0)) void refresh();
     });
-  }, [native, demo, query.accountId, query.remoteFolder, query.view, data.accounts]);
+  }, [
+    native,
+    demo,
+    query.accountId,
+    query.remoteFolder,
+    query.view,
+    data.accounts,
+  ]);
   useEffect(() => {
     if (!selected || page !== "mail") setReaderExpanded(false);
   }, [selected, page]);
@@ -1927,9 +1933,7 @@ export default function App({
         await refresh();
         if (count === 0) break;
       }
-      toast.success(
-        t("mail.sync.allDone", { value0: total.toLocaleString() }),
-      );
+      toast.success(t("mail.sync.allDone", { value0: total.toLocaleString() }));
     } catch (error) {
       toast.error(String(error), { duration: 8000 });
     } finally {
@@ -3128,15 +3132,18 @@ export default function App({
                         className="sync-overlay-totals"
                         title={t("app.syncTotals", {
                           value0: syncProgress.all_local_total.toLocaleString(),
-                          value1: syncProgress.all_server_total.toLocaleString(),
+                          value1:
+                            syncProgress.all_server_total.toLocaleString(),
                         })}
                       >
                         {/* 数字是整库口径：本地已有 / 服务器总量，差值就是还差
                             多少没到。当前在收哪个文件夹写在上面那行标题里。 */}
                         {syncProgress.all_server_total > 0 &&
                           t("app.syncTotals", {
-                            value0: syncProgress.all_local_total.toLocaleString(),
-                            value1: syncProgress.all_server_total.toLocaleString(),
+                            value0:
+                              syncProgress.all_local_total.toLocaleString(),
+                            value1:
+                              syncProgress.all_server_total.toLocaleString(),
                           })}
                       </div>
                     )}
@@ -5914,7 +5921,9 @@ export default function App({
                     <span className="recon-folder" title={row.folder}>
                       {row.folder}
                     </span>
-                    <span className="recon-num">{row.local.toLocaleString()}</span>
+                    <span className="recon-num">
+                      {row.local.toLocaleString()}
+                    </span>
                     <span className="recon-num">
                       {row.error ? "—" : row.server.toLocaleString()}
                     </span>

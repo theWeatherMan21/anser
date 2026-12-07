@@ -54,14 +54,21 @@ pub fn initialize(db: &Connection) -> Result<()> {
     // 不会补列，必须先 ALTER；重复执行会报 duplicate column，吞掉即可。
     {
         let has = tx
-            .prepare("SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='last_instant'")
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='last_instant'",
+            )
             .and_then(|mut s| s.exists([]))
             .unwrap_or(true);
         if !has {
-            let _ = tx.execute("ALTER TABLE conversation_counts ADD COLUMN last_instant REAL", []);
+            let _ = tx.execute(
+                "ALTER TABLE conversation_counts ADD COLUMN last_instant REAL",
+                [],
+            );
         }
         let has = tx
-            .prepare("SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='source_folder'")
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('conversation_counts') WHERE name='source_folder'",
+            )
             .and_then(|mut s| s.exists([]))
             .unwrap_or(true);
         if !has {
@@ -358,7 +365,9 @@ fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
     // 交给 Rust 查一次（readable_all），而不是在 SQL 里逐行跑子查询——实测
     // 25,645 行 × 3 个子查询 = 2.3 秒，首屏 3 秒几乎全在这。
     if readable_all {
-        return format!("({where_sql}) AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)");
+        return format!(
+            "({where_sql}) AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)"
+        );
     }
     let readable = "(d.saved_locally=1
         OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh
@@ -754,7 +763,11 @@ mod tests {
                 let sql = units(&freq, true);
                 println!(
                     "BENCH folder#{round} path={}",
-                    if sql.contains("top_roots") { "fast" } else { "full" }
+                    if sql.contains("top_roots") {
+                        "fast"
+                    } else {
+                        "full"
+                    }
                 );
                 if std::env::var("ANSER_BENCH_SQL").is_ok() {
                     println!("SQL>>>{sql}<<<");
@@ -768,8 +781,8 @@ mod tests {
             }
         }
         // 空词 = 全部邮件（无搜索、无筛选）。
-        let words = std::env::var("ANSER_BENCH_WORDS")
-            .unwrap_or_else(|_| ",Nor,MERSIN,terramar".into());
+        let words =
+            std::env::var("ANSER_BENCH_WORDS").unwrap_or_else(|_| ",Nor,MERSIN,terramar".into());
         // 每项跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
         for word in words.split(',').flat_map(|w| [w, w]) {
             let mut q = crate::tests::query();
@@ -1139,7 +1152,9 @@ mod tests {
         }
         let thread_first = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Thread root\r\nMessage-ID: <thread-root@example.com>\r\nDate: Thu, 1 Oct 2026 08:00:00 +0800\r\n\r\nRoot";
         let thread_reply = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Re: Thread root\r\nMessage-ID: <thread-reply@example.com>\r\nIn-Reply-To: <thread-root@example.com>\r\nReferences: <thread-root@example.com>\r\nDate: Thu, 1 Oct 2026 09:00:00 +0800\r\n\r\nReply";
-        store.ingest(&a, "INBOX", "1:1", thread_first, false).unwrap();
+        store
+            .ingest(&a, "INBOX", "1:1", thread_first, false)
+            .unwrap();
         store
             .ingest(&a, "Archive", "1:2", thread_reply, false)
             .unwrap();
@@ -1148,12 +1163,21 @@ mod tests {
                 .unwrap()
                 .replace(
                     "Project invoice",
-                    &format!("Fictional {} invoice {i}", if i % 2 == 0 { "second" } else { "first" }),
+                    &format!(
+                        "Fictional {} invoice {i}",
+                        if i % 2 == 0 { "second" } else { "first" }
+                    ),
                 )
                 .into_bytes();
             let acc = if i % 2 == 0 { &b } else { &a };
             store
-                .ingest(acc, "INBOX", &format!("{}:{i}", acc.id.len()), &bytes, false)
+                .ingest(
+                    acc,
+                    "INBOX",
+                    &format!("{}:{i}", acc.id.len()),
+                    &bytes,
+                    false,
+                )
                 .unwrap();
         }
         let db = store.db().unwrap();
@@ -1372,7 +1396,11 @@ mod tests {
                     );
                 }
             };
-            assert!(!page.reset, "page {page_no} reset with cursor {:?}", r.cursor);
+            assert!(
+                !page.reset,
+                "page {page_no} reset with cursor {:?}",
+                r.cursor
+            );
             for mail in &page.snapshot.messages {
                 if !expected_set.contains(&mail.id) {
                     println!(
@@ -1392,7 +1420,10 @@ mod tests {
         let seen: HashSet<&String> = actual.iter().collect();
         let expected_set: HashSet<&String> = expected.iter().collect();
         let missing = expected.iter().filter(|id| !seen.contains(id)).count();
-        let extra = actual.iter().filter(|id| !expected_set.contains(id)).count();
+        let extra = actual
+            .iter()
+            .filter(|id| !expected_set.contains(id))
+            .count();
         println!(
             "real_projection actual={} pages_done={}ms missing={missing} extra={extra}",
             actual.len(),
@@ -1695,11 +1726,24 @@ mod tests {
         materialize_graph(&db).unwrap();
         let expected: Vec<String> = {
             let mut stmt = db.prepare("SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id JOIN conversation_members cm ON cm.mail_id=ml.id WHERE d.trashed=0 AND cm.mail_id=(SELECT cm2.mail_id FROM conversation_members cm2 JOIN search_documents d2 ON d2.mail_id=cm2.mail_id WHERE cm2.root=cm.root AND d2.trashed=0 ORDER BY d2.instant DESC,cm2.mail_id ASC LIMIT 1) ORDER BY d.instant DESC,ml.id ASC").unwrap();
-            stmt.query_map([], |row| row.get(0)).unwrap().collect::<std::result::Result<_, _>>().unwrap()
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
         };
-        assert!(expected.len() > 300, "fixture projection has only {} conversations", expected.len());
-        let actual: Vec<String> = all(&store, request(ListMode::Conversations, 100)).into_iter().map(|m| m.id).collect();
-        assert_eq!(actual, expected, "pagination must match independent full projection");
+        assert!(
+            expected.len() > 300,
+            "fixture projection has only {} conversations",
+            expected.len()
+        );
+        let actual: Vec<String> = all(&store, request(ListMode::Conversations, 100))
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "pagination must match independent full projection"
+        );
     }
     #[test]
     fn both_modes_page_past_5000_with_ties_unknown_dates_and_no_duplicate_threads() {
