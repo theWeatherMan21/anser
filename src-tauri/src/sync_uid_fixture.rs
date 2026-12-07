@@ -1,0 +1,713 @@
+//! 合成 IMAP 协议夹具：按账号 × 文件夹对照服务端与本地 UID 集合。
+//!
+//! 这不是"总数相等"的冒烟测试：每个场景都记录服务端 UID 集合、本地活动
+//! 来源 UID 集合，以及 missing / extra 两个差集的实际计数。期望集合来自
+//! 夹具里的 IMAP 服务器状态本身，不是被测 SQL 的派生结果。
+//!
+//! 一条命令复跑（--nocapture 会打印每个文件夹的差集计数）：
+//!
+//! ```text
+//! cargo test --manifest-path src-tauri/Cargo.toml --lib sync_uid_fixture -- --nocapture --test-threads=1
+//! ```
+//!
+//! 覆盖：全量基线、UIDVALIDITY 变化、服务端删除、部分失败、push 中断续传、
+//! 失败后重试。全部只读写临时目录里的隔离库；不发真实邮件、不碰生产库、
+//! 不启动或操作用户 App。输出只含夹具账号 id 与文件夹名（INBOX/Archive），
+//! 不含业务邮件或凭据。
+use crate::models::Account;
+use crate::store::Store;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// One synthetic server folder. Tests mutate this through the shared handle to
+/// simulate a UIDVALIDITY rollover, a server-side deletion, a partial failure
+/// and its later repair.
+#[derive(Clone, Debug)]
+struct FixtureFolder {
+    name: String,
+    validity: u32,
+    uids: Vec<u32>,
+    /// Reject the single-message BODY fetch for this UID (tagged NO).
+    reject_fetch: Option<u32>,
+    /// Reject the batched `UID FETCH ... (UID FLAGS)` backfill (tagged NO).
+    reject_flags: bool,
+    /// EXAMINE reports messages but `UID SEARCH ALL` returns an empty list.
+    search_empty: bool,
+}
+
+impl FixtureFolder {
+    fn new(name: &str, validity: u32, uids: &[u32]) -> Self {
+        Self {
+            name: name.into(),
+            validity,
+            uids: uids.to_vec(),
+            reject_fetch: None,
+            reject_flags: false,
+            search_empty: false,
+        }
+    }
+}
+
+type FolderState = Arc<Mutex<Vec<FixtureFolder>>>;
+
+fn raw_for(folder: &str, uid: u32) -> Vec<u8> {
+    format!(
+        "From: fixture@example.com\r\nTo: ops@example.com\r\nSubject: UID fixture {folder} {uid}\r\nDate: Fri, 9 Oct 2026 01:00:00 +0000\r\nMessage-ID: <uid-fixture-{folder}-{uid}@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSynthetic body for {folder} UID {uid}.\r\n"
+    )
+    .into_bytes()
+}
+
+fn internal_date(uid: u32) -> String {
+    // Distinct but valid INTERNALDATE per UID; no real timestamps are used.
+    format!("09-Oct-2026 01:{:02}:00 +0000", uid % 60)
+}
+
+fn parse_set(set: &str) -> Vec<u32> {
+    set.split(',')
+        .filter_map(|part| part.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// Minimal IMAP4rev1 subset used by the receive path. It answers by command
+/// shape instead of a fixed transcript, so the client may issue any valid
+/// order (and retries) without the fixture desynchronizing.
+fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<String>>>) {
+    let Ok((socket, _)) = listener.accept() else {
+        return;
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut peer = BufReader::new(socket);
+    if peer
+        .get_mut()
+        .write_all(b"* OK Anser fixture IMAP4rev1\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let mut examined: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        if peer.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let command = line.trim_end().to_string();
+        commands.lock().unwrap().push(command.clone());
+        let mut parts = command.splitn(2, ' ');
+        let tag = parts.next().unwrap_or("*").to_string();
+        let rest = parts.next().unwrap_or("").trim();
+        let upper = rest.to_uppercase();
+        let mut out: Vec<u8> = Vec::new();
+        if upper.starts_with("LOGIN") {
+            out.extend_from_slice(format!("{tag} OK Login\r\n").as_bytes());
+        } else if upper.starts_with("CAPABILITY") {
+            out.extend_from_slice(
+                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK Caps\r\n").as_bytes(),
+            );
+        } else if upper.starts_with("LIST") {
+            let folders = folders.lock().unwrap().clone();
+            for folder in &folders {
+                out.extend_from_slice(
+                    format!("* LIST () \"/\" \"{}\"\r\n", folder.name).as_bytes(),
+                );
+            }
+            out.extend_from_slice(format!("{tag} OK Listed\r\n").as_bytes());
+        } else if upper.starts_with("EXAMINE") || upper.starts_with("SELECT") {
+            let name = rest
+                .splitn(2, ' ')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let found = folders
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|folder| folder.name == name)
+                .cloned();
+            match found {
+                Some(folder) => {
+                    examined = Some(folder.name.clone());
+                    out.extend_from_slice(
+                        format!(
+                            "* {} EXISTS\r\n* OK [UIDVALIDITY {}] Valid\r\n{tag} OK [READ-ONLY] Opened\r\n",
+                            folder.uids.len(),
+                            folder.validity
+                        )
+                        .as_bytes(),
+                    );
+                }
+                None => out.extend_from_slice(format!("{tag} NO No such mailbox\r\n").as_bytes()),
+            }
+        } else if upper.starts_with("UID SEARCH") {
+            let found = examined.as_deref().and_then(|name| {
+                folders
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|folder| folder.name == name)
+                    .cloned()
+            });
+            match found {
+                Some(folder) => {
+                    if folder.search_empty {
+                        out.extend_from_slice(
+                            format!("* SEARCH\r\n{tag} OK Searched\r\n").as_bytes(),
+                        );
+                    } else {
+                        let ids = folder
+                            .uids
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.extend_from_slice(
+                            format!("* SEARCH {ids}\r\n{tag} OK Searched\r\n").as_bytes(),
+                        );
+                    }
+                }
+                None => out.extend_from_slice(format!("{tag} NO Not selected\r\n").as_bytes()),
+            }
+        } else if upper.starts_with("UID FETCH") {
+            let found = examined.as_deref().and_then(|name| {
+                folders
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|folder| folder.name == name)
+                    .cloned()
+            });
+            let Some(folder) = found else {
+                out.extend_from_slice(format!("{tag} NO Not selected\r\n").as_bytes());
+                if peer.get_mut().write_all(&out).is_err() {
+                    return;
+                }
+                continue;
+            };
+            // `UID FETCH <set> (<items>)`
+            let after = rest
+                .strip_prefix("UID FETCH ")
+                .or_else(|| rest.strip_prefix("uid fetch "))
+                .unwrap_or("");
+            let (set, items) = match after.split_once(' ') {
+                Some((set, items)) => (set, items),
+                None => ("", ""),
+            };
+            let items_upper = items.to_uppercase();
+            if items_upper.contains("BODY.PEEK[]") || items_upper.contains("BODY[]") {
+                let uid = parse_set(set).first().copied().unwrap_or(0);
+                if folder.reject_fetch == Some(uid) {
+                    out.extend_from_slice(
+                        format!("{tag} NO Fixture fetch rejected\r\n").as_bytes(),
+                    );
+                } else {
+                    let raw = raw_for(&folder.name, uid);
+                    out.extend_from_slice(
+                        format!(
+                            "* 1 FETCH (UID {uid} FLAGS () INTERNALDATE \"{}\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            internal_date(uid),
+                            raw.len(),
+                            raw.len()
+                        )
+                        .as_bytes(),
+                    );
+                    out.extend_from_slice(&raw);
+                    out.extend_from_slice(b")\r\n");
+                    out.extend_from_slice(format!("{tag} OK Body\r\n").as_bytes());
+                }
+            } else if items_upper.contains("BODY.PEEK[HEADER") {
+                // Header-only folders: answer the batch with the header slice.
+                let mut seq = 0;
+                for uid in parse_set(set) {
+                    let raw = raw_for(&folder.name, uid);
+                    let end = raw
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                        .unwrap_or(raw.len());
+                    let header = &raw[..end];
+                    seq += 1;
+                    out.extend_from_slice(
+                        format!(
+                            "* {seq} FETCH (UID {uid} FLAGS () INTERNALDATE \"{}\" RFC822.SIZE {} BODY[HEADER] {{{}}}\r\n",
+                            internal_date(uid),
+                            raw.len(),
+                            header.len()
+                        )
+                        .as_bytes(),
+                    );
+                    out.extend_from_slice(header);
+                    out.extend_from_slice(b")\r\n");
+                }
+                out.extend_from_slice(format!("{tag} OK Header batch\r\n").as_bytes());
+            } else if items_upper.contains("INTERNALDATE") && !items_upper.contains("FLAGS") {
+                let mut seq = 0;
+                for uid in parse_set(set) {
+                    if folder.uids.contains(&uid) {
+                        seq += 1;
+                        out.extend_from_slice(
+                            format!(
+                                "* {seq} FETCH (UID {uid} INTERNALDATE \"{}\")\r\n",
+                                internal_date(uid)
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+                out.extend_from_slice(format!("{tag} OK Dates\r\n").as_bytes());
+            } else if items_upper.contains("FLAGS") {
+                if folder.reject_flags {
+                    out.extend_from_slice(
+                        format!("{tag} NO Fixture flags rejected\r\n").as_bytes(),
+                    );
+                } else {
+                    let mut seq = 0;
+                    for uid in parse_set(set) {
+                        if folder.uids.contains(&uid) {
+                            seq += 1;
+                            out.extend_from_slice(
+                                format!("* {seq} FETCH (UID {uid} FLAGS ())\r\n").as_bytes(),
+                            );
+                        }
+                    }
+                    out.extend_from_slice(format!("{tag} OK Flags\r\n").as_bytes());
+                }
+            } else {
+                out.extend_from_slice(format!("{tag} OK Fetch\r\n").as_bytes());
+            }
+        } else if upper.starts_with("NOOP") {
+            out.extend_from_slice(format!("{tag} OK Alive\r\n").as_bytes());
+        } else if upper.starts_with("LOGOUT") {
+            out.extend_from_slice(b"* BYE Logging out\r\n");
+            out.extend_from_slice(format!("{tag} OK Bye\r\n").as_bytes());
+            let _ = peer.get_mut().write_all(&out);
+            return;
+        } else {
+            // Anything else is acknowledged so an unexpected optional command
+            // cannot deadlock the fixture; the test still asserts what mattered.
+            out.extend_from_slice(
+                format!("{tag} OK {}\r\n", rest.split(' ').next().unwrap_or("")).as_bytes(),
+            );
+        }
+        if peer.get_mut().write_all(&out).is_err() {
+            return;
+        }
+    }
+}
+
+/// Connect one synthetic account, run a full scope sync, and return the
+/// command log (used to prove that no write command was ever issued).
+fn sync_account(
+    store: &Store,
+    account: &Account,
+    folders: &FolderState,
+    updated: &impl Fn(),
+    only: Option<&str>,
+) -> (crate::models::Result<u32>, Vec<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let server_folders = folders.clone();
+    let server_commands = commands.clone();
+    let server = std::thread::spawn(move || serve(listener, server_folders, server_commands));
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut session = {
+        let mut client = imap::Client::new(socket);
+        // login() consumes the greeting emitted by serve().
+        client
+            .login("fixture", "fixture-only")
+            .map_err(|(error, _)| error)
+            .unwrap()
+    };
+    let result = crate::network::sync_imap_scope(store, account, &mut session, updated, only);
+    drop(session);
+    let _ = server.join();
+    let written = commands.lock().unwrap().clone();
+    (result, written)
+}
+
+fn fixture_account(id: &str) -> Account {
+    let mut account = crate::tests::account();
+    account.id = id.into();
+    account.email = format!("{id}@example.com");
+    account
+}
+
+fn local_uids(store: &Store, account: &Account, folder: &str, validity: u32) -> Vec<u32> {
+    let mut uids = store
+        .folder_uids(&account.id, folder, validity)
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+    uids.sort_unstable();
+    uids
+}
+
+/// Compare one folder's server UID set against the local active UID set and
+/// print the diff counts. Returns (missing, extra).
+fn assert_folder_matches(
+    account: &Account,
+    folder: &FixtureFolder,
+    local: &[u32],
+    context: &str,
+) -> (usize, usize) {
+    let mut server = folder.uids.clone();
+    server.sort_unstable();
+    server.dedup();
+    let missing = server.iter().filter(|uid| !local.contains(uid)).count();
+    let extra = local.iter().filter(|uid| !server.contains(uid)).count();
+    println!(
+        "[uid-reconcile] {context} account={} folder={} validity={} server={} local={} missing={} extra={}",
+        account.id,
+        folder.name,
+        folder.validity,
+        server.len(),
+        local.len(),
+        missing,
+        extra
+    );
+    assert_eq!(
+        missing, 0,
+        "{context}: 服务端有、本地缺 UID {server:?} vs {local:?}"
+    );
+    assert_eq!(extra, 0, "{context}: 本地多出 UID {local:?} vs {server:?}");
+    (missing, extra)
+}
+
+/// 基线：两账号 × 两文件夹，首轮全量后本地活动 UID 集合与服务端逐文件夹全等。
+#[test]
+fn baseline_full_sync_matches_every_folder_uid_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    for (id, inbox, archive) in [
+        ("uid-fixture-a", vec![5, 9, 12, 20], vec![1, 2]),
+        ("uid-fixture-b", vec![7], vec![4, 8, 15]),
+    ] {
+        let account = fixture_account(id);
+        store.save_account(&account).unwrap();
+        let folders: FolderState = Arc::new(Mutex::new(vec![
+            FixtureFolder::new("INBOX", 7, &inbox),
+            FixtureFolder::new("Archive", 3, &archive),
+        ]));
+        let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+        assert_eq!(result.unwrap(), inbox.len() as u32 + archive.len() as u32);
+        assert!(!written.iter().any(|c| {
+            [" STORE ", "EXPUNGE", "COPY ", " MOVE ", "APPEND "]
+                .iter()
+                .any(|bad| c.contains(bad))
+        }));
+        let state = folders.lock().unwrap().clone();
+        for folder in &state {
+            let local = local_uids(&store, &account, &folder.name, folder.validity);
+            assert_folder_matches(&account, folder, &local, "baseline");
+        }
+    }
+}
+
+/// UIDVALIDITY 变化：同一文件夹沿用相同 UID 数字也必须整体换成新命名空间，
+/// 旧 validity 的来源不能算进新集合。
+#[test]
+fn uidvalidity_rollover_replaces_the_local_namespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-rollover");
+    store.save_account(&account).unwrap();
+    let folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    assert!(sync_account(&store, &account, &folders, &|| {}, None)
+        .0
+        .is_ok());
+    assert_eq!(
+        local_uids(&store, &account, "INBOX", 7),
+        vec![1, 2, 3],
+        "首轮应建立 validity 7 的本地集合"
+    );
+
+    // The server reassigns the same numbers under a new UIDVALIDITY.
+    {
+        let mut state = folders.lock().unwrap();
+        state[0].validity = 8;
+        state[0].uids = vec![1, 2, 3, 4];
+    }
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", folder.validity);
+    assert_folder_matches(&account, &folder, &local, "uidvalidity");
+    assert!(
+        local_uids(&store, &account, "INBOX", 7).is_empty(),
+        "旧 validity 的 UID 不得冒充新命名空间"
+    );
+}
+
+/// 服务端删除：完整扫描后消失的 UID 必须标记来源失效，但原始存档仍在。
+#[test]
+fn server_deletion_marks_sources_inactive_without_losing_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-delete");
+    store.save_account(&account).unwrap();
+    let folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    assert!(sync_account(&store, &account, &folders, &|| {}, None)
+        .0
+        .is_ok());
+    let raw = raw_for("INBOX", 2);
+    let saved = store
+        .snapshot(&crate::tests::query())
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|mail| mail.subject.contains("2"))
+        .expect("UID 2 should be listed");
+    let hash = store.message_raw(&saved).unwrap();
+    assert_eq!(hash, raw);
+
+    folders.lock().unwrap()[0].uids = vec![1, 3];
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", folder.validity);
+    assert_folder_matches(&account, &folder, &local, "deletion");
+    let active: bool = store
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT active FROM sources WHERE account_id=?1 AND folder='INBOX' AND remote_id='7:2'",
+            [&account.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!active, "被删除的 UID 2 来源应失效");
+    assert_eq!(
+        crate::archive::read_raw(&store.root, &crate::archive::digest(&raw)).unwrap(),
+        raw,
+        "来源失效不得删除原始 MIME"
+    );
+}
+
+/// 部分失败：标记回读被服务器拒绝时，本轮目录快照不完整，绝不能 reconcile
+/// 掉旧来源；下一轮成功后集合才收敛到服务端。
+#[test]
+fn partial_failure_never_vouches_for_a_complete_reconcile() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-partial");
+    store.save_account(&account).unwrap();
+    let folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    assert!(sync_account(&store, &account, &folders, &|| {}, None)
+        .0
+        .is_ok());
+    assert_eq!(local_uids(&store, &account, "INBOX", 7), vec![1, 2, 3]);
+
+    // UID 2 was removed on the server and a new UID 4 exists, but the FLAGS
+    // backfill for this round is rejected. The round must keep UID 2 active.
+    {
+        let mut state = folders.lock().unwrap();
+        state[0].uids = vec![1, 3, 4];
+        state[0].reject_flags = true;
+    }
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok(), "标记回读失败只跳过该段，不应整轮失败");
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", folder.validity);
+    println!(
+        "[uid-reconcile] partial-incomplete account={} folder={} local={local:?}",
+        account.id, folder.name
+    );
+    assert_eq!(
+        local,
+        vec![1, 2, 3, 4],
+        "不完整轮次保守保留旧来源 2，并收下新来源 4"
+    );
+
+    // Retry with the server healthy: only now is the deletion of 2 applied.
+    folders.lock().unwrap()[0].reject_flags = false;
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", folder.validity);
+    assert_folder_matches(&account, &folder, &local, "partial-retry");
+}
+
+/// Push 中断续传：下载途中到达新邮件通知，旧目录快照不得用于 reconcile；
+/// 下一轮以最新快照完成对账。覆盖"本地有、当前快照没有"的来源不被误删。
+#[test]
+fn push_interrupt_never_reconciles_the_stale_snapshot_then_retry_converges() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-push");
+    store.save_account(&account).unwrap();
+    // Pre-existing local location 7:9 that is absent from the next snapshot.
+    for remote in ["7:9", "7:12"] {
+        store
+            .ingest(
+                &account,
+                "INBOX",
+                remote,
+                &raw_for("INBOX", remote.len() as u32),
+                false,
+            )
+            .unwrap();
+    }
+    let folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[12, 13])]));
+    let gate = crate::sync_control::folder_gate(&store.root, &account.id, "INBOX").unwrap();
+    // Every ingest calls this; the first notification lands after the newest
+    // mail (13) has been saved, i.e. during the old-flags backfill.
+    let fired = Mutex::new(false);
+    let (result, _) = sync_account(
+        &store,
+        &account,
+        &folders,
+        &|| {
+            let mut fired = fired.lock().unwrap();
+            if !*fired {
+                *fired = true;
+                gate.notify();
+            }
+        },
+        None,
+    );
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    println!(
+        "[uid-reconcile] push-interrupted account={} folder={} local={local:?}",
+        account.id, folder.name
+    );
+    assert!(
+        local.contains(&9),
+        "中断轮次不得把不在旧快照里的本地来源 9 reconcile 掉"
+    );
+    assert!(local.contains(&13), "中断前已完整保存的新邮件 13 应保留");
+
+    // Next round: fresh snapshot (14 arrived via push), no interruption.
+    folders.lock().unwrap()[0].uids = vec![12, 13, 14];
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "push-retry");
+    assert!(!local.contains(&9), "完整扫描后 9 确实不在服务器，应失效");
+}
+
+/// 单封下载失败（服务器 tagged NO）后不得发布该文件夹的"完整"目录，
+/// 也不得删除已存在的来源；错误必须冒泡给调用方。
+#[test]
+fn rejected_body_fetch_keeps_prior_sources_and_reports_the_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-reject");
+    store.save_account(&account).unwrap();
+    store
+        .ingest(&account, "INBOX", "7:1", &raw_for("INBOX", 1), false)
+        .unwrap();
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2])]));
+    folders.lock().unwrap()[0].reject_fetch = Some(2);
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(
+        result.is_err(),
+        "单封下载被拒时本轮应报告失败，不能静默宣称成功"
+    );
+    assert!(
+        !written
+            .iter()
+            .any(|c| c.contains(" STORE ") || c.contains("EXPUNGE")),
+        "失败路径不得写服务器"
+    );
+    let local = local_uids(&store, &account, "INBOX", 7);
+    println!(
+        "[uid-reconcile] rejected-fetch account={} folder=INBOX local={local:?}",
+        account.id
+    );
+    assert!(local.contains(&1), "既已确认的本地来源 1 必须保留");
+    assert!(!local.contains(&2), "失败的 UID 2 不得被当作已收下");
+
+    // The server recovers. A single-folder (INBOX) round bypasses the
+    // whole-mailbox failure cooldown, so the retry fetches UID 2 immediately.
+    folders.lock().unwrap()[0].reject_fetch = None;
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, Some("INBOX"));
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "rejected-retry");
+}
+
+/// 空 SEARCH + 非空 EXISTS：目录响应自相矛盾。这是最危险的"部分结果"——
+/// 若把它当成完整空目录，reconcile 会一次性停用该文件夹全部来源。
+#[test]
+fn empty_search_with_messages_never_erases_the_folder_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-empty-search");
+    store.save_account(&account).unwrap();
+    for uid in [1, 2, 3] {
+        store
+            .ingest(
+                &account,
+                "INBOX",
+                &format!("7:{uid}"),
+                &raw_for("INBOX", uid),
+                false,
+            )
+            .unwrap();
+    }
+    let folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    folders.lock().unwrap()[0].search_empty = true;
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(
+        result.is_err(),
+        "EXISTS>0 而 SEARCH 为空时必须报告目录矛盾，不能宣称收到 0 封；result={result:?}"
+    );
+    assert!(
+        !written
+            .iter()
+            .any(|c| c.contains(" STORE ") || c.contains("EXPUNGE")),
+        "矛盾目录不得触发任何服务器写命令"
+    );
+    // The folder is quarantined, so folder_uids intentionally reports an empty
+    // usable set. The invariant under test is that no stored source was
+    // deactivated by the contradictory directory.
+    let active: u32 = store
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sources WHERE account_id=?1 AND folder='INBOX' AND active=1",
+            [&account.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    println!(
+        "[uid-reconcile] empty-search account={} folder=INBOX active_sources={active} quarantined=true",
+        account.id
+    );
+    assert_eq!(active, 3, "矛盾的空目录不得停用任何来源");
+    assert!(
+        !store.folder_health().unwrap().is_empty(),
+        "矛盾目录应被隔离，等待下一轮完整扫描"
+    );
+
+    // A healthy SEARCH restores normal reconciliation.
+    folders.lock().unwrap()[0].search_empty = false;
+    let (result, _) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok());
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "empty-search-retry");
+    assert!(
+        store.folder_health().unwrap().is_empty(),
+        "恢复正常后隔离应解除"
+    );
+}

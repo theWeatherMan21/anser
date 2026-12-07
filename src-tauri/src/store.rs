@@ -782,7 +782,20 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
     /// 某个文件夹本地已有的 UID 集合（一次性读，供收取时求差集用）。
     /// 以前逐封 `source_available` 查库，17.8 万封全部走一遍，时间全花在
     /// 已存在的邮件上，一轮 465 秒只进了 100 封。
-    pub fn folder_uids(&self, account_id: &str, folder: &str, validity: u32) -> Result<std::collections::HashSet<u32>> {
+    pub fn folder_uids(
+        &self,
+        account_id: &str,
+        folder: &str,
+        validity: u32,
+    ) -> Result<std::collections::HashSet<u32>> {
+        // A quarantined folder's sources are not trusted locations: source_available
+        // reports them unusable, so an incremental skip here would silently keep the
+        // old (unproven) identity and never refetch it. Recovery has to re-download
+        // the message, verify its identity against the new selection, and only then
+        // restore trust — see sync_imap_scope_controlled's reconcile path.
+        if self.folder_isolated_reason(account_id, folder)?.is_some() {
+            return Ok(std::collections::HashSet::new());
+        }
         let db = self.db()?;
         let mut query = db
             .prepare(

@@ -682,12 +682,17 @@ fn best_effort_imap_logout<T: std::io::Read + Write>(mut session: imap::Session<
 // the previously selected directory. Keep presence distinct from EXISTS 0.
 const INCONSISTENT_SELECTION: &str =
     "服务器报告该文件夹为空，但又返回邮件 UID，目录响应相互矛盾；已停止读取，原来源与本地存档保留";
+const EMPTY_SEARCH_WITH_MESSAGES: &str =
+    "服务器报告该文件夹有邮件，但 UID SEARCH 未返回任何 UID，目录响应相互矛盾；已停止读取，原来源与本地存档保留";
 const UNVERIFIED_EMPTY_SELECTION: &str =
     "目录先前响应异常，本次空目录响应仍缺少 UIDVALIDITY，无法核对旧来源；继续隔离并保留本地存档";
 fn unreliable_selection(e: &str) -> bool {
     matches!(
         e,
-        MISSING_SELECTION | INCONSISTENT_SELECTION | UNVERIFIED_EMPTY_SELECTION
+        MISSING_SELECTION
+            | INCONSISTENT_SELECTION
+            | EMPTY_SEARCH_WITH_MESSAGES
+            | UNVERIFIED_EMPTY_SELECTION
     )
 }
 const MISSING_SELECTION: &str =
@@ -1031,7 +1036,7 @@ fn sync_imap_with_updates<T: std::io::Read + Write>(
     sync_imap_scope(store, a, session, updated, None)
 }
 #[cfg(test)]
-fn sync_imap_scope<T: std::io::Read + Write>(
+pub(crate) fn sync_imap_scope<T: std::io::Read + Write>(
     store: &Store,
     a: &Account,
     session: &mut imap::Session<T>,
@@ -1159,6 +1164,16 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             if ids.is_empty() {
                 if account_stopped(store, a) {
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                }
+                // EXISTS > 0 with an empty UID SEARCH ALL is a contradictory
+                // directory, not an empty mailbox. Reconciling [] here would
+                // deactivate every source in the folder (the messages would
+                // vanish from the list) on one bad server response.
+                if exists > 0 {
+                    store.log(&format!(
+                        "文件夹「{folder}」目录诊断：EXISTS={exists}，UID SEARCH 为空；未执行 FETCH，也未更新来源"
+                    ))?;
+                    return Err(EMPTY_SEARCH_WITH_MESSAGES.into());
                 }
                 if mailbox.uid_validity.filter(|v| *v > 0).is_none()
                     && store.folder_isolated_reason(&a.id, &folder)?.is_some()
@@ -1534,6 +1549,15 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                     }
                     if should_yield() {
+                        // A push means the UID SEARCH snapshot above is no longer
+                        // the complete server directory. Never reconcile against it:
+                        // a message that only appeared in the newer snapshot (or was
+                        // removed between the two) would have its old source erased.
+                        partial = true;
+                        let _ = store.log(&format!(
+                            "{} 新实时通知已到达，文件夹「{folder}」暂停回读旧邮件状态；本轮目录快照已过期，不做对账",
+                            a.email
+                        ));
                         break;
                     }
                     let set = chunk
@@ -1550,6 +1574,14 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」回读已读/星标中断（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
+                            // A transport failure leaves the stream desynchronized;
+                            // reusing it for the date FETCH / reconcile / the next
+                            // folder would send commands into a broken socket. End
+                            // the round so the next one reconnects instead.
+                            if is_transport_failure(&e.to_string()) {
+                                return Err(e.to_string());
+                            }
+                            partial = true;
                             break;
                         }
                     };
@@ -1560,6 +1592,9 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」标记解析失败（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
+                            // Unparseable FLAGS data cannot prove the directory is
+                            // complete; keep the old sources instead of reconciling.
+                            partial = true;
                             break;
                         }
                     };
@@ -1591,12 +1626,14 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                     }
                     if should_yield() {
+                        partial = true;
                         break;
                     }
                     // Backfilling dates on a cold 140k mailbox means ~1400 round
                     // trips, each writing per message. Cap it with the same
                     // per-folder budget so the WAL writer keeps breathing.
                     if folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                        partial = true;
                         let _ = store.set_setting("sync-backlog", "1");
                         let _ = store.log(&format!(
                             "{} 文件夹「{folder}」补齐旧邮件日期到点让出，本文件夹下轮接着补",
@@ -1618,6 +1655,14 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」补齐旧邮件日期中断（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
+                            // Same rule as the FLAGS backfill: a transport error
+                            // leaves the socket unusable, and a tagged rejection
+                            // means the walk is incomplete — never reconcile this
+                            // folder on top of it.
+                            if is_transport_failure(&e.to_string()) {
+                                return Err(e.to_string());
+                            }
+                            partial = true;
                             break;
                         }
                     };
@@ -1656,11 +1701,18 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                 }
                 if should_yield() {
+                    any_partial = true;
+                    let _ = store.set_setting("sync-backlog", "1");
+                    let _ = store.log(&format!(
+                        "{} 新实时通知已到达，旧邮件状态回读让出收件箱；未检查部分下轮继续",
+                        a.email
+                    ));
                     break;
                 }
                 // 标志回读也是按块往返：14 万封的文件夹会在连接被服务器掐断前
                 // 一直跑下去，所以和主循环共用同一个时间预算。
                 if folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                    any_partial = true;
                     let _ = store.set_setting("sync-backlog", "1");
                     let _ = store.log(&format!(
                         "{} 文件夹「{folder}」旧邮件状态回读到点让出，本文件夹下轮接着回读",
@@ -1671,12 +1723,6 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 if store.merge_remote_flags(a, &folder, chunk)? > 0 {
                     updated();
                 }
-            }
-            if should_yield() {
-                let _ = store.log(&format!(
-                    "{} 新实时通知已到达，旧邮件状态回读让出收件箱；未检查部分下轮继续",
-                    a.email
-                ));
             }
             Ok(())
         };
@@ -3258,8 +3304,8 @@ mod tests {
         assert!(mail.is_read && mail.starred);
         assert_eq!(store.server_operations().unwrap().pending, 2);
         let written = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
-        assert!(written.contains("BODY.PEEK[]"));
-        assert!(!written.contains(" STORE "));
+        assert!(written.contains("BODY.PEEK[]"), "commands:\n{written}");
+        assert!(!written.contains(" STORE "), "commands:\n{written}");
     }
 
     #[test]
@@ -4252,8 +4298,17 @@ mod tests {
             let written = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
             assert!(written.contains("EXAMINE"));
             assert!(store.has_source(&a.id, folder, "7:12").unwrap());
-            assert_eq!(written.contains("BODY.PEEK[]"), junk);
-            assert_eq!(written.contains("BODY.PEEK[HEADER]"), !junk);
+            assert_eq!(
+                written.contains("BODY.PEEK[]"),
+                junk,
+                "commands:\n{written}"
+            );
+            assert_eq!(
+                written.contains("BODY.PEEK[HEADER]")
+                    || written.contains("BODY.PEEK[HEADER.FIELDS"),
+                !junk,
+                "commands:\n{written}"
+            );
             let mut q = crate::tests::query();
             q.view = "inbox".into();
             let mail = store.snapshot(&q).unwrap().messages.remove(0);

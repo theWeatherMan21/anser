@@ -2,6 +2,13 @@
 
 依据 PRD 第 5、8、9 节、实施记录和当前代码核查。当前仍为 Alpha；功能代码已存在与真实场景验收通过分别记录。早期回归使用临时存储/演示数据；2026-10-05 用户授权后增加当前腾讯企业邮箱与 QQ 邮箱互发测试，未向其他地址发送，未删除真实邮件。
 
+## 进行中 · 全量同步与中断恢复红绿回归（2026-12-07，未发布）
+
+- **代码完成**。`network.rs` 旧邮件状态回读遇 push 只 `break` 的缺陷改为 `partial = true`（不再拿过期 UID 快照做 reconcile）；flags / 日期 FETCH 失败区分传输错误（结束本轮、丢弃失步连接）与协议拒绝/解析失败（置 partial、跳过该段、不对账）；批量回读让出改为 `any_partial` + `sync-backlog=1`。`EXISTS > 0` 而 `UID SEARCH ALL` 为空新增 `EMPTY_SEARCH_WITH_MESSAGES` 目录矛盾：隔离文件夹、保留全部来源，绝不 `reconcile([])`。`Store::folder_uids` 对隔离中的文件夹返回空可用集，与 `source_available` 口径一致，恢复时先重下并重核身份再恢复信任。
+- **自动测试通过（红绿）**。新增 `sync_uid_fixture.rs`：进程内合成 IMAP4rev1 服务器，按账号×文件夹对照服务端与本地 UID 集合并打印 missing/extra，覆盖全量基线、UIDVALIDITY 变化、服务端删除、部分失败、push 中断续传与重试、空 SEARCH 矛盾。修复前夹具 `4 passed / 3 failed`（exit 101）：UID 2、9 被误停用，矛盾空目录返回 `Ok(0)`；修复后 `7 passed / 0 failed`（exit 0）。`sync_uid_fixture + network::tests` 共 62 项通过（exit 0），其中 3 项既有 network 红转绿（push 保留来源、冷/热范围 header-only、隔离恢复重取身份）。完整 lib 540 通过 / 13 失败 / 10 忽略，与父卡基线（530/16/10）相比新增失败 0，剩余 13 项均为基线恢复/清理类失败。
+- **真实数据范围（只读）**。`immutable=1` 只读 5.5G 生产库：1 账号、12 文件夹、365,025 条来源，`folder_health` 与 `sync_failures` 均为 0；逐文件夹脱敏计数与观察项见工作点。这只是本地范围证据，不是服务端 UID 对账。
+- **未验证 / 阻塞**。真实服务端 UID 集合对账需读取 Keychain 凭据并登录只读 IMAP 会话，会与用户正在使用的 App 争用同账号连接，无法证明不影响用户，按卡面列为阻塞；未启动或操作用户 App、未装机、未 push、未云端构建。详见 [同步对账工作点](working/features/SYNC_RECONCILE_WORKING.md)。
+
 ## 进行中 · 分页截断修复与红绿回归（2026-12-07，未发布）
 
 - **代码完成**。`paging.rs` 删除对话模式三条固定 `LIMIT 300` 候选快路径（全局/文件夹/账号），统一改为全量分组后按游标分页；`serde_json` 启用 `float_roundtrip`，修掉游标 `instant` 解码差 1 ULP 导致中途报「分页位置无效」；正文覆盖率改为按「筛选范围 + revision」统计并缓存（不再只数当前页，也不把缺失正文的邮件排除）；侧栏统计缓存取消 `allow_stale`（revision 未变才命中）；`Store::new` 的 `message_listing` 完整性修复移出 `user_version` 门禁，每次打开做 `COUNT(*)` 对比；对话图预热守卫只对超过 5000 封的大库生效，小库隔离/删除后立即重建；旧预览快照的远程文件夹过滤改回 `trusted_sources` 成员关系（`search_documents.source_folder` 在 messages 插入时计算、sources 后写，新邮件恒为空串，会静默漏整个文件夹）。
