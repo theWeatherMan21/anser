@@ -29,7 +29,7 @@ pub struct Page {
     pub reset: bool,
     pub body_coverage: Coverage,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     pub known: u64,
@@ -385,59 +385,7 @@ fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> St
     if request.query.list_mode == ListMode::Messages {
         return format!("WITH units AS {materialized}(SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {source})");
     }
-    // 无搜索、无筛选时走快路径：直接用 conversation_counts 的
-    // (trashed,last_instant DESC) 索引取最近 800 个对话，再只展开这些对话
-    // 的成员。以前是把 26 万成员行全部展开再 ROW_NUMBER 排序，实测 1.3 秒。
-    let narrow = request.query.search.trim().is_empty()
-        && !request.query.unread_only
-        && !request.query.starred_only
-        && !request.query.attachments_only
-        && request.query.folder.is_empty()
-        && request.query.remote_folder.is_empty()
-        && request.query.tag.is_empty()
-        && request.query.account_id.is_empty();
-    // 切具体文件夹（folder 非空、无搜索无其它筛选）也走快路径：靠
-    // (account_id,source_folder,instant DESC) 覆盖索引按文件夹取最近 800 个
-    // 对话。以前 folder 非空就落回老路径，把 26 万成员行全部展开排序，
-    // 实测 1.3 秒——爹地点的正是这个动作。
-    let folder_only = !request.query.folder.is_empty()
-        && request.query.search.trim().is_empty()
-        && !request.query.unread_only
-        && !request.query.starred_only
-        && !request.query.attachments_only
-        && request.query.tag.is_empty();
-    if folder_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE source_folder=?9 ORDER BY last_instant DESC LIMIT 300),
-        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
-        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
-        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
-        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
-    }
-    // 选中某个账号、但停在「全部邮件」——这是爹地开机后最常见的一屏
-    // （默认视图 + 默认账号）。以前 narrow 要求 account_id 为空、folder_only
-    // 要求 folder 非空，两个都不满足就走全量展开，实测 3.7 秒。
-    let account_only = !request.query.account_id.is_empty()
-        && request.query.folder.is_empty()
-        && request.query.remote_folder.is_empty()
-        && request.query.search.trim().is_empty()
-        && !request.query.unread_only
-        && !request.query.starred_only
-        && !request.query.attachments_only
-        && request.query.tag.is_empty();
-    if account_only {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_folder_index WHERE account_id=?1 GROUP BY root ORDER BY MAX(last_instant) DESC LIMIT 300),
-        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
-        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
-        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
-        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
-    }
-    if narrow {
-        return format!("WITH top_roots AS (SELECT root FROM conversation_counts WHERE trashed=0 ORDER BY last_instant DESC LIMIT 300),
-        eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE cm.root IN (SELECT root FROM top_roots) AND {}),
-        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
-        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
-        units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql);
-    }
+    // 全量分组后按游标分页；固定候选上限会截断历史与总数。
     format!("WITH eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE {}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
@@ -608,37 +556,14 @@ impl Store {
             } else {
                 None
             };
-            let body_coverage = if !request.query.search.is_empty()
+            let body_coverage = if !request.query.search.trim().is_empty()
                 && (request.query.search_field.is_empty()
                     || request.query.search_field == "body")
             {
-                // 覆盖率只数「这一页命中的那些邮件」，直接用这一页的 mail_id
-                // 去查（最多 200 个主键）。以前这里走 filtered(false)——同一套
-                // 过滤条件再展开一遍且不物化，等于把 26 万行重新扫一次，实测
-                // 这一句就要 15 秒。
-                if messages.is_empty() {
-                    Coverage {
-                        known: 0,
-                        unknown: 0,
-                    }
-                } else {
-                    let placeholders = vec!["?"; messages.len()].join(",");
-                    let coverage_sql = format!(
-                        "SELECT COALESCE(SUM(body_known),0),COUNT(*)-COALESCE(SUM(body_known),0)
-                         FROM search_documents WHERE mail_id IN ({placeholders})"
-                    );
-                    let params: Vec<&dyn rusqlite::ToSql> = messages
-                        .iter()
-                        .map(|m| &m.id as &dyn rusqlite::ToSql)
-                        .collect();
-                    tx.query_row(&coverage_sql, params_from_iter(params), |r| {
-                        Ok(Coverage {
-                            known: r.get(0)?,
-                            unknown: r.get(1)?,
-                        })
-                    })
-                    .map_err(err)?
-                }
+                // 覆盖率描述「本次搜索范围」：同一个范围翻到第几页答案都一样，
+                // 也不能只数当前页（那样第一页永远看着"完整"）。范围里正文
+                // 不全的邮件即使没命中正文检索，也要计入 unknown。
+                self.body_coverage(&tx, request, from, before, readable_all, revision, &fingerprint)?
             } else {
                 Coverage {
                     known: 0,
@@ -647,10 +572,10 @@ impl Store {
             };
             let t_rows = std::time::Instant::now();
             let searching = !request.query.search.trim().is_empty();
-            // 侧栏那几个数（总量/未读/文件夹未读）和列表内容无关，慢一版没人
-            // 看得出来。以前只有搜索用旧缓存，切文件夹走的是精确重算，每切一次
-            // 都要把 26 万行重新统计四遍——实测 7 秒。
-            let snapshot = self.snapshot_metadata(&tx, messages, matched, true)?;
+            // 侧栏统计必须和当前 revision 一致：读信/新到/隔离都会改 revision，
+            // 旧缓存只在 revision 未变时命中（同一轮翻页命中），不能用「上一版
+            // 也行」的陈旧值冒充实时。重算成本在 release 下单独测量。
+            let snapshot = self.snapshot_metadata(&tx, messages, matched, false)?;
             // 搜索分段计时：一次 13 秒的搜索到底花在「分组 CTE / 主查询 /
             // 逐行解析 / 侧栏统计」哪一段，靠这个分辨，不靠推断。
             // 切文件夹也要记：以前只有搜索打点，切文件夹一直是瞎的。
@@ -679,6 +604,51 @@ impl Store {
                 body_coverage,
             })
         })
+    }
+    /// 正文覆盖率只跟「范围 + revision」有关，跟页码无关：同一个搜索条件翻页
+    /// 不该重复全量统计。缓存键用范围指纹（已含日期边界、limit 归零）和
+    /// query_revision；读写标志/归档正文一变 revision 就变，旧值不会冒充实时。
+    fn body_coverage(
+        &self,
+        db: &Connection,
+        request: &PageRequest,
+        from: Option<f64>,
+        before: Option<f64>,
+        readable_all: bool,
+        revision: i64,
+        fingerprint: &str,
+    ) -> Result<Coverage> {
+        if let Some((key, cached_revision, coverage)) =
+            self.coverage_cache.lock().map_err(err)?.as_ref()
+        {
+            if *cached_revision == revision && key.as_str() == fingerprint {
+                return Ok(coverage.clone());
+            }
+        }
+        // 覆盖率描述的是范围里"本机有没有正文"，不跟着检索词走：正文缺失的
+        // 邮件本来就不可能命中正文检索，把它排除会让 unknown 永远为 0。
+        // 因此这里用 searching=false 的绑定（?2/?10 为空）只保留其它筛选。
+        let where_sql = filtered_where_ex(false, readable_all);
+        let values = bindings(request, from, before, false);
+        let coverage = db
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(d.body_known),0),COUNT(*)-COALESCE(SUM(d.body_known),0)
+                     FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id
+                     WHERE {where_sql}"
+                ),
+                params_from_iter(values.iter()),
+                |row| {
+                    Ok(Coverage {
+                        known: row.get(0)?,
+                        unknown: row.get(1)?,
+                    })
+                },
+            )
+            .map_err(err)?;
+        *self.coverage_cache.lock().map_err(err)? =
+            Some((fingerprint.to_string(), revision, coverage.clone()));
+        Ok(coverage)
     }
     fn read_listing<T>(
         &self,
@@ -726,14 +696,20 @@ impl Store {
                 .as_secs()
                 < 90;
             if !skip_graph_rebuild
-                && !warm
                 && !crate::network::sweep_active()
                 && mode == ListMode::Conversations
                 && graph_revision(&tx)? != projection_revision(&tx)?
             {
-                drop(tx);
-                materialize_graph(&db)?;
-                continue;
+                // 预热窗口只对大库让路（27 万行重建 = 29 秒空白）。小库重建是
+                // 毫秒级，禁掉它反而让隔离/删除后的投影长期不更新。
+                let small: bool = tx
+                    .query_row("SELECT COUNT(*)<=5000 FROM messages", [], |r| r.get(0))
+                    .unwrap_or(false);
+                if !(warm && !small) {
+                    drop(tx);
+                    materialize_graph(&db)?;
+                    continue;
+                }
             }
             return read(&tx, revision);
         }
@@ -893,6 +869,9 @@ mod tests {
             }
         }
         tx.commit().unwrap();
+        // 夹具代表「同步已完成」的库：显式建好对话图，避免分页测试依赖
+        // 进程启动 90 秒的预热窗口（那会让同一批测试随运行时长时红时绿）。
+        materialize_graph(&store.db().unwrap()).unwrap();
         (dir, store)
     }
     fn request(mode: ListMode, size: u32) -> PageRequest {
@@ -905,6 +884,608 @@ mod tests {
             cursor: String::new(),
             date_from: String::new(),
             date_before: String::new(),
+        }
+    }
+    #[test]
+    fn cursor_instant_json_round_trips_without_losing_a_ulp() {
+        // 真实库里存在 2461376.6283680555 这类 instant。serde_json 默认的
+        // 快速浮点解析会差 1 ULP，解码后的游标锚点就和 SQLite 里的 REAL
+        // 对不上，翻到第 7 页报「分页位置无效」。Cargo 已启用
+        // float_roundtrip，这里把边界值钉死。
+        for value in [
+            2461376.6283680555_f64,
+            2461376.6283680554,
+            1796629486.1234567,
+            1.0000000000000002,
+            0.1,
+        ] {
+            let encoded = serde_json::to_vec(&Some(value)).unwrap();
+            let decoded: Option<f64> = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                decoded.unwrap().to_bits(),
+                value.to_bits(),
+                "json round trip changed {value:?}"
+            );
+        }
+    }
+    #[test]
+    fn awkward_instants_page_across_cursor_boundaries() {
+        let (_dir, store) = seed(3);
+        let db = store.db().unwrap();
+        db.execute_batch(
+            "UPDATE search_documents SET instant=2461376.6283680555
+                 WHERE mail_id=(SELECT id FROM message_listing ORDER BY id LIMIT 1);
+             UPDATE search_documents SET instant=2461376.6283680554
+                 WHERE mail_id=(SELECT id FROM message_listing ORDER BY id LIMIT 1 OFFSET 1);
+             UPDATE search_documents SET instant=2461376.6283680556
+                 WHERE mail_id=(SELECT id FROM message_listing ORDER BY id LIMIT 1 OFFSET 2);",
+        )
+        .unwrap();
+        materialize_graph(&db).unwrap();
+        let expected: Vec<String> = independent_ids(
+            &db,
+            "SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+             WHERE d.trashed=0 ORDER BY d.instant DESC,ml.id ASC",
+        );
+        assert_eq!(expected.len(), 3);
+        for limit in [1, 2] {
+            assert_full_page_matches(&store, request(ListMode::Messages, limit), expected.clone());
+        }
+    }
+    #[test]
+    fn stats_cache_tracks_multi_account_folder_read_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        let mut b = a.clone();
+        b.id = "fictional-second".into();
+        b.email = "second@example.com".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        for acc in [&a, &b] {
+            store
+                .save_remote_folders(&acc.id, &[folder(acc, "INBOX")])
+                .unwrap();
+        }
+        store.ingest(&a, "INBOX", "7:1", &raw(), false).unwrap();
+        let other = String::from_utf8(raw())
+            .unwrap()
+            .replace("Project invoice", "Second fictional invoice")
+            .into_bytes();
+        store.ingest(&b, "INBOX", "8:1", &other, false).unwrap();
+        let r = request(ListMode::Messages, 20);
+        let count = |page: &Page, acc: &str| {
+            page.snapshot
+                .remote_folder_unread
+                .iter()
+                .find(|v| v.account_id == acc && v.name == "INBOX")
+                .unwrap()
+                .tree
+        };
+        let first = store.mail_page(&r).unwrap();
+        assert_eq!((count(&first, &a.id), count(&first, &b.id)), (1, 1));
+        let mail = first
+            .snapshot
+            .messages
+            .iter()
+            .find(|m| m.account_id == a.id)
+            .unwrap();
+        store.change_mail(&mail.id, "read", "true").unwrap();
+        let second = store.mail_page(&r).unwrap();
+        assert_eq!((count(&second, &a.id), count(&second, &b.id)), (0, 1));
+        store.change_mail(&mail.id, "read", "false").unwrap();
+        let third = store.mail_page(&r).unwrap();
+        assert_eq!((count(&third, &a.id), count(&third, &b.id)), (1, 1));
+    }
+    #[test]
+    fn stats_cache_tracks_quarantine_and_remote_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        let mut b = a.clone();
+        b.id = "fictional-second".into();
+        b.email = "second@example.com".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        for acc in [&a, &b] {
+            store
+                .save_remote_folders(&acc.id, &[folder(acc, "INBOX")])
+                .unwrap();
+        }
+        store.ingest(&a, "INBOX", "7:1", &raw(), false).unwrap();
+        let other = String::from_utf8(raw())
+            .unwrap()
+            .replace("Project invoice", "Second fictional invoice")
+            .into_bytes();
+        store.ingest(&b, "INBOX", "8:1", &other, false).unwrap();
+        let r = request(ListMode::Messages, 20);
+        let count = |page: &Page, acc: &str| {
+            page.snapshot
+                .remote_folder_unread
+                .iter()
+                .find(|v| v.account_id == acc && v.name == "INBOX")
+                .unwrap()
+                .tree
+        };
+        let first = store.mail_page(&r).unwrap();
+        assert_eq!((count(&first, &a.id), count(&first, &b.id)), (1, 1));
+        let db = store.db().unwrap();
+        db.execute(
+            "INSERT INTO folder_health VALUES(?1,'INBOX','fictional-identity','fictional isolation','now','{}')",
+            [&a.id],
+        )
+        .unwrap();
+        let isolated = store.mail_page(&r).unwrap();
+        assert_eq!(
+            (count(&isolated, &a.id), count(&isolated, &b.id)),
+            (0, 1),
+            "quarantine must affect only the selected account"
+        );
+        db.execute(
+            "DELETE FROM folder_health WHERE account_id=?1 AND folder='INBOX'",
+            [&a.id],
+        )
+        .unwrap();
+        let restored = store.mail_page(&r).unwrap();
+        assert_eq!((count(&restored, &a.id), count(&restored, &b.id)), (1, 1));
+        store.reconcile_folder(&a.id, "INBOX", &[]).unwrap();
+        let removed = store.mail_page(&r).unwrap();
+        assert_eq!(
+            (count(&removed, &a.id), count(&removed, &b.id)),
+            (0, 1),
+            "remote deletion must preserve the other account"
+        );
+    }
+    /// 一条命令复跑的独立全集对照：先用纯 SQL 重建「全文/分页都不设上限」
+    /// 的期望集合，再实际调用 Store::mail_page 翻到 next_cursor=None 逐项比对。
+    fn independent_ids(db: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+    fn assert_full_page_matches(store: &Store, request: PageRequest, expected: Vec<String>) {
+        let actual: Vec<String> = all(store, request.clone())
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(actual.len(), expected.len(), "paged count differs");
+        assert_eq!(actual, expected, "paged ordered ids differ");
+    }
+    #[test]
+    fn every_scope_pages_the_complete_independent_projection() {
+        let (_dir, store) = seed(401);
+        let db = store.db().unwrap();
+        materialize_graph(&db).unwrap();
+        // 全局消息模式：同样 401 封，全部导出。
+        let messages = independent_ids(
+            &db,
+            "SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+             WHERE d.trashed=0 ORDER BY d.instant DESC,ml.id ASC",
+        );
+        assert!(messages.len() > 300);
+        assert_full_page_matches(&store, request(ListMode::Messages, 37), messages);
+        // 账号范围（消息模式）。
+        let account_messages = independent_ids(
+            &db,
+            "SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+             WHERE d.account_id='test-account' AND d.trashed=0 ORDER BY d.instant DESC,ml.id ASC",
+        );
+        let mut by_account = request(ListMode::Messages, 41);
+        by_account.query.account_id = "test-account".into();
+        assert_full_page_matches(&store, by_account, account_messages);
+        // 本地文件夹范围（消息 + 对话两种模式）。
+        let folder_messages = independent_ids(
+            &db,
+            "SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+             WHERE d.local_folder='Keep' AND d.trashed=0 ORDER BY d.instant DESC,ml.id ASC",
+        );
+        let mut by_folder = request(ListMode::Messages, 29);
+        by_folder.query.folder = "Keep".into();
+        assert!(folder_messages.len() > 100);
+        assert_full_page_matches(&store, by_folder.clone(), folder_messages);
+        let folder_conversations = independent_ids(
+            &db,
+            "WITH eligible AS (
+                 SELECT listing.id,d.instant,cm.root FROM search_documents d
+                 JOIN message_listing listing ON listing.id=d.mail_id
+                 JOIN conversation_members cm ON cm.mail_id=listing.id
+                 WHERE d.local_folder='Keep' AND d.trashed=0)
+             SELECT e.id FROM eligible e WHERE e.id=(SELECT e2.id FROM eligible e2
+                 WHERE e2.root=e.root ORDER BY e2.instant DESC,e2.id ASC LIMIT 1)
+             ORDER BY e.instant DESC,e.id ASC",
+        );
+        by_folder.query.list_mode = ListMode::Conversations;
+        assert!(folder_conversations.len() > 100);
+        assert_full_page_matches(&store, by_folder, folder_conversations);
+        // 筛选组合：未读、星标、附件（消息模式）。
+        for (label, column) in [
+            ("unread", "d.is_read=0"),
+            ("starred", "d.starred=1"),
+            ("attachments", "d.has_attachments=1"),
+        ] {
+            let expected = independent_ids(
+                &db,
+                &format!("SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+                          WHERE {column} AND d.trashed=0 ORDER BY d.instant DESC,ml.id ASC"),
+            );
+            assert!(expected.len() > 30, "{label} fixture too small");
+            let mut filtered = request(ListMode::Messages, 23);
+            if column.contains("is_read") {
+                filtered.query.unread_only = true;
+            } else if column.contains("starred") {
+                filtered.query.starred_only = true;
+            } else {
+                filtered.query.attachments_only = true;
+            }
+            assert_full_page_matches(&store, filtered, expected);
+        }
+    }
+    #[test]
+    fn multi_account_same_folder_and_cross_folder_threads_page_the_full_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        let mut b = a.clone();
+        b.id = "fictional-second".into();
+        b.email = "second@example.com".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        for acc in [&a, &b] {
+            store
+                .save_remote_folders(&acc.id, &[folder(acc, "INBOX"), folder(acc, "Archive")])
+                .unwrap();
+        }
+        let thread_first = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Thread root\r\nMessage-ID: <thread-root@example.com>\r\nDate: Thu, 1 Oct 2026 08:00:00 +0800\r\n\r\nRoot";
+        let thread_reply = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Re: Thread root\r\nMessage-ID: <thread-reply@example.com>\r\nIn-Reply-To: <thread-root@example.com>\r\nReferences: <thread-root@example.com>\r\nDate: Thu, 1 Oct 2026 09:00:00 +0800\r\n\r\nReply";
+        store.ingest(&a, "INBOX", "1:1", thread_first, false).unwrap();
+        store
+            .ingest(&a, "Archive", "1:2", thread_reply, false)
+            .unwrap();
+        for i in 0..320 {
+            let bytes = String::from_utf8(raw())
+                .unwrap()
+                .replace(
+                    "Project invoice",
+                    &format!("Fictional {} invoice {i}", if i % 2 == 0 { "second" } else { "first" }),
+                )
+                .into_bytes();
+            let acc = if i % 2 == 0 { &b } else { &a };
+            store
+                .ingest(acc, "INBOX", &format!("{}:{i}", acc.id.len()), &bytes, false)
+                .unwrap();
+        }
+        let db = store.db().unwrap();
+        materialize_graph(&db).unwrap();
+        let thread_root: String = db
+            .query_row(
+                "SELECT id FROM message_listing WHERE json_extract(data,'$.messageId')='<thread-root@example.com>'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // 两个账号的同名 INBOX：全局页必须同时覆盖两个账号，不能只取最近 300。
+        let expected = independent_ids(
+            &db,
+            "SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id
+             WHERE d.saved_locally=1 AND d.trashed=0 AND EXISTS(
+                 SELECT 1 FROM sources s WHERE s.mail_id=ml.id AND s.folder='INBOX' AND s.active=1
+                 AND NOT EXISTS(SELECT 1 FROM folder_health h WHERE h.account_id=s.account_id AND h.folder=s.folder))
+             ORDER BY d.instant DESC,ml.id ASC",
+        );
+        let mut remote = request(ListMode::Messages, 64);
+        remote.query.view = "all".into();
+        remote.query.remote_folder = "INBOX".into();
+        assert!(expected.len() > 300);
+        assert_full_page_matches(&store, remote.clone(), expected);
+        // 同一对话横跨 INBOX 与 Archive：切 INBOX 仍要保留这个对话，
+        // 并且只出现一次（最新一封作为代表）。
+        let thread_expected = independent_ids(
+            &db,
+            "WITH eligible AS (
+                 SELECT listing.id,d.instant,cm.root FROM search_documents d
+                 JOIN message_listing listing ON listing.id=d.mail_id
+                 JOIN conversation_members cm ON cm.mail_id=listing.id
+                 WHERE d.trashed=0 AND EXISTS(
+                     SELECT 1 FROM sources s WHERE s.mail_id=listing.id AND s.folder='INBOX' AND s.active=1))
+             SELECT e.id FROM eligible e WHERE e.id=(SELECT e2.id FROM eligible e2
+                 WHERE e2.root=e.root ORDER BY e2.instant DESC,e2.id ASC LIMIT 1)
+             ORDER BY e.instant DESC,e.id ASC",
+        );
+        remote.query.list_mode = ListMode::Conversations;
+        assert_full_page_matches(&store, remote, thread_expected.clone());
+        assert!(
+            thread_expected.contains(&thread_root),
+            "cross-folder thread representative must survive the INBOX scope"
+        );
+    }
+    #[test]
+    #[ignore = "manual real-library measurement; ANSER_BENCH_DIR points at a .backup copy"]
+    fn bench_real_store_scale() {
+        let root = std::path::PathBuf::from(
+            std::env::var("ANSER_BENCH_DIR").expect("需要 ANSER_BENCH_DIR"),
+        );
+        let opened = std::time::Instant::now();
+        let store = Store::new(root).expect("打开库");
+        println!("real open={}ms", opened.elapsed().as_millis());
+        let mut db = store.db().unwrap();
+        let (messages, docs, members, threads): (i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM search_documents),
+                        (SELECT COUNT(*) FROM conversation_members),(SELECT COUNT(*) FROM conversation_counts)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let (graph_rev, projection_rev): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT version FROM conversation_revision WHERE id=1),
+                        (SELECT revision FROM graph_projection WHERE id=1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        println!(
+            "real messages={messages} docs={docs} members={members} conversations={threads} graph_rev={graph_rev} projection_rev={projection_rev}"
+        );
+        for mode in [ListMode::Messages, ListMode::Conversations] {
+            let mut r = request(mode, 200);
+            r.query.view = "all".into();
+            for round in 1..=3 {
+                let started = std::time::Instant::now();
+                let page = store.mail_page(&r).unwrap();
+                println!(
+                    "real {mode:?} page#{round}={}ms returned={} matched={} total={} coverage=({},{})",
+                    started.elapsed().as_millis(),
+                    page.snapshot.messages.len(),
+                    page.snapshot.matched,
+                    page.snapshot.stats.total,
+                    page.body_coverage.known,
+                    page.body_coverage.unknown
+                );
+            }
+        }
+        let mut r = request(ListMode::Conversations, 200);
+        r.query.view = "all".into();
+        let first = store.mail_page(&r).unwrap();
+        r.cursor = first.next_cursor.clone().unwrap_or_default();
+        let started = std::time::Instant::now();
+        let second = store.mail_page(&r).unwrap();
+        println!(
+            "real Conversations page2={}ms returned={} matched={}",
+            started.elapsed().as_millis(),
+            second.snapshot.messages.len(),
+            second.snapshot.matched
+        );
+        let mut search = request(ListMode::Messages, 200);
+        search.query.view = "all".into();
+        search.query.search = "invoice".into();
+        search.query.search_field = "body".into();
+        let started = std::time::Instant::now();
+        let page = store.mail_page(&search).unwrap();
+        println!(
+            "real search invoice first={}ms matched={} coverage=({},{})",
+            started.elapsed().as_millis(),
+            page.snapshot.matched,
+            page.body_coverage.known,
+            page.body_coverage.unknown
+        );
+        for iteration in 1..=3 {
+            db.execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
+                .unwrap();
+            let tx = db.transaction().unwrap();
+            let started = std::time::Instant::now();
+            let snap = store.snapshot_metadata(&tx, vec![], 0, false).unwrap();
+            println!(
+                "real counter_compute#{iteration}={}ms total={} unread={}",
+                started.elapsed().as_millis(),
+                snap.stats.total,
+                snap.stats.unread
+            );
+            let started = std::time::Instant::now();
+            let _ = store.snapshot_metadata(&tx, vec![], 0, false).unwrap();
+            println!(
+                "real counter_cached#{iteration}={}us",
+                started.elapsed().as_micros()
+            );
+            tx.commit().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "manual real-library full projection; ANSER_BENCH_DIR points at a .backup copy"]
+    fn bench_real_full_projection() {
+        let root = std::path::PathBuf::from(
+            std::env::var("ANSER_BENCH_DIR").expect("需要 ANSER_BENCH_DIR"),
+        );
+        let store = Store::new(root).expect("打开库");
+        let db = store.db().unwrap();
+        let (graph_rev, projection_rev): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT version FROM conversation_revision WHERE id=1),
+                        (SELECT revision FROM graph_projection WHERE id=1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if graph_rev != projection_rev {
+            let started = std::time::Instant::now();
+            materialize_graph(&db).unwrap();
+            println!(
+                "real_projection materialize={}ms (was {graph_rev} vs {projection_rev})",
+                started.elapsed().as_millis()
+            );
+        }
+        let started = std::time::Instant::now();
+        let mut stmt = db
+            .prepare(
+                "WITH ranked AS (
+                     SELECT cm.root,d.instant,cm.mail_id,
+                            ROW_NUMBER() OVER(PARTITION BY cm.root ORDER BY d.instant DESC,cm.mail_id ASC) AS n
+                     FROM conversation_members cm JOIN search_documents d ON d.mail_id=cm.mail_id
+                     WHERE d.trashed=0)
+                 SELECT mail_id FROM ranked WHERE n=1 ORDER BY instant DESC,mail_id ASC",
+            )
+            .unwrap();
+        let expected: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        println!(
+            "real_projection expected={} query={}ms",
+            expected.len(),
+            started.elapsed().as_millis()
+        );
+        let expected_set: HashSet<&String> = expected.iter().collect();
+        let mut r = request(ListMode::Conversations, 200);
+        r.query.view = "all".into();
+        let started = std::time::Instant::now();
+        let mut actual: Vec<String> = Vec::new();
+        let mut page_no = 0;
+        loop {
+            page_no += 1;
+            let page = match store.mail_page(&r) {
+                Ok(page) => page,
+                Err(error) => {
+                    let decoded = decode(&r.cursor).ok().flatten();
+                    if let Some(cursor) = &decoded {
+                        let stored: Option<(Option<f64>, String)> = db
+                            .query_row(
+                                "SELECT instant,typeof(instant) FROM search_documents WHERE mail_id=?1",
+                                [&cursor.id],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .ok();
+                        println!(
+                            "anchor id={} cursor_bits={:?} stored={:?} stored_bits={:?}",
+                            cursor.id,
+                            cursor.instant.map(f64::to_bits),
+                            stored,
+                            stored.as_ref().and_then(|s| s.0).map(f64::to_bits)
+                        );
+                    }
+                    panic!(
+                        "page {page_no} failed: {error}; cursor={:?}; collected={}",
+                        decoded.map(|c| (c.instant, c.id)),
+                        actual.len()
+                    );
+                }
+            };
+            assert!(!page.reset, "page {page_no} reset with cursor {:?}", r.cursor);
+            for mail in &page.snapshot.messages {
+                if !expected_set.contains(&mail.id) {
+                    println!(
+                        "page {page_no} id not in projection: {} subject_len={}",
+                        mail.id,
+                        mail.subject.chars().count()
+                    );
+                }
+            }
+            actual.extend(page.snapshot.messages.iter().map(|m| m.id.clone()));
+            match page.next_cursor {
+                Some(cursor) => r.cursor = cursor,
+                None => break,
+            }
+        }
+        println!("real_projection pages={page_no}");
+        let seen: HashSet<&String> = actual.iter().collect();
+        let expected_set: HashSet<&String> = expected.iter().collect();
+        let missing = expected.iter().filter(|id| !seen.contains(id)).count();
+        let extra = actual.iter().filter(|id| !expected_set.contains(id)).count();
+        println!(
+            "real_projection actual={} pages_done={}ms missing={missing} extra={extra}",
+            actual.len(),
+            started.elapsed().as_millis()
+        );
+        assert_eq!(actual, expected, "real pagination must match projection");
+    }
+    #[test]
+    #[ignore = "manual 260k-row scale timing on fictional data"]
+    fn synthetic_260000_scale_timing() {
+        let (_dir, store) = seed_with_distribution(260000, false);
+        let mut db = store.db().unwrap();
+        for mode in [ListMode::Messages, ListMode::Conversations] {
+            let mut r = request(mode, 200);
+            r.query.view = "all".into();
+            let start = std::time::Instant::now();
+            let page = store.mail_page(&r).unwrap();
+            println!(
+                "260k {mode:?} first page={}ms returned={} matched={}",
+                start.elapsed().as_millis(),
+                page.snapshot.messages.len(),
+                page.snapshot.matched
+            );
+        }
+        // 新加的覆盖率走独立范围统计：量一次带正文检索、翻第二页的耗时。
+        let mut search = request(ListMode::Messages, 200);
+        search.query.view = "all".into();
+        search.query.search = "invoice".into();
+        search.query.search_field = "body".into();
+        let start = std::time::Instant::now();
+        let first = store.mail_page(&search).unwrap();
+        println!(
+            "260k search first page={}ms matched={} coverage={:?}",
+            start.elapsed().as_millis(),
+            first.snapshot.matched,
+            (first.body_coverage.known, first.body_coverage.unknown)
+        );
+        let mut second = search.clone();
+        second.cursor = first.next_cursor.clone().unwrap_or_default();
+        let start = std::time::Instant::now();
+        let _ = store.mail_page(&second).unwrap();
+        println!("260k search second page={}ms", start.elapsed().as_millis());
+        // 旧快照路径（预览用）在 26 万行上的远程文件夹过滤耗时。
+        let mut q = query();
+        q.view = "all".into();
+        q.remote_folder = "INBOX".into();
+        q.limit = 200;
+        let start = std::time::Instant::now();
+        let snap = store.snapshot(&q).unwrap();
+        println!(
+            "260k legacy snapshot remote={}ms matched={}",
+            start.elapsed().as_millis(),
+            snap.matched
+        );
+        for iteration in 1..=3 {
+            db.execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
+                .unwrap();
+            let tx = db.transaction().unwrap();
+            let start = std::time::Instant::now();
+            let snap = store.snapshot_metadata(&tx, vec![], 0, false).unwrap();
+            println!(
+                "260k counter_recompute iteration={iteration} elapsed_ms={} total={} unread={}",
+                start.elapsed().as_millis(),
+                snap.stats.total,
+                snap.stats.unread
+            );
+            tx.commit().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "manual counter timing on a fictional 50000-message database"]
+    fn synthetic_50000_counter_timing() {
+        let (_dir, store) = seed_with_distribution(50000, true);
+        let mut db = store.db().unwrap();
+        for iteration in 1..=3 {
+            db.execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
+                .unwrap();
+            let tx = db.transaction().unwrap();
+            let start = std::time::Instant::now();
+            let snap = store.snapshot_metadata(&tx, vec![], 0, false).unwrap();
+            println!(
+                "counter_recompute iteration={iteration} elapsed_ms={} total={} unread={}",
+                start.elapsed().as_millis(),
+                snap.stats.total,
+                snap.stats.unread
+            );
+            let start = std::time::Instant::now();
+            store.snapshot_metadata(&tx, vec![], 0, false).unwrap();
+            println!(
+                "counter_cached iteration={iteration} elapsed_us={}",
+                start.elapsed().as_micros()
+            );
+            tx.commit().unwrap();
         }
     }
     #[test]
@@ -1106,6 +1687,19 @@ mod tests {
             list.iter().map(|m| &m.id).collect::<HashSet<_>>().len()
         );
         list
+    }
+    #[test]
+    fn initialized_graph_pagination_matches_independent_full_projection() {
+        let (_dir, store) = seed(401);
+        let db = store.db().unwrap();
+        materialize_graph(&db).unwrap();
+        let expected: Vec<String> = {
+            let mut stmt = db.prepare("SELECT ml.id FROM message_listing ml JOIN search_documents d ON d.mail_id=ml.id JOIN conversation_members cm ON cm.mail_id=ml.id WHERE d.trashed=0 AND cm.mail_id=(SELECT cm2.mail_id FROM conversation_members cm2 JOIN search_documents d2 ON d2.mail_id=cm2.mail_id WHERE cm2.root=cm.root AND d2.trashed=0 ORDER BY d2.instant DESC,cm2.mail_id ASC LIMIT 1) ORDER BY d.instant DESC,ml.id ASC").unwrap();
+            stmt.query_map([], |row| row.get(0)).unwrap().collect::<std::result::Result<_, _>>().unwrap()
+        };
+        assert!(expected.len() > 300, "fixture projection has only {} conversations", expected.len());
+        let actual: Vec<String> = all(&store, request(ListMode::Conversations, 100)).into_iter().map(|m| m.id).collect();
+        assert_eq!(actual, expected, "pagination must match independent full projection");
     }
     #[test]
     fn both_modes_page_past_5000_with_ties_unknown_dates_and_no_duplicate_threads() {

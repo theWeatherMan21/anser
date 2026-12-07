@@ -25,6 +25,7 @@ pub struct Store {
     pub(crate) archive_gate: Arc<RwLock<()>>,
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
     counters_cache: Arc<Mutex<Option<(i64, CachedCounts)>>>,
+    pub(crate) coverage_cache: Arc<Mutex<Option<(String, i64, crate::paging::Coverage)>>>,
 }
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -34,6 +35,7 @@ impl Store {
             archive_gate: Arc::new(RwLock::new(())),
             conversation_cache: Arc::new(Mutex::new(None)),
             counters_cache: Arc::new(Mutex::new(None)),
+            coverage_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
@@ -156,41 +158,6 @@ impl Store {
             CREATE INDEX IF NOT EXISTS listing_online_account
                 ON message_listing(account_id) WHERE json_extract(data,'$.savedLocally')=0;
             ").map_err(err)?;
-        let listing_incomplete: bool = listing
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM messages) != (SELECT COUNT(*) FROM message_listing)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(err)?;
-        if listing_incomplete {
-            let repaired = listing
-                .execute(
-                    "INSERT INTO message_listing
-                 SELECT m.id,m.account_id,json_set(m.data,'$.body','') FROM messages m
-                 WHERE NOT EXISTS(SELECT 1 FROM message_listing l WHERE l.id=m.id)",
-                    [],
-                )
-                .map_err(err)?;
-            if repaired > 0 {
-                listing
-                    .execute(
-                        "UPDATE conversation_revision SET version=version+1 WHERE id=1",
-                        [],
-                    )
-                    .map_err(err)?;
-                let has_query_revision: bool = listing.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='query_revision' AND type='table')",
-                    [],
-                    |row| row.get(0),
-                ).map_err(err)?;
-                if has_query_revision {
-                    listing
-                        .execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
-                        .map_err(err)?;
-                }
-            }
-        }
         listing.commit().map_err(err)?;
         crate::operations::initialize(&db)?;
         crate::folder_health::initialize(&db)?;
@@ -212,6 +179,61 @@ impl Store {
         crate::notification_open::initialize(&db)?;
         s.migrate_folder_roles()?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
+        }
+        // 列表投影是否完整是数据不变量，不是 schema 迁移：user_version 已是最新
+        // 时上面整段会被跳过，于是「message_listing 被删掉/只写了一半」的库
+        // 重新打开也不会自愈。每次打开都做一次 COUNT 对比（走覆盖索引，5.5GB
+        // 库也是毫秒级），缺失才补，完整时一行都不写。
+        {
+            let listing =
+                rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err)?;
+            let tables_ready: bool = listing
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='message_listing')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='messages')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if tables_ready {
+                let listing_incomplete: bool = listing
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM messages) != (SELECT COUNT(*) FROM message_listing)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                if listing_incomplete {
+                    let repaired = listing
+                        .execute(
+                            "INSERT INTO message_listing
+                         SELECT m.id,m.account_id,json_set(m.data,'$.body','') FROM messages m
+                         WHERE NOT EXISTS(SELECT 1 FROM message_listing l WHERE l.id=m.id)",
+                            [],
+                        )
+                        .map_err(err)?;
+                    if repaired > 0 {
+                        listing
+                            .execute(
+                                "UPDATE conversation_revision SET version=version+1 WHERE id=1",
+                                [],
+                            )
+                            .map_err(err)?;
+                        let has_query_revision: bool = listing.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='query_revision' AND type='table')",
+                            [],
+                            |row| row.get(0),
+                        ).map_err(err)?;
+                        if has_query_revision {
+                            listing
+                                .execute("UPDATE query_revision SET version=version+1 WHERE id=1", [])
+                                .map_err(err)?;
+                        }
+                    }
+                }
+            }
+            listing.commit().map_err(err)?;
         }
         if let Err(error) = s.cleanup_archive_migration() {
             s.log(&format!("存档迁移清理待完成：{error}"))?;
@@ -1405,11 +1427,13 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
     pub fn snapshot(&self, q: &Query) -> Result<Snapshot> {
         let db = self.db()?;
         let phrase = crate::search::phrase(&q.search);
-        // 远程文件夹过滤改走 search_documents.source_folder（冗余列 + 复合索引）：
-        // 原来的 EXISTS(trusted_sources) 要对 26 万行逐行查，切 Jevon 要 5.4 秒。
         // 这里只替换快照路径，分页那条链路不动，免得破坏它的语义。
+        // 远程文件夹过滤只认 trusted_sources 成员关系。不要用
+        // search_documents.source_folder 当捷径：那一列在 messages 插入时算，
+        // 而 sources 是之后才写进去的，新邮件永远是空串——照它过滤会静默漏掉
+        // 整个文件夹。membership 走 sources(mail_id,active,folder) 索引。
         let slow_folder = "EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))";
-        let fast_folder = "(d.source_folder=?9 AND EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.active=1 AND s.folder=?9))";
+        let fast_folder = "EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)) AND NOT EXISTS(SELECT 1 FROM folder_health h WHERE h.account_id=s.account_id AND h.folder=s.folder))";
         let raw = crate::search::listing_predicate(phrase.is_some());
         let where_sql = if raw.contains(slow_folder) {
             raw.replace(slow_folder, fast_folder)
@@ -1510,15 +1534,22 @@ pub(crate) fn preview_is_dirty(text: &str) -> bool {
             // 谓词要跟着实际查询里的别名走：下面几条 SQL 用的是 d
             // （search_documents）和 listing 两种，统一用 d 的列名。
             let non_unread = crate::search::non_unread_mail_predicate("listing");
-            // readable_listing 是带三个 NOT EXISTS 的视图，26 万行逐行展开
-            // 要 1.4 秒；直接查 search_documents 是 0.09 秒。隔离过的源在
-            // 下面的 folders 统计里已经排除，这里只数「有未读的邮件」。
-            // 上面的注释早就写了「readable_listing 26 万行逐行展开要 1.4 秒，
-            // 直接查 search_documents 是 0.09 秒」，但这行没跟着改——首屏
-            // snapshot 1.6 秒基本都耗在这。不可信源由下面的 folders 统计排除，
-            // 这里只数「有未读的邮件」，语义不变。
+            // 未读数只算用户真能读到的邮件：在线-only 邮件所在文件夹被判不可信
+            // 后，它不在 readable_listing 里，也不该继续挂在侧栏未读上。
+            // folder_health 为空（绝大多数库）时谓词恒真，直接用 search_documents
+            // 的 0.09 秒路径；只有真出现隔离时才展开 readable_listing。
+            let quarantined: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM folder_health)", [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or(false);
+            let unread_from = if quarantined {
+                "search_documents d JOIN readable_listing listing ON listing.id=d.mail_id"
+            } else {
+                "search_documents d JOIN message_listing listing ON listing.id=d.mail_id"
+            };
             stats.unread = db.query_row(
-                    &format!("SELECT COUNT(*) FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id
+                    &format!("SELECT COUNT(*) FROM {unread_from}
                      WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"),
                     [],
                     |row| row.get(0),
