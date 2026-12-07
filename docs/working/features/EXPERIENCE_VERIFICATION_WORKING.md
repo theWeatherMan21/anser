@@ -14,8 +14,8 @@
 | --- | --- |
 | 机器 | macOS 27.3（26C5056a），arm64，10 逻辑核 |
 | 工具链 | rustc / cargo 1.96.0，node 26.8.1，pnpm 10.28.0 |
-| 源码 | `/Users/russospencer/dev/anser`，分支 `local/personal-build`，HEAD `1dc3d9e`，开始/结束时工作树干净 |
-| 已装 App | `/Applications/雁信.app` 0.1.55，二进制 mtime 12-02 11:11:38；**验证期间未运行**（`pgrep` 无进程、`lsappinfo` 无条目），本轮修复未装机 |
+| 源码 | `/Users/russospencer/dev/anser`，分支 `local/personal-build`，验证起点 HEAD `1dc3d9e`，证据/脚本提交 `77b0019`（未 push） |
+| 已装 App | `/Applications/雁信.app` 0.1.55，`Contents/MacOS/anser` mtime 12-04 15:36:52、签名 15:39:13；**验证期间未运行**（`pgrep` 无进程、`lsappinfo` 无条目），本轮修复未装机 |
 | 真实库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`，5.5 GB，mtime 12-04 15:47；只用 `file:…?immutable=1` 只读 |
 | 库规模 | 330,707 封消息 / 364,838 条活动来源 / 46,220 个对话；空预览 133,061；MIME/边界脏预览 0；预览含 U+FFFD 0；旧版 App 库中 `preview_retry` 表不存在（新代码未运行） |
 

@@ -15,9 +15,9 @@
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
 | 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致；12-07 三批修复未升版本） |
-| 已装 | `/Applications/雁信.app`，二进制 mtime 12-02 11:11:38，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**12-07 修复未装机，装机件早于本轮改动** |
+| 已装 | `/Applications/雁信.app`，可执行文件 `Contents/MacOS/anser` mtime 12-04 15:36:52，签名时间 15:39:13，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**12-07 修复未装机，装机件早于本轮改动** |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`：330,707 封 / 364,838 条活动来源 / 5.5 GB / mtime 12-04 15:47（`immutable=1` 只读实读） |
-| 本地提交 | HEAD `1dc3d9e`（12-07 三批：`b098e99` 分页、`69aad2b` 同步、`1dc3d9e` 预览；均未 push） |
+| 本地提交 | 12-07 分页 `b098e99`、同步 `69aad2b`、预览 `1dc3d9e`、证据/脚本 `77b0019`；均未 push |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
 ## 2 · 需求台账
