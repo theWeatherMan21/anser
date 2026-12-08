@@ -35,6 +35,12 @@ pub fn hidden_ui() -> bool {
 }
 
 pub fn probe_path() -> Option<PathBuf> {
+    #[cfg(not(debug_assertions))]
+    {
+        // release 构建不认任何探针路径环境变量。
+        return None;
+    }
+    #[cfg(debug_assertions)]
     env("ANSER_UI_PROBE")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -80,9 +86,10 @@ mod tests {
     fn absolute_env_wins_and_is_created() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("profile-x");
-        let got = resolve(PathBuf::from("/tmp/ignored"), Some(
-            target.to_string_lossy().into_owned(),
-        ))
+        let got = resolve(
+            PathBuf::from("/tmp/ignored"),
+            Some(target.to_string_lossy().into_owned()),
+        )
         .unwrap();
         assert_eq!(got, target);
         assert!(target.is_dir());

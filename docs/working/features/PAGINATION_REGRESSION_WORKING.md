@@ -92,3 +92,17 @@ CARGO_TARGET_DIR=~/.hermes/cache/scratch/anser-target-release \
 - 真实库只用只读副本做了后端计时与一致性对照；未启动或操作用户 App / 桌面，真实 UI 绘制、滚动与交互未验证。
 - 未装机、未发布、未 push；云端构建与正式发布未验证。
 - 统计仍随列表同步重算（真实 330k 库约 0.4–0.6 秒/次 revision 变化）；如要改成异步刷新，需要前端明确标识「统计更新中/旧值」，另行开卡。
+
+## 追加 · 文件夹专用分页路径（2026-12-08）
+
+问题：切到「本夹邮件整体很旧」的归档夹时，通用候选枚举从全库最新一封往下扫，要扫穿几十万行才凑够 200 个对话。隐藏窗口的生产 WKWebView 实测：候选枚举段 6.5 s / 7.9 s，扫描+解析段 12.0 s，点击→列表 2.5–14.4 s。
+
+改法（`paging.rs`）：
+- `folder_scan_scope`：只在对话模式、无搜索、无 tag/未读/星标/附件筛选、`view ∈ {all, remote, trash}`、非子树、有账号、无隔离源时放行；否则原样走通用路径。
+- 候选：主来源 `search_acc_folder_time` 索引流 + `sources`（显式 `INDEXED BY sqlite_autoindex_sources_1`）取跨夹小集合；两路归并 `(instant DESC, mail_id ASC)` 后按 root 去重。跨夹集合按 revision+文件夹+trash+时间范围缓存，游标条件放 Rust 侧（SQL 里带游标会把首屏结果写进缓存，第二页原地打转——踩过）。
+- 整段标记：`CROSS JOIN` 强制 `cm3` 先走 `cm_root_instant`，200 个 root 从 1.06 s 降到 0.02 s（不强制时规划器从 `search_acc_folder_time` 起扫整个文件夹）。
+- 文件夹总数：`conversation_folder_index` 索引计数（180k 封的夹 40 ms）+ 跨夹补数；后台预热，计数线程判重按范围而不是 revision（同步期 revision 每秒变，会起一串全表计数线程）。
+
+回归：`cargo test --manifest-path src-tauri/Cargo.toml --lib paging:: -- --test-threads=1` → 28 passed / 0 failed / 7 ignored。新增夹具覆盖 321 个对话（含 1 封跨夹）、时间范围叠加与多页游标。
+
+实测（同一副本、同一隐藏窗口环境）：`mail_page.fast` total 0–3 ms / reps 3–65 ms / agg 17–84 ms / data 22–91 ms；点击→列表第二轮 0.46–1.68 s。遗留：180k 封大夹首轮 13.7 s（次级集合首次扫描），需要下沉到后台预热。

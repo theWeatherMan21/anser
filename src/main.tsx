@@ -20,17 +20,26 @@ initializeAppearance();
 // 先进演示（合成 40 封长对话）再渲染。release 产物里这段被
 // import.meta.env.DEV 消除，不含 __ANSER_PROBE_AUTO__。
 async function startProbeDemo() {
-  if (import.meta.env.MODE === "production" || !isTauri()) return;
+  if (!import.meta.env.DEV || !isTauri()) return;
   try {
-    const probe = await invoke<{ auto?: boolean; folders?: boolean }>("ui_probe");
+    const probe = await invoke<{
+      auto?: boolean;
+      folders?: boolean;
+      tokens?: string[];
+    }>("ui_probe");
     if (probe?.folders) {
+      const tokens = Array.isArray(probe.tokens) ? probe.tokens : [];
       setTimeout(() => {
-        void runFolderSwitchProbe((line) => invoke("ui_probe_write", { line }));
+        void runFolderSwitchProbe(
+          (line) => invoke("ui_probe_write", { line }),
+          tokens,
+        );
       }, 500);
     }
     if (!probe?.auto) return;
-    (window as unknown as { __ANSER_PROBE_AUTO__?: boolean }).__ANSER_PROBE_AUTO__ =
-      true;
+    (
+      window as unknown as { __ANSER_PROBE_AUTO__?: boolean }
+    ).__ANSER_PROBE_AUTO__ = true;
     enterDemo();
   } catch {
     // 取样失败不影响正常启动

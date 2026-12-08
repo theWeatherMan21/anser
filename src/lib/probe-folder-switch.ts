@@ -1,30 +1,48 @@
-// 仅 DEV 构建使用的「切文件夹」取样驱动：合成点击侧栏文件夹行，量点击到列表
-// 有新行绘制的耗时。production 构建里 import.meta.env.MODE === "production"
-// 会把这整段连同入口一起消除，产物中不含 folder_switch 标记。
-// 不读邮件内容，只输出文件夹名哈希、行数与耗时。
+// 仅 DEV 构建使用的无屏取样驱动：合成点击侧栏/列表/搜索框，量真实绘制耗时。
+// production 构建里 import.meta.env.MODE === "production" 会把整段连同入口消除，
+// 产物中不含 probe_ui 标记。不读邮件内容，只输出签名哈希、行数与耗时。
 
 type ProbeCall = (line: string) => Promise<unknown>;
 
-function hashPath(value: string): string {
+function hashText(value: string): string {
   let h = 5381;
-  for (let i = 0; i < value.length; i++) h = ((h << 5) + h + value.charCodeAt(i)) | 0;
+  for (let i = 0; i < value.length; i++)
+    h = ((h << 5) + h + value.charCodeAt(i)) | 0;
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const listRows = () => [...document.querySelectorAll<HTMLElement>(".mail-row")];
+
+/** 列表签名：行数 + 首末行发件人的哈希。任何一个变化都说明列表被重画。 */
 function listSignature(): string {
-  const rows = document.querySelectorAll<HTMLElement>("[data-mail-id]");
-  return `${rows.length}:${rows[0]?.dataset.mailId ?? ""}`;
+  const rows = listRows();
+  const first = rows[0]?.querySelector(".sender-name")?.textContent ?? "";
+  const last = rows.at(-1)?.querySelector(".sender-name")?.textContent ?? "";
+  return `${rows.length}:${hashText(first)}:${hashText(last)}`;
 }
 
-async function waitForPaint(before: string, timeoutMs: number): Promise<number | null> {
+async function waitFor(
+  condition: () => boolean,
+  timeoutMs: number,
+): Promise<number | null> {
   const started = performance.now();
   while (performance.now() - started < timeoutMs) {
-    if (listSignature() !== before) {
-      // 两帧稳定：等浏览器真正画一次新列表。
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    if (condition()) {
+      // 两帧稳定：等浏览器真正画一次。隐藏窗口里 rAF 会被节流，
+      // 所以再加一个 setTimeout 兜底，避免取样卡死。
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        requestAnimationFrame(() => requestAnimationFrame(done));
+        setTimeout(done, 150);
+      });
       return Math.round(performance.now() - started);
     }
     await wait(16);
@@ -32,53 +50,229 @@ async function waitForPaint(before: string, timeoutMs: number): Promise<number |
   return null;
 }
 
-export async function runFolderSwitchProbe(write: ProbeCall): Promise<void> {
-  await wait(3500);
-  const rows = [
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    "value",
+  )?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/** 从一个真实主题里取一个可搜索的片段：优先连续中文，其次 3 字母以上的单词。 */
+function searchToken(): string {
+  const subject =
+    listRows()[0]?.querySelector<HTMLElement>(".mail-row-main")?.textContent ??
+    "";
+  const cjk = subject.match(/[\u4e00-\u9fa5]{2,}/);
+  if (cjk) return cjk[0].slice(0, 4);
+  const word = subject.match(/[A-Za-z]{3,}/);
+  return word ? word[0] : "";
+}
+
+type Probe = {
+  stage: string;
+  rows?: number;
+  clickToRowsMs?: number | null;
+  totalMs?: number;
+  rounds?: string;
+  error?: string;
+  turns?: number;
+  chars?: string;
+  token?: string;
+  folder?: string;
+  hash?: string;
+  bootToListMs?: number | null;
+  [key: string]: unknown;
+};
+
+export async function runFolderSwitchProbe(
+  write: ProbeCall,
+  tokens: string[] = [],
+): Promise<void> {
+  const startedAt = performance.now();
+  const emit = async (line: Probe) => {
+    await write(JSON.stringify({ kind: "probe_ui", ...line }));
+  };
+
+  // 1) 启动 → 真实列表第一屏
+  const bootToListMs = await waitFor(() => listRows().length > 0, 120000);
+  await emit({
+    stage: "list_ready",
+    bootToListMs,
+    rows: listRows().length,
+    msSinceProbe: Math.round(performance.now() - startedAt),
+  });
+  if (bootToListMs === null) return;
+
+  // 2) 展开账号：文件夹行只在账号展开后挂载
+  const account = document.querySelector<HTMLElement>(".nav-item.account-item");
+  if (account) {
+    account.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true }),
+    );
+    const t0 = performance.now();
+    const listed = await waitFor(
+      () =>
+        document.querySelectorAll(".remote-folder-row[data-folder-path]")
+          .length > 0,
+      20000,
+    );
+    await emit({
+      stage: "expand_account",
+      clickToRowsMs: listed,
+      totalMs: Math.round(performance.now() - t0),
+      rows: document.querySelectorAll(".remote-folder-row[data-folder-path]")
+        .length,
+    });
+    await wait(300);
+  }
+
+  // 3) 切文件夹：两轮 × 最多 6 个文件夹，等列表签名变化
+  const folders = [
     ...document.querySelectorAll<HTMLElement>(
-      ".remote-folder-row[data-folder-path]"
+      ".remote-folder-row[data-folder-path]",
     ),
   ].slice(0, 6);
-  if (!rows.length) {
-    await write(
-    JSON.stringify({
-      kind: "folder_switch",
-      error: "no-folder-rows",
-      counts: {
-        folderPaths: document.querySelectorAll("[data-folder-path]").length,
-        remoteRows: document.querySelectorAll(".remote-folder-row").length,
-        treeItems: document.querySelectorAll('[role="treeitem"]').length,
-        buttons: document.querySelectorAll("button").length,
-        bodyChars: document.body.innerText.length,
-        mailRows: document.querySelectorAll("[data-mail-id]").length,
-      },
-    }),
-  );
-    return;
-  }
-  await write(
-    JSON.stringify({ kind: "folder_switch", folders: rows.length, start: Date.now() }),
-  );
+  await emit({ stage: "folders", rows: folders.length });
   for (const round of [1, 2]) {
-    for (const row of rows) {
+    for (const row of folders) {
       const path = row.dataset.folderPath ?? "";
+      const target = row.querySelector<HTMLElement>(".folder-item") ?? row;
       const before = listSignature();
-      const started = performance.now();
-      row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-      const painted = await waitForPaint(before, 20000);
-      const total = Math.round(performance.now() - started);
-      await write(
-        JSON.stringify({
-          kind: "folder_switch",
-          round,
-          folder: hashPath(path),
-          clickToRowsMs: painted,
-          totalMs: total,
-          rows: document.querySelectorAll("[data-mail-id]").length,
-        }),
+      const t0 = performance.now();
+      target.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
       );
-      await wait(400);
+      const painted = await waitFor(() => listSignature() !== before, 30000);
+      await emit({
+        stage: "folder_switch",
+        rounds: `r${round}`,
+        hash: hashText(path),
+        clickToRowsMs: painted,
+        totalMs: Math.round(performance.now() - t0),
+        rows: listRows().length,
+      });
+      await wait(300);
     }
   }
-  await write(JSON.stringify({ kind: "folder_switch", done: true }));
+
+  // 3) 搜索：输入真实主题片段 → 等列表签名变化 → 清空
+  const input = document.querySelector<HTMLInputElement>(".search-box input");
+  const token = input ? searchToken() : "";
+  if (input && token) {
+    const before = listSignature();
+    const t0 = performance.now();
+    setInputValue(input, token);
+    const painted = await waitFor(() => listSignature() !== before, 30000);
+    await emit({
+      stage: "search",
+      token: `${token.length}chars`,
+      clickToRowsMs: painted,
+      totalMs: Math.round(performance.now() - t0),
+      rows: listRows().length,
+    });
+    const cleared = listSignature();
+    setInputValue(input, "");
+    await waitFor(() => listSignature() !== cleared, 30000);
+    await wait(300);
+  } else {
+    await emit({ stage: "search", error: input ? "no-token" : "no-input" });
+  }
+
+  // 4) 打开三封对话：切到「已发送」（有本地正文的邮件都在这里），按外部给的
+  //    搜索词逐封点开 → 等阅读区出现正文 → 记录轮数与耗时。
+  //    R22 帧序列由 conversation-reader 自己的取样写回，这里只负责触发。
+  const sentNav = document.querySelectorAll<HTMLElement>(
+    ".primary-nav .nav-item",
+  )[2];
+  if (sentNav) {
+    const before = listSignature();
+    sentNav.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true }),
+    );
+    const painted = await waitFor(() => listSignature() !== before, 30000);
+    await emit({
+      stage: "nav_sent",
+      clickToRowsMs: painted,
+      rows: listRows().length,
+    });
+    await wait(400);
+  }
+
+  for (const [index, token] of tokens.slice(0, 3).entries()) {
+    const search =
+      document.querySelector<HTMLInputElement>(".search-box input");
+    if (!search) {
+      await emit({ stage: "open", turns: 0, error: "no-search-input" });
+      continue;
+    }
+    const beforeRows = listSignature();
+    setInputValue(search, token);
+    await waitFor(() => listSignature() !== beforeRows, 30000);
+    // 结果里可能包含没有本地正文的邮件（detail 取不到原信 → 阅读区不会挂载），
+    // 逐行试到第一封能完整打开的为止，最多试 4 行。
+    let opened = false;
+    for (const attempt of [0, 1, 2, 3]) {
+      const row = listRows()[attempt];
+      const button = row?.querySelector<HTMLElement>(".mail-row-main");
+      if (!button) {
+        await emit({
+          stage: "open",
+          turns: 0,
+          error: "no-row",
+          folder: `t${index}`,
+          rounds: `a${attempt}`,
+        });
+        break;
+      }
+      const before = document.querySelectorAll("[data-mail-id]").length;
+      const t0 = performance.now();
+      button.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      const painted = await waitFor(() => {
+        const turns = [
+          ...document.querySelectorAll<HTMLElement>("[data-mail-id]"),
+        ];
+        const text = turns.map((t) => t.textContent ?? "").join("");
+        return (
+          turns.length > 0 && text.trim().length > 40 && turns.length !== before
+        );
+      }, 6000);
+      const turns = document.querySelectorAll<HTMLElement>("[data-mail-id]");
+      await emit({
+        stage: "open",
+        turns: turns.length,
+        chars: turns.length
+          ? [...turns].map((t) => (t.textContent ?? "").trim().length).join("/")
+          : "0",
+        clickToRowsMs: painted,
+        totalMs: Math.round(performance.now() - t0),
+        rows: listRows().length,
+        folder: `t${index}`,
+        rounds: `a${attempt}`,
+      });
+      if (painted !== null) {
+        opened = true;
+        break;
+      }
+    }
+    if (!opened) {
+      await emit({
+        stage: "open",
+        turns: 0,
+        error: "no-readable-body",
+        folder: `t${index}`,
+      });
+    }
+    // 让 R22 取样跑满 2.5 秒再开下一封，避免两封的帧序列串在一起。
+    await wait(2700);
+  }
+  const clear = document.querySelector<HTMLInputElement>(".search-box input");
+  if (clear) setInputValue(clear, "");
+  await emit({
+    stage: "done",
+    totalMs: Math.round(performance.now() - startedAt),
+  });
 }

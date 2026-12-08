@@ -33,6 +33,26 @@ fn imap_error(error: imap::error::Error) -> String {
     }
 }
 
+/// 收件 TLS 连接器。仅调试构建、且显式置了 ANSER_PROBE_TLS 并连本机地址时，
+/// 接受自签证书——无屏取样实例配本地假 IMAP 用，绝不读真实凭据。
+/// release 构建（debug_assertions=false）里没有接受自签证书的分支。
+fn inbound_tls(host: &str) -> Result<TlsConnector> {
+    #[cfg(debug_assertions)]
+    {
+        let probe = std::env::var("ANSER_PROBE_TLS")
+            .is_ok_and(|value| !value.trim().is_empty() && value.trim() != "0");
+        if probe && (host == "127.0.0.1" || host == "localhost") {
+            return TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true)
+                .build()
+                .map_err(|e| format!("初始化收件 TLS 失败：{e}"));
+        }
+    }
+    let _ = host;
+    TlsConnector::new().map_err(|e| format!("初始化收件 TLS 失败：{e}"))
+}
+
 fn socket(host: &str, port: u16) -> Result<TcpStream> {
     let route = crate::proxy::route(host, port)
         .map_err(|e| format!("建立代理路由失败（{host}:{port}）：{e}"))?;
@@ -153,7 +173,7 @@ fn imap_session_using<T: std::io::Read + Write>(
     if let Some(control) = control {
         control.attach(&tcp)?;
     }
-    let tls = TlsConnector::new().map_err(|e| format!("初始化收件 TLS 失败：{e}"))?;
+    let tls = inbound_tls(&a.incoming_host)?;
     let starttls = a.incoming_tls == "starttls";
     let tcp = if starttls {
         prepare_starttls(tcp)?
@@ -601,7 +621,7 @@ fn pop_session_using(
     if let Some(control) = control {
         control.attach(&tcp)?;
     }
-    let tls = TlsConnector::new().map_err(|e| format!("初始化收件 TLS 失败：{e}"))?;
+    let tls = inbound_tls(&a.incoming_host)?;
     let mut r = if a.incoming_tls == "starttls" {
         let mut p = BufReader::new(tcp);
         if !pop_line(&mut p)?.starts_with(b"+OK") {

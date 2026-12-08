@@ -575,6 +575,15 @@ pub fn entry(id: &str) -> Result<Entry> {
 }
 impl Entry {
     pub fn get_password(&self) -> Result<String> {
+        // 仅调试构建：无屏取样实例用假的 IMAP 账号验证界面，不能读用户钥匙串。
+        // release 构建（debug_assertions=false）里这一段整个不存在。
+        #[cfg(debug_assertions)]
+        if let Some(raw) = std::env::var_os("ANSER_PROBE_CREDENTIAL") {
+            let raw = raw.to_string_lossy().to_string();
+            if !raw.trim().is_empty() {
+                return Ok(raw);
+            }
+        }
         session().lock().map_err(|_| LOCKED)?.get(&NATIVE, &self.0)
     }
     pub fn set_password(&self, value: &str) -> Result<()> {

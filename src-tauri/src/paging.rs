@@ -419,10 +419,10 @@ fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> St
         units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql)
 }
 /// One conversation representative: the newest *eligible* mail of its root.
-struct ConvRow {
-    id: String,
-    instant: Option<f64>,
-    root: String,
+pub(crate) struct ConvRow {
+    pub(crate) id: String,
+    pub(crate) instant: Option<f64>,
+    pub(crate) root: String,
 }
 /// Rolled-up per-conversation flags plus the materialized member count.
 struct ConvAgg {
@@ -434,7 +434,8 @@ struct ConvAgg {
 /// `conversation_counts` is the materialized per-root total; the legacy CTE
 /// inner-joins it, so a root without a row is not a unit. Mirror that here so the
 /// fast path returns exactly the same set.
-const CONV_COUNT_EXISTS: &str = "EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
+const CONV_COUNT_EXISTS: &str =
+    "EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
 fn conv_where(readable_all: bool) -> String {
     filtered_where_ex(false, readable_all)
 }
@@ -504,7 +505,10 @@ fn conv_fast_reps(
     let mut stmt = tx.prepare(&conv_scan_sql(readable_all)).map_err(err)?;
     let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
     let mut exists = if resume {
-        Some(tx.prepare(&conv_before_exists_sql(readable_all)).map_err(err)?)
+        Some(
+            tx.prepare(&conv_before_exists_sql(readable_all))
+                .map_err(err)?,
+        )
     } else {
         None
     };
@@ -554,6 +558,83 @@ fn conv_fast_reps(
     }
     Ok(reps)
 }
+/// 文件夹范围（无搜索、无附加筛选、无隔离源）的候选枚举开关。
+///
+/// 通用路径从全库最新一封往下扫，直到凑满一页对话；老归档夹（例如整夹
+/// 邮件都很旧）要扫穿几十万行才凑够 200 个对话，实测 8–30 秒。这里给出
+/// 文件夹专用路径的适用条件，条件不满足就退回通用路径（语义不变）。
+fn folder_scan_scope(request: &PageRequest, readable_all: bool) -> Option<(String, i64)> {
+    let q = &request.query;
+    if !readable_all || q.list_mode != ListMode::Conversations {
+        return None;
+    }
+    if !q.search.trim().is_empty() || !q.folder.trim().is_empty() {
+        return None;
+    }
+    if q.remote_folder.trim().is_empty() || q.remote_folder_tree {
+        return None;
+    }
+    if q.account_id.trim().is_empty()
+        || !q.tag.trim().is_empty()
+        || q.unread_only
+        || q.starred_only
+        || q.attachments_only
+    {
+        return None;
+    }
+    match q.view.as_str() {
+        // "remote" 就是侧栏点服务器文件夹时的视图名；trashed 只由 "trash" 决定。
+        "all" | "remote" => Some((q.remote_folder.clone(), 0)),
+        "trash" => Some((q.remote_folder.clone(), 1)),
+        _ => None,
+    }
+}
+/// `ORDER BY instant DESC, mail_id ASC`：NULL 时间排最后，同刻按 id 升序。
+fn conv_orders_before(a: &ConvRow, b: &ConvRow) -> bool {
+    match (a.instant, b.instant) {
+        (Some(x), Some(y)) => {
+            if x > y {
+                true
+            } else if x < y {
+                false
+            } else {
+                a.id < b.id
+            }
+        }
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => a.id < b.id,
+    }
+}
+/// 键集过滤的 SQL 片段：?4 开关键集，?5/?6 是上一页的 (instant,id)。
+#[allow(dead_code)]
+const FOLDER_KEYSET: &str =
+    "AND (?4=0 OR CASE WHEN ?5 IS NULL THEN d.instant IS NULL AND d.mail_id>?6 \
+     ELSE d.instant<?5 OR d.instant IS NULL OR (d.instant=?5 AND d.mail_id>?6) END)";
+/// 主来源扫描：走 search_acc_folder_time 索引，按文件夹内的时间倒序流出候选。
+const FOLDER_PRIMARY_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
+     FROM search_documents d JOIN conversation_members cm ON cm.mail_id=d.mail_id \
+     WHERE d.account_id=?1 AND d.source_folder=?2 AND d.trashed=?3 \
+     AND (?7 IS NULL OR d.instant>=?7) AND (?8 IS NULL OR d.instant<?8) \
+     AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d.mail_id \
+         AND ts.account_id=d.account_id AND ts.active=1 AND ts.folder=?2) \
+     AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed) \
+     AND (?4=0 OR CASE WHEN ?5 IS NULL THEN d.instant IS NULL AND d.mail_id>?6 \
+       ELSE d.instant<?5 OR d.instant IS NULL OR (d.instant=?5 AND d.mail_id>?6) END) \
+     ORDER BY d.instant DESC,d.mail_id ASC";
+/// 同一封邮件可能同时存在于多个服务器文件夹，而 search_documents 只记一个
+/// 主来源。这里补上「主来源不是本夹、但在本夹有活跃来源」的邮件，保证不漏。
+/// `sources` 的复合主键是 (account_id,folder,remote_id)，必须显式指定索引，
+/// 否则规划器会改用 (active) 索引全表扫 36 万行（实测 3.3 秒）。
+/// 这个集合会按修订号缓存，所以不能把游标条件写进 SQL：缓存的是整个文件夹的
+/// 次级候选，游标过滤在 Rust 侧做（否则第二页会命中首屏缓存、翻不动）。
+const FOLDER_SECONDARY_SQL: &str = "SELECT DISTINCT d.mail_id,d.instant,cm.root \
+     FROM sources s INDEXED BY sqlite_autoindex_sources_1 \
+     JOIN search_documents d ON d.mail_id=s.mail_id \
+     JOIN conversation_members cm ON cm.mail_id=s.mail_id \
+     WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1 AND d.source_folder<>?2 AND d.trashed=?3 \
+     AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
+     AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
 /// One batch query for the whole-root flags, one for the materialized member
 /// counts. Both stay keyed to the exact eligible set the representative scan saw.
 fn conv_aggregate(
@@ -571,7 +652,9 @@ fn conv_aggregate(
     }
     let mut values = bindings(request, from, before, false);
     values.extend(roots.iter().cloned().map(Value::from));
-    let mut flags = tx.prepare(&conv_flags_sql(readable_all, roots.len())).map_err(err)?;
+    let mut flags = tx
+        .prepare(&conv_flags_sql(readable_all, roots.len()))
+        .map_err(err)?;
     let mut rows = flags.query(params_from_iter(values.iter())).map_err(err)?;
     while let Some(row) = rows.next().map_err(err)? {
         let root: String = row.get(0).map_err(err)?;
@@ -596,18 +679,171 @@ fn conv_aggregate(
             "SELECT root,count FROM conversation_counts WHERE trashed=?1 AND root IN ({in_list})"
         ))
         .map_err(err)?;
-    let mut crows = counts.query(params_from_iter(counts_values.iter())).map_err(err)?;
+    let mut crows = counts
+        .query(params_from_iter(counts_values.iter()))
+        .map_err(err)?;
     while let Some(row) = crows.next().map_err(err)? {
         let root: String = row.get(0).map_err(err)?;
         let count: i64 = row.get(1).map_err(err)?;
-        out.entry(root).or_insert(ConvAgg {
-            is_read: 1,
-            starred: 0,
-            has_attachments: 0,
-            count: 0,
-        }).count = count;
+        out.entry(root)
+            .or_insert(ConvAgg {
+                is_read: 1,
+                starred: 0,
+                has_attachments: 0,
+                count: 0,
+            })
+            .count = count;
     }
     Ok(out)
+}
+/// 文件夹专用路径的整段标记：条件只有「账号 + 本夹 + trash + 时间范围」，
+/// 全部走标量列与索引，不像通用版那样逐行 `json_extract` 解析邮件 JSON。
+fn folder_conv_aggregate(
+    tx: &Connection,
+    account: &str,
+    folder: &str,
+    trashed: i64,
+    from: Option<f64>,
+    before: Option<f64>,
+    roots: &[String],
+) -> Result<std::collections::HashMap<String, ConvAgg>> {
+    let mut out: std::collections::HashMap<String, ConvAgg> = std::collections::HashMap::new();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    let in_list = (0..roots.len())
+        .map(|i| format!("?{}", 6 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT cm3.root,MIN(d3.is_read),MAX(d3.starred),MAX(d3.has_attachments) \
+         FROM conversation_members cm3 CROSS JOIN search_documents d3 ON d3.mail_id=cm3.mail_id \
+         WHERE d3.account_id=?1 AND d3.trashed=?2 AND cm3.root IN ({in_list}) \
+         AND (?4 IS NULL OR d3.instant>=?4) AND (?5 IS NULL OR d3.instant<?5) \
+         AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d3.mail_id \
+             AND ts.account_id=d3.account_id AND ts.active=1 AND ts.folder=?3) \
+         GROUP BY cm3.root"
+    );
+    let mut values: Vec<Value> = vec![
+        account.to_string().into(),
+        trashed.into(),
+        folder.to_string().into(),
+        from.into(),
+        before.into(),
+    ];
+    values.extend(roots.iter().cloned().map(Value::from));
+    let mut stmt = tx.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let root: String = row.get(0).map_err(err)?;
+        out.insert(
+            root,
+            ConvAgg {
+                is_read: row.get(1).map_err(err)?,
+                starred: row.get(2).map_err(err)?,
+                has_attachments: row.get(3).map_err(err)?,
+                count: 0,
+            },
+        );
+    }
+    let mut counts_values: Vec<Value> = vec![trashed.into()];
+    counts_values.extend(roots.iter().cloned().map(Value::from));
+    let counts_in = (0..roots.len())
+        .map(|i| format!("?{}", 2 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut counts = tx
+        .prepare(&format!(
+            "SELECT root,count FROM conversation_counts WHERE trashed=?1 AND root IN ({counts_in})"
+        ))
+        .map_err(err)?;
+    let mut crows = counts
+        .query(params_from_iter(counts_values.iter()))
+        .map_err(err)?;
+    while let Some(row) = crows.next().map_err(err)? {
+        let root: String = row.get(0).map_err(err)?;
+        let count: i64 = row.get(1).map_err(err)?;
+        out.entry(root)
+            .or_insert(ConvAgg {
+                is_read: 1,
+                starred: 0,
+                has_attachments: 0,
+                count: 0,
+            })
+            .count = count;
+    }
+    Ok(out)
+}
+/// 文件夹范围的对话总数：主来源计数直接读 `conversation_folder_index`
+/// （索引计数，18 万封的夹也只要几十毫秒），再补上「主来源在别处、但在本夹
+/// 有活跃来源」的跨夹对话。跨夹集合本身很小（实测一个夹 35–80 封），
+/// 但它要扫一遍本夹的 sources，所以放在后台预热，不挡首屏。
+fn folder_conv_total(
+    tx: &Connection,
+    account: &str,
+    folder: &str,
+    trashed: i64,
+    from: Option<f64>,
+    before: Option<f64>,
+) -> Result<u64> {
+    if from.is_some() || before.is_some() || trashed != 0 {
+        // 时间范围/回收站：退回按本夹成员精确计数（少见，保持语义）。
+        let params: Vec<Value> = vec![
+            account.to_string().into(),
+            folder.to_string().into(),
+            trashed.into(),
+            from.into(),
+            before.into(),
+        ];
+        let sql = "SELECT COUNT(DISTINCT cm.root) FROM search_documents d \
+             CROSS JOIN conversation_members cm ON cm.mail_id=d.mail_id \
+             WHERE d.account_id=?1 AND d.source_folder=?2 AND d.trashed=?3 \
+             AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
+             AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d.mail_id \
+                 AND ts.account_id=d.account_id AND ts.active=1 AND ts.folder=?2) \
+             AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
+        let primary: i64 = tx
+            .query_row(sql, params_from_iter(params.iter()), |r| r.get(0))
+            .map_err(err)?;
+        return Ok(primary.max(0) as u64);
+    }
+    let primary: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_folder_index WHERE account_id=?1 AND source_folder=?2",
+            params![account, folder],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    let mut secondary = tx.prepare(FOLDER_SECONDARY_SQL).map_err(err)?;
+    let params: Vec<Value> = vec![
+        account.to_string().into(),
+        folder.to_string().into(),
+        0.into(),
+        Value::Null,
+        Value::Null,
+    ];
+    let mut rows = secondary
+        .query(params_from_iter(params.iter()))
+        .map_err(err)?;
+    let mut extra: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut known = tx.prepare(
+        "SELECT 1 FROM conversation_folder_index WHERE root=?1 AND account_id=?2 AND source_folder=?3",
+    ).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let root: String = row.get(2).map_err(err)?;
+        if extra.contains(&root) {
+            continue;
+        }
+        let in_primary = known
+            .query_row(params![root, account, folder], |_| Ok(()))
+            .optional()
+            .map_err(err)?
+            .is_some();
+        if !in_primary {
+            extra.insert(root);
+        }
+    }
+    Ok(primary.max(0) as u64 + extra.len() as u64)
 }
 /// Exact count of distinct eligible conversation roots. Used only for small
 /// libraries where the scan is instant, and by the background warmer for big ones.
@@ -752,9 +988,9 @@ impl Store {
         // Big filtered library: warm in the background, report "pending" now.
         {
             let mut inflight = self.conv_total_inflight.lock().map_err(err)?;
-            let already = inflight
-                .as_ref()
-                .is_some_and(|(r, s)| *r == revision && s == fingerprint);
+            // 只认范围指纹：同步/读信会让 revision 频繁变化，按 revision 判重
+            // 会为每一版都起一个全量计数线程，把前台查询挤死。
+            let already = inflight.as_ref().is_some_and(|(_, s)| s == fingerprint);
             if !already {
                 *inflight = Some((revision, fingerprint.to_string()));
                 let store = self.clone();
@@ -762,9 +998,18 @@ impl Store {
                 let scope = fingerprint.to_string();
                 std::thread::spawn(move || {
                     if let Ok(db) = store.db() {
-                        if let Ok(total) =
-                            compute_conv_total(&db, &req, from, before, readable_all)
-                        {
+                        let computed = match folder_scan_scope(&req, readable_all) {
+                            Some((folder, trashed)) => folder_conv_total(
+                                &db,
+                                &req.query.account_id,
+                                &folder,
+                                trashed,
+                                from,
+                                before,
+                            ),
+                            None => compute_conv_total(&db, &req, from, before, readable_all),
+                        };
+                        if let Ok(total) = computed {
                             if let Ok(mut slot) = store.conv_total_cache.lock() {
                                 *slot = Some((revision, scope, total));
                             }
@@ -777,6 +1022,172 @@ impl Store {
             }
         }
         Ok(None)
+    }
+    /// 文件夹范围的对话候选：主来源索引流 + 「次级来源」小集合，合并成
+    /// 与通用路径完全一致的 (instant DESC, id ASC) 顺序，再按 root 去重。
+    /// 只被 `folder_scan_scope` 放行的请求调用，语义与通用路径一致。
+    fn folder_conv_reps(
+        &self,
+        tx: &Connection,
+        request: &PageRequest,
+        folder: &str,
+        trashed: i64,
+        from: Option<f64>,
+        before: Option<f64>,
+        cursor: Option<&Cursor>,
+        size: usize,
+        revision: i64,
+    ) -> Result<Vec<ConvRow>> {
+        let resume = cursor.is_some();
+        let params: Vec<Value> = vec![
+            request.query.account_id.clone().into(),
+            folder.to_string().into(),
+            trashed.into(),
+            (resume as i64).into(),
+            cursor.and_then(|c| c.instant).into(),
+            cursor.map(|c| c.id.clone()).unwrap_or_default().into(),
+            from.into(),
+            before.into(),
+        ];
+        let mut primary = tx.prepare(FOLDER_PRIMARY_SQL).map_err(err)?;
+        let mut rows = primary
+            .query(params_from_iter(params.iter()))
+            .map_err(err)?;
+        let mut fetch = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<ConvRow>> {
+            let Some(row) = rows.next().map_err(err)? else {
+                return Ok(None);
+            };
+            Ok(Some(ConvRow {
+                id: row.get(0).map_err(err)?,
+                instant: row.get(1).map_err(err)?,
+                root: row.get(2).map_err(err)?,
+            }))
+        };
+        // 次级来源集合按 (revision,文件夹,trash,时间范围) 缓存：它最多几千行，
+        // 但大文件夹扫一遍要 0.7 秒，翻页时不该重复付这个代价。
+        let key = format!(
+            "{}\u{1}{folder}\u{1}{trashed}\u{1}{from:?}\u{1}{before:?}",
+            request.query.account_id
+        );
+        let cached = {
+            let cache = self.folder_candidates_cache.lock().map_err(err)?;
+            cache
+                .as_ref()
+                .and_then(|(rev, k, list)| (*rev == revision && *k == key).then(|| list.clone()))
+        };
+        let secondary = match cached {
+            Some(list) => list,
+            None => {
+                let mut stmt = tx.prepare(FOLDER_SECONDARY_SQL).map_err(err)?;
+                let scoped_params: Vec<Value> = vec![
+                    request.query.account_id.clone().into(),
+                    folder.to_string().into(),
+                    trashed.into(),
+                    from.into(),
+                    before.into(),
+                ];
+                let mut found: Vec<ConvRow> = Vec::new();
+                let mut srows = stmt
+                    .query(params_from_iter(scoped_params.iter()))
+                    .map_err(err)?;
+                while let Some(row) = srows.next().map_err(err)? {
+                    found.push(ConvRow {
+                        id: row.get(0).map_err(err)?,
+                        instant: row.get(1).map_err(err)?,
+                        root: row.get(2).map_err(err)?,
+                    });
+                }
+                found.sort_by(|a, b| {
+                    if conv_orders_before(a, b) {
+                        std::cmp::Ordering::Less
+                    } else if conv_orders_before(b, a) {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                });
+                let list = std::sync::Arc::new(found);
+                if let Ok(mut cache) = self.folder_candidates_cache.lock() {
+                    *cache = Some((revision, key, list.clone()));
+                }
+                list
+            }
+        };
+        let mut exists = if resume {
+            Some(tx.prepare(&conv_before_exists_sql(true)).map_err(err)?)
+        } else {
+            None
+        };
+        let mut reps: Vec<ConvRow> = Vec::with_capacity(size + 1);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut head = fetch(&mut rows)?;
+        let mut index = 0usize;
+        let cursor_row = cursor.map(|c| ConvRow {
+            id: c.id.clone(),
+            instant: c.instant,
+            root: String::new(),
+        });
+        loop {
+            if let (Some(cur), Some(side)) = (cursor_row.as_ref(), secondary.get(index)) {
+                if !conv_orders_before(cur, side) {
+                    index += 1;
+                    continue;
+                }
+            }
+            let side = secondary.get(index);
+            let take_primary = match (&head, side) {
+                (None, None) => break,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some(p), Some(s)) => conv_orders_before(p, s),
+            };
+            let candidate = if take_primary {
+                let current = head.take();
+                head = fetch(&mut rows)?;
+                current.expect("primary candidate")
+            } else {
+                let current = side.expect("secondary candidate");
+                index += 1;
+                ConvRow {
+                    id: current.id.clone(),
+                    instant: current.instant,
+                    root: current.root.clone(),
+                }
+            };
+            if seen.contains(&candidate.root) {
+                continue;
+            }
+            if resume {
+                let better = match decided.get(&candidate.root).copied() {
+                    Some(v) => v,
+                    None => {
+                        let mut ev = bindings(request, from, before, false);
+                        ev.push(candidate.root.clone().into());
+                        ev.push(candidate.instant.into());
+                        ev.push(candidate.id.clone().into());
+                        let better = exists
+                            .as_mut()
+                            .expect("resume prepares exists")
+                            .query_row(params_from_iter(ev.iter()), |_| Ok(()))
+                            .optional()
+                            .map_err(err)?
+                            .is_some();
+                        decided.insert(candidate.root.clone(), better);
+                        better
+                    }
+                };
+                if better {
+                    continue;
+                }
+            }
+            seen.insert(candidate.root.clone());
+            reps.push(candidate);
+            if reps.len() >= size + 1 {
+                break;
+            }
+        }
+        Ok(reps)
     }
     /// Index-driven first/continuation page for conversations with no search term.
     #[allow(clippy::too_many_arguments)]
@@ -793,15 +1204,44 @@ impl Store {
         fingerprint: &str,
         reset: bool,
     ) -> Result<Page> {
-        let total = self.conv_total(tx, request, from, before, readable_all, revision, fingerprint)?;
-        let mut reps = conv_fast_reps(tx, request, from, before, readable_all, cursor, size)?;
+        let t0 = std::time::Instant::now();
+        let total = self.conv_total(
+            tx,
+            request,
+            from,
+            before,
+            readable_all,
+            revision,
+            fingerprint,
+        )?;
+        let t_total = t0.elapsed().as_millis();
+        let scope = folder_scan_scope(request, readable_all);
+        let mut reps = match &scope {
+            Some((folder, trashed)) => self.folder_conv_reps(
+                tx, request, folder, *trashed, from, before, cursor, size, revision,
+            )?,
+            None => conv_fast_reps(tx, request, from, before, readable_all, cursor, size)?,
+        };
+        let t_reps = t0.elapsed().as_millis();
         let more = reps.len() > size;
         if more {
             reps.truncate(size);
         }
         let roots: Vec<String> = reps.iter().map(|r| r.root.clone()).collect();
         let trashed = if request.query.view == "trash" { 1 } else { 0 };
-        let mut aggs = conv_aggregate(tx, request, from, before, readable_all, &roots, trashed)?;
+        let mut aggs = match &scope {
+            Some((folder, _)) => folder_conv_aggregate(
+                tx,
+                &request.query.account_id,
+                folder,
+                trashed,
+                from,
+                before,
+                &roots,
+            )?,
+            None => conv_aggregate(tx, request, from, before, readable_all, &roots, trashed)?,
+        };
+        let t_agg = t0.elapsed().as_millis();
         let mut messages = Vec::with_capacity(reps.len());
         let mut last: Option<Cursor> = None;
         for rep in &reps {
@@ -832,14 +1272,28 @@ impl Store {
             messages.push(mail);
         }
         let next_cursor = if more {
-            last.map(|c| {
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default())
-            })
+            last.map(|c| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default()))
         } else {
             None
         };
         let matched = total.unwrap_or(0);
+        let t_data = t0.elapsed().as_millis();
         let snapshot = self.snapshot_metadata(tx, messages, matched, false)?;
+        let _ = self.log_diagnostic(
+            "INFO",
+            "perf",
+            &format!(
+                "mail_page.fast path={} total={}ms reps={}ms agg={}ms data={}ms snapshot={}ms pending={} reps_n={}",
+                if scope.is_some() { "folder" } else { "global" },
+                t_total,
+                t_reps,
+                t_agg,
+                t_data,
+                t0.elapsed().as_millis(),
+                total.is_none(),
+                reps.len(),
+            ),
+        );
         Ok(Page {
             snapshot,
             next_cursor,
@@ -1691,6 +2145,116 @@ mod tests {
             "cross-folder thread representative must survive the INBOX scope"
         );
     }
+    /// 老归档夹（本夹邮件整体很旧）在通用路径上要从全库最新一封往下扫穿
+    /// 几十万行才凑够 200 个对话；文件夹专用路径必须给出同一份有序全集。
+    /// 这里同时覆盖：跨夹对话（主来源在别处、次级来源在本夹）与多页游标。
+    #[test]
+    fn archive_folder_fast_path_matches_independent_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        store
+            .save_remote_folders(&a.id, &[folder(&a, "INBOX"), folder(&a, "ArchiveOld")])
+            .unwrap();
+        let inbox_base = archive::parse(&raw(), &a, "INBOX").unwrap().0;
+        let mut db = store.db().unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO messages(id,account_id,hash,data,parser_version) \
+                     VALUES(?1,?2,?3,?4,?5)",
+                )
+                .unwrap();
+            let mut source = tx
+                .prepare(
+                    "INSERT INTO sources(account_id,folder,remote_id,mail_id) \
+                     VALUES(?1,?2,?3,?4)",
+                )
+                .unwrap();
+            let mut put = |seq: usize, folder: &str, date: String, extra_source: Option<&str>| {
+                let mut m = inbox_base.clone();
+                m.id = format!("fictional-archive-{seq:05}");
+                m.hash = format!("synthetic-archive-{seq}");
+                m.message_id = format!("<archive-{seq}@example.com>");
+                m.references = vec![];
+                m.date = date;
+                m.saved_locally = true;
+                m.subject = format!("虚构归档通知 {seq}");
+                insert
+                    .execute(params![
+                        m.id,
+                        a.id,
+                        m.hash,
+                        serde_json::to_string(&m).unwrap(),
+                        archive::PARSER_VERSION
+                    ])
+                    .unwrap();
+                source
+                    .execute(params![a.id, folder, format!("9:{seq}"), m.id])
+                    .unwrap();
+                if let Some(other) = extra_source {
+                    source
+                        .execute(params![a.id, other, format!("8:{seq}"), m.id])
+                        .unwrap();
+                }
+            };
+            // 400 封近期 INBOX，320 封 2025 年的 ArchiveOld，另有一封跨夹邮件
+            // （主来源 INBOX、次级来源 ArchiveOld）插在两个区间之间。
+            for i in 0..400 {
+                put(
+                    i,
+                    "INBOX",
+                    format!("2026-10-{:02}T{:02}:30:00+08:00", 1 + i / 24, i % 24),
+                    None,
+                );
+            }
+            for i in 0..320 {
+                put(
+                    400 + i,
+                    "ArchiveOld",
+                    format!("2025-01-{:02}T{:02}:00:00+08:00", 1 + i / 24, i % 24),
+                    None,
+                );
+            }
+            put(
+                900,
+                "INBOX",
+                "2025-06-01T09:00:00+08:00".into(),
+                Some("ArchiveOld"),
+            );
+        }
+        tx.commit().unwrap();
+        materialize_graph(&store.db().unwrap()).unwrap();
+        let db = store.db().unwrap();
+        let mut scoped = request(ListMode::Conversations, 37);
+        scoped.query.account_id = a.id.clone();
+        scoped.query.remote_folder = "ArchiveOld".into();
+        scoped.query.view = "all".into();
+        assert!(
+            folder_scan_scope(&scoped, true).is_some(),
+            "fixture must exercise the folder fast path"
+        );
+        let expected = independent_ids(
+            &db,
+            "WITH eligible AS (\n                 SELECT listing.id,d.instant,cm.root FROM search_documents d\n                 JOIN message_listing listing ON listing.id=d.mail_id\n                 JOIN conversation_members cm ON cm.mail_id=listing.id\n                 WHERE d.trashed=0 AND d.saved_locally=1 AND EXISTS(\n                     SELECT 1 FROM sources s WHERE s.mail_id=listing.id AND s.folder='ArchiveOld' AND s.active=1\n                     AND NOT EXISTS(SELECT 1 FROM folder_health h WHERE h.account_id=s.account_id AND h.folder=s.folder)))\n             SELECT e.id FROM eligible e WHERE e.id=(SELECT e2.id FROM eligible e2\n                 WHERE e2.root=e.root ORDER BY e2.instant DESC,e2.id ASC LIMIT 1)\n             ORDER BY e.instant DESC,e.id ASC",
+        );
+        assert_eq!(expected.len(), 321, "fixture projection size");
+        assert_full_page_matches(&store, scoped.clone(), expected.clone());
+        // 跨夹那一封必须在 ArchiveOld 范围里露面，且只出现一次。
+        assert!(expected.contains(&"fictional-archive-00900".to_string()));
+        // 时间范围叠加也不能破坏有序全集。
+        let mut ranged = scoped.clone();
+        ranged.date_from = "2025-01-02T00:00:00+08:00".into();
+        ranged.date_before = "2025-01-10T00:00:00+08:00".into();
+        let ranged_expected = independent_ids(
+            &db,
+            "WITH eligible AS (\n                 SELECT listing.id,d.instant,cm.root FROM search_documents d\n                 JOIN message_listing listing ON listing.id=d.mail_id\n                 JOIN conversation_members cm ON cm.mail_id=listing.id\n                 WHERE d.trashed=0 AND d.saved_locally=1 AND d.instant>=2460677.1666666665 AND d.instant<2460685.1666666665\n                 AND EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=listing.id AND s.folder='ArchiveOld' AND s.active=1))\n             SELECT e.id FROM eligible e WHERE e.id=(SELECT e2.id FROM eligible e2\n                 WHERE e2.root=e.root ORDER BY e2.instant DESC,e2.id ASC LIMIT 1)\n             ORDER BY e.instant DESC,e.id ASC",
+        );
+        assert!(ranged_expected.len() > 50);
+        assert_full_page_matches(&store, ranged, ranged_expected);
+    }
     #[test]
     fn conversation_fast_path_orders_cross_folder_ties_and_null_instant() {
         let dir = tempfile::tempdir().unwrap();
@@ -1709,8 +2273,12 @@ mod tests {
         // One thread split across INBOX (older root) and Archive (newer reply).
         let thread_first = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Split thread\r\nMessage-ID: <split-root@example.com>\r\nDate: Thu, 1 Oct 2026 08:00:00 +0800\r\n\r\nRoot";
         let thread_reply = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Re: Split thread\r\nMessage-ID: <split-reply@example.com>\r\nIn-Reply-To: <split-root@example.com>\r\nReferences: <split-root@example.com>\r\nDate: Thu, 1 Oct 2026 09:00:00 +0800\r\n\r\nReply";
-        store.ingest(&a, "INBOX", "1:1", thread_first, false).unwrap();
-        store.ingest(&a, "Archive", "1:2", thread_reply, false).unwrap();
+        store
+            .ingest(&a, "INBOX", "1:1", thread_first, false)
+            .unwrap();
+        store
+            .ingest(&a, "Archive", "1:2", thread_reply, false)
+            .unwrap();
         // Fillers across two accounts sharing the folder name INBOX.
         for i in 0..300 {
             let bytes = String::from_utf8(raw())
@@ -1719,7 +2287,13 @@ mod tests {
                 .into_bytes();
             let acc = if i % 2 == 0 { &b } else { &a };
             store
-                .ingest(acc, "INBOX", &format!("{}:{i}", acc.id.len()), &bytes, false)
+                .ingest(
+                    acc,
+                    "INBOX",
+                    &format!("{}:{i}", acc.id.len()),
+                    &bytes,
+                    false,
+                )
                 .unwrap();
         }
         let db = store.db().unwrap();
@@ -1749,14 +2323,24 @@ mod tests {
              SELECT r.id FROM ranked r JOIN conversation_counts c ON c.root=r.root AND c.trashed=0
              WHERE n=1 ORDER BY r.instant DESC,r.id ASC",
         );
-        assert!(expected.len() > 200, "fixture too small: {}", expected.len());
+        assert!(
+            expected.len() > 200,
+            "fixture too small: {}",
+            expected.len()
+        );
         let mut r = request(ListMode::Conversations, 37);
         r.query.view = "all".into();
         let first = store.mail_page(&r).unwrap();
-        assert!(!first.total_pending, "all-conversations total is materialized");
+        assert!(
+            !first.total_pending,
+            "all-conversations total is materialized"
+        );
         assert_eq!(first.snapshot.matched, expected.len() as u64);
         let actual: Vec<String> = all(&store, r).into_iter().map(|m| m.id).collect();
-        assert_eq!(actual, expected, "fast path must match the legacy projection");
+        assert_eq!(
+            actual, expected,
+            "fast path must match the legacy projection"
+        );
         // The cross-folder thread appears once, represented by its newest mail.
         let reply_id: String = db
             .query_row(
@@ -1768,7 +2352,10 @@ mod tests {
         assert!(actual.contains(&reply_id));
         let mut roots = HashSet::new();
         for mail in all(&store, request(ListMode::Conversations, 37)) {
-            assert!(roots.insert(mail.conversation_id.clone()), "root appeared twice");
+            assert!(
+                roots.insert(mail.conversation_id.clone()),
+                "root appeared twice"
+            );
         }
     }
     #[test]
@@ -1811,7 +2398,10 @@ mod tests {
             }
         }
         assert!(pages > 10, "expected deep pagination, got {pages} pages");
-        assert_eq!(ids, expected, "deep cursor pagination must not miss or repeat");
+        assert_eq!(
+            ids, expected,
+            "deep cursor pagination must not miss or repeat"
+        );
     }
     #[test]
     fn quarantine_change_bumps_revision_and_resets_conversation_cursor() {

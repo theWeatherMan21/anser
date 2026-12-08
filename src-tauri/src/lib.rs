@@ -27,7 +27,6 @@ mod mail_styles;
 mod mail_tags;
 mod mailto_entry;
 mod models;
-mod profile_dir;
 mod msg_format;
 mod network;
 mod notification_open;
@@ -37,6 +36,7 @@ mod operations;
 mod paging;
 mod preview_backoff;
 mod productivity;
+mod profile_dir;
 mod proxy;
 mod read_cache;
 mod realtime;
@@ -76,28 +76,66 @@ struct AppState {
     opening_mail: Arc<AtomicBool>,
 }
 /// 无屏 UI 取样开关：前端据此决定要不要采帧，未设置环境变量时 enabled=false。
+fn probe_tokens() -> Vec<String> {
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(raw) = std::env::var("ANSER_PROBE_TOKENS") {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                return list;
+            }
+        }
+    }
+    Vec::new()
+}
 #[tauri::command]
 fn ui_probe() -> serde_json::Value {
+    probe_state()
+}
+
+/// 只有调试构建才有取样状态；release 返回全 false 的空状态。
+#[cfg(debug_assertions)]
+fn probe_state() -> serde_json::Value {
     let path = profile_dir::probe_path();
     serde_json::json!({
         "enabled": path.is_some(),
         "hidden": profile_dir::hidden_ui(),
-        // 只有 DEV 构建会读这个字段；release 用它做自动进演示的开关没意义，
-        // 前端那段也被 import.meta.env.DEV 消除了。
         "folders": std::env::var("ANSER_PROBE_FOLDERS")
             .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"),
         "auto": std::env::var("ANSER_PROBE_AUTODEMO")
             .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"),
+        "tokens": probe_tokens(),
         "path": path
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
     })
 }
 
+#[cfg(not(debug_assertions))]
+fn probe_state() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+        "hidden": false,
+        "folders": false,
+        "auto": false,
+        "tokens": [],
+        "path": "",
+    })
+}
+
 /// 前端把一段帧序列写回。未启用时静默丢弃，不影响主流程。
 #[tauri::command]
 fn ui_probe_write(line: String) -> Result<()> {
-    profile_dir::append_probe(&line).map_err(err)
+    probe_write(&line)
+}
+
+#[cfg(debug_assertions)]
+fn probe_write(line: &str) -> Result<()> {
+    profile_dir::append_probe(line).map_err(err)
+}
+
+#[cfg(not(debug_assertions))]
+fn probe_write(_line: &str) -> Result<()> {
+    Ok(())
 }
 
 #[tauri::command]

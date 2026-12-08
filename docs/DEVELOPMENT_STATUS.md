@@ -2,6 +2,15 @@
 
 依据 PRD 第 5、8、9 节、实施记录和当前代码核查。当前仍为 Alpha；功能代码已存在与真实场景验收通过分别记录。早期回归使用临时存储/演示数据；2026-10-05 用户授权后增加当前腾讯企业邮箱与 QQ 邮箱互发测试，未向其他地址发送，未删除真实邮件。
 
+## 进行中 · 文件夹专用分页路径与隐藏窗口 WKWebView 实测（2026-12-08，未发布）
+
+- **代码完成（`paging.rs`）**。新增文件夹专用路径：`folder_scan_scope` 只在「对话模式、无搜索、无 tag/未读/星标/附件筛选、`view` 为 `all`/`remote`/`trash`、`remote_folder_tree=false`、`account_id` 非空、无隔离源」时放行，其余一律退回通用路径（语义不变）。主来源按 `search_acc_folder_time` 索引流出候选；`sources` 复合主键显式 `INDEXED BY` 取「主来源在别处、本夹为次级来源」的小集合（按 revision+folder+trash+时间范围缓存，游标过滤放在 Rust 侧，避免第二页命中首屏缓存翻不动）；两路按 `(instant DESC, mail_id ASC)` 归并后按 root 去重。整段标记 `folder_conv_aggregate` 只用标量列 + `CROSS JOIN` 强制从 `cm_root_instant` 起步；文件夹总数 `folder_conv_total` 读 `conversation_folder_index` 索引计数 + 跨夹补数（后台预热，不挡首屏），并把计数线程判重由「revision+范围」改为「范围」，避免同步期每个 revision 起一个全表计数线程挤死前台。
+- **语义红绿**。新增 `archive_folder_fast_path_matches_independent_projection`：400 封近期 INBOX + 320 封 2025 年 老归档夹 ArchiveOld + 1 封跨夹（主来源 INBOX、次级来源 老归档夹 ArchiveOld），断言 `folder_scan_scope` 放行、321 个对话有序逐项与独立 SQL 投影相等、跨夹那封只出现一次、叠加时间范围切片仍全等；`paging::` 28 passed / 0 failed / 7 ignored（exit 0）。
+- **隐藏窗口实测（生产 WKWebView 引擎，`ANSER_HIDDEN_UI=1`，屏上窗口 0；副本 `.backup` 5.9 GB / 330,707 封 / 46,220 对话；dev 前端 + debug Rust，引擎版本见下）**。修复前：`mail_page.seg` 候选枚举 6.5 s / 7.9 s、`rows`（扫描+解析）12.0 s，切六个夹 2.5 / 2.7 / 3.5 / 14.4 / 11.7 s。修复后：`mail_page.fast` total 0–3 ms、reps 3–65 ms（冷 556 ms / 2081 ms）、agg 17–84 ms、data 22–91 ms；点击→列表 0.46 / 0.46 / 0.53 / 0.57 / 0.60 / 1.68 s（第二轮六夹），第一轮 1.5 / 1.7 / 1.7 / 1.8 / 3.7 / 13.7 s（13.7 s 为 180k 封大夹首轮冷读 + 首次次级集合扫描）。启动→列表 2.7–6.3 s（debug 包），展开账号→13 行 169–185 ms。
+- **同轮其它体验数字（同环境）**。切「已发送」2.99 s；3 字符搜索 8.8 s（结果 0 行，属搜索问题，未在本轮改）；打开三封对话 1.93 / 2.03 / 2.03 s，分别 5 / 5 / 36 轮正文。**R22**：三封各采 13–14 帧（16 ms/帧）：两封 `top` 恒 0；21,865 px 的长对话出现 `top 0→253→0`，同期内容高度 21,865→851，属可见位移，记入 R22 未修（D6/D7 同前）。
+- **release 反向三件**。①生产前端 `pnpm build` 后 `dist` 里 `probe_ui` / `ui_probe` / `folder_switch` / `ANSER_PROBE` 命中全部为 0（前端探针入口改为 `import.meta.env.DEV`，R22 采样与 `ui_probe` 调用被整段消除）；②`cargo build --release` 后二进制里 `ANSER_PROBE_CREDENTIAL` / `ANSER_PROBE_TLS` / `ANSER_PROBE_TOKENS` / `ANSER_PROBE_FOLDERS` / `ANSER_UI_PROBE` 命中全为 0（`probe_state`/`probe_write`/`probe_path` 均按 `cfg(debug_assertions)` 分流，release 是常量桩）；③命令名 `ui_probe` 仍在 `generate_handler!` 里出现 1 次，是 Tauri 的注册名，release 下只返回全 false 状态、写入是空操作。
+- **未完成 / 阻塞**。180k 封大夹首轮 13.7 s 仍需再压（下一步：次级集合首次扫描下沉到后台预热）；3 字符搜索 8.8 s 属搜索路径，不在本轮范围；R22 长对话可见位移未修；真实服务端 UID 对账、装机、发布、push、云端构建仍未做。
+
 ## 进行中 · 隔离体验验证与构建证据（2026-12-07，未发布）
 
 - **自动项全绿（新增失败 0）**。`scripts/verify-anser.sh` 一条命令复跑：分页 24/0（6 ignored）、同步夹具 7/0、预览夹具 6/0、退避 1/0、network 55/0，均 exit 0；完整 lib 547/13/10（exit 101），13 项与基线逐项同名、新增 0；前端 jsdom 590/2（1 个失败文件，新增失败文件 0）。红/绿证据、数据范围与差集见 [体验验证工作点](working/features/EXPERIENCE_VERIFICATION_WORKING.md)。

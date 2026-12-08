@@ -745,7 +745,8 @@ export function ConversationReader({
     (budget = 600) => {
       const scroll = scrollRef.current;
       const content =
-        stream.current ?? scroll?.querySelector<HTMLElement>(".conversation-stream");
+        stream.current ??
+        scroll?.querySelector<HTMLElement>(".conversation-stream");
       if (!scroll || !content || userScrolled.current) return;
       // scrollRef 不一定是真正的滚动节点（ScrollArea 把滚动放在外层），
       // 拿它算 delta 会永远「没对齐」，于是一路重试到预算用光。
@@ -814,7 +815,8 @@ export function ConversationReader({
   );
   const bottom = useCallback(() => {
     const scroll = scrollRef.current;
-    const root = scroll?.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
+    const root =
+      scroll?.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
     if (root) root.scrollTo(0, root.scrollHeight);
     anchoring.current = false;
     automaticScrollTop.current = root?.scrollTop || 0;
@@ -826,7 +828,8 @@ export function ConversationReader({
     (id: string) => {
       const scroll = scrollRef.current;
       const content =
-        stream.current ?? scroll?.querySelector<HTMLElement>(".conversation-stream");
+        stream.current ??
+        scroll?.querySelector<HTMLElement>(".conversation-stream");
       if (!scroll || !content) return false;
       const turn = [
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
@@ -841,8 +844,9 @@ export function ConversationReader({
         behavior: "instant" as ScrollBehavior,
       });
       anchoring.current = false;
-      automaticScrollTop.current =
-        (scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll).scrollTop;
+      automaticScrollTop.current = (
+        scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll
+      ).scrollTop;
       pinned.current = false;
       setReadingId(id);
       return true;
@@ -914,10 +918,15 @@ export function ConversationReader({
           jumpedThread.current = selected.mail.id;
           // locating 已经在上面的 effect 里同步置位，这里只保证兜底定时器还在。
           window.clearTimeout(locatingTimer.current);
-          locatingTimer.current = window.setTimeout(() => setLocating(false), 3000);
-          const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
+          locatingTimer.current = window.setTimeout(
+            () => setLocating(false),
+            3000,
+          );
+          const newestId = (list.length ? list[list.length - 1] : selected.mail)
+            .id;
           jumpedNewest.current = newestId;
-          if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          if (scrollRef.current)
+            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
           jumpTo(newestId);
           // 正文加载会撑高布局，跳的那一刻高度还没定；这里持续对齐到
           // 「最新那封的头距离阅读区顶端 < 4px」为止，用户一动就停。
@@ -941,6 +950,7 @@ export function ConversationReader({
   }, [selected.mail.id, revision, retry, singleMessage]);
   // 无屏取样开关：由主进程按 ANSER_UI_PROBE 决定，默认关闭。
   useEffect(() => {
+    if (!import.meta.env.DEV) return;
     void call<{ enabled: boolean }>("ui_probe")
       .then((r) => {
         probeOn.current = Boolean(r?.enabled);
@@ -950,7 +960,7 @@ export function ConversationReader({
   // R22 取样：打开一封后 2.5 秒内每帧记录滚动位置与内容透明度，交给主进程落盘。
   // 判据：内容一旦可见（op≥1），之后不得再出现滚动位移。
   useEffect(() => {
-    if (!probeOn.current || singleMessage) return;
+    if (!import.meta.env.DEV || !probeOn.current || singleMessage) return;
     if (loadedThread !== selected.mail.id) return;
     const root =
       scrollRef.current?.closest<HTMLElement>('[data-slot="scroll-area"]') ??
@@ -986,7 +996,8 @@ export function ConversationReader({
     const scroll = scrollRef.current,
       content = stream.current;
     if (!scroll || !content) return;
-    const root = scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
+    const root =
+      scroll.closest<HTMLElement>('[data-slot="scroll-area"]') ?? scroll;
     let stable: number | undefined;
     const changed = () => {
       if (anchoring.current) {
@@ -997,7 +1008,9 @@ export function ConversationReader({
         // 滚动读写一律走 root：scrollRef 指向的是内容层，真正的滚动节点是
         // 外层 ScrollArea。jumpTo 之外如果还用 scroll 算差值，正文一加载
         // 高度变化就把视图再推偏一次。
-        const turns = [...content.querySelectorAll<HTMLElement>("[data-mail-id]")];
+        const turns = [
+          ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
+        ];
         const turn = turns[turns.length - 1];
         if (!turn) return;
         const delta =

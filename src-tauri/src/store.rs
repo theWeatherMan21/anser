@@ -29,6 +29,9 @@ pub struct Store {
     /// Revision-scoped conversation total and its background warmer marker.
     pub(crate) conv_total_cache: Arc<Mutex<Option<(i64, String, u64)>>>,
     pub(crate) conv_total_inflight: Arc<Mutex<Option<(i64, String)>>>,
+    /// 文件夹专用分页路径的「次级来源」候选集：(修订号, 键, 已排序候选)。
+    pub(crate) folder_candidates_cache:
+        Arc<Mutex<Option<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
 }
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -41,6 +44,7 @@ impl Store {
             coverage_cache: Arc::new(Mutex::new(None)),
             conv_total_cache: Arc::new(Mutex::new(None)),
             conv_total_inflight: Arc::new(Mutex::new(None)),
+            folder_candidates_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
