@@ -1037,14 +1037,33 @@ impl Store {
             // 切文件夹也要记：以前只有搜索打点，切文件夹一直是瞎的。
             if true {
                 let t_snap = std::time::Instant::now();
+                // 范围一律脱敏：文件夹名、搜索词都不落盘，只留哈希与布尔标记。
+                let folder_tag = if request.query.folder.is_empty() {
+                    "none".to_string()
+                } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    request.query.folder.hash(&mut hasher);
+                    format!("{:08x}", hasher.finish() as u32)
+                };
+                let search_tag = if request.query.search.trim().is_empty() {
+                    "none"
+                } else {
+                    "set"
+                };
                 let _ = self.log_diagnostic(
                     "INFO",
                     "perf",
                     &format!(
-                        "mail_page.seg q=\"{}\" folder=\"{}\" mode={:?} prepare={}ms query={}ms rows={}ms snapshot={}ms",
-                        request.query.search.trim(),
-                        request.query.folder,
+                        "mail_page.seg q={} folder={} mode={:?} view={} limit={} cursor={} account={} pending={} prepare={}ms query={}ms rows={}ms snapshot={}ms",
+                        search_tag,
+                        folder_tag,
                         request.query.list_mode,
+                        request.query.view,
+                        request.query.limit,
+                        !request.cursor.is_empty(),
+                        if request.query.account_id.is_empty() { "all" } else { "one" },
+                        false,
                         t_prepare.duration_since(t_start).as_millis(),
                         t_query.duration_since(t_prepare).as_millis(),
                         t_rows.duration_since(t_query).as_millis(),
