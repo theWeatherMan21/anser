@@ -105,6 +105,16 @@ ANSER_BENCH_DIR=… ANSER_BENCH_FOLDER='<夹>' ANSER_BENCH_REMOTE_FOLDER='<同�
 ANSER_BENCH_ACCOUNT=<账号 id> ANSER_BENCH_WORDS='' …（同上）
 ```
 
+## 部署（2026-12-08 17:20）
+
+- 构建：`pnpm tauri build --bundles app`（exit 0），HEAD `7fb7e47`、工作树干净。
+- 备份：`~/.hermes/backups/anser-20261208-172008`（替换前的 0.1.55 包）。
+- 装机：`/Applications/雁信.app`，二进制 `12-08 17:20:08`、39,600,416 B；`codesign --verify --deep --strict` 通过。
+- 隐藏冒烟：新 profile 启动 25 秒，屏上窗口 `ONSCREEN=0`、进程存活；未开 probe 环境变量故 probe 文件为空（预期）。
+- 装机前确认：`pgrep /Applications/雁信.app/Contents/MacOS/anser` 为空，未停止或操作任何他正在使用的实例。
+- 二进制内已核实含新 SQL（`cand.rid=…`、`sources_account_folder` 各命中 1 处）。
+- 首次启动会为老库补建 `sources_account_folder` 索引（365k 行约 0.4 秒，一次性）。
+
 ## 未完成 / 未验证
 
 - **真实 WKWebView 复测未做**：本轮没有重建 dev 包与探针，`clickToRowsMs`/搜索耗时仍只有 bench 与 SQL 级证据；R22 五帧未重采。
