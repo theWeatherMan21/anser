@@ -106,3 +106,25 @@ CARGO_TARGET_DIR=~/.hermes/cache/scratch/anser-target-release \
 回归：`cargo test --manifest-path src-tauri/Cargo.toml --lib paging:: -- --test-threads=1` → 28 passed / 0 failed / 7 ignored。新增夹具覆盖 321 个对话（含 1 封跨夹）、时间范围叠加与多页游标。
 
 实测（同一副本、同一隐藏窗口环境）：`mail_page.fast` total 0–3 ms / reps 3–65 ms / agg 17–84 ms / data 22–91 ms；点击→列表第二轮 0.46–1.68 s。遗留：180k 封大夹首轮 13.7 s（次级集合首次扫描），需要下沉到后台预热。
+
+### 复跑体验取样（隐藏窗口，不碰桌面实例）
+
+```sh
+# 1) 换一份只读副本（禁止 cp 在线库）
+sqlite3 "file:$HOME/Library/Application Support/dev.maildesk.desktop/mail.sqlite3?immutable=1" \
+  ".backup /tmp/anser-switch/mail.sqlite3"
+# 2) 副本账号指向本机假 IMAP（127.0.0.1:11430，SELECT 一律 NO，不真同步）
+#    python3 ~/.hermes/cache/scratch/anser-probe-imap.py &
+# 3) dev 包（探针入口只在 import.meta.env.DEV 存在）
+pnpm exec vite build --mode development
+pnpm exec tauri build --debug --config '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+# 4) 隐藏窗口取样（屏上窗口 0；凭据走 Rust cfg(debug_assertions) 注入，不读钥匙串）
+ANSER_PROFILE_DIR=/tmp/anser-switch ANSER_HIDDEN_UI=1 \
+ANSER_UI_PROBE=/tmp/anser-probe.log ANSER_PROBE_FOLDERS=1 ANSER_PROBE_TLS=1 \
+ANSER_PROBE_TOKENS='["<有本地正文的搜索词>"]' ANSER_PROBE_CREDENTIAL='{"password":"probe","smtpPassword":"probe"}' \
+  src-tauri/target/debug/bundle/macos/雁信.app/Contents/MacOS/anser
+```
+
+判据：`probe_ui` 行给出 `list_ready/expand_account/folder_switch(r1,r2)/search/nav_sent/open`；`thread+frames` 行给出 R22 帧序列（`t/top/h/op`），`op≥1` 之后 `top` 不得再变。后端分段看 `~/.hermes/cache/scratch/anser-probe` 对应 profile 的 `logs/anser.log` 里 `mail_page.fast path=folder total/reps/agg/data`。
+
+同样四条命令在 12-08 跑出的结果见 `docs/DEVELOPMENT_STATUS.md` 顶部「文件夹专用分页路径与隐藏窗口 WKWebView 实测」。
