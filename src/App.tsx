@@ -4462,7 +4462,9 @@ export default function App({
                       <span className="list-heading-text inline-flex min-w-0 items-baseline gap-2">
                         <h1 title={title}>{title}</h1>
                         <span className="shrink-0 tabular-nums">
-                          {grouped
+                          {data.totalPending
+                            ? t("mail.list.counting")
+                            : grouped
                             ? data.matched === 1
                               ? t("mail.list.conversation")
                               : t("mail.list.conversationCount", {
@@ -5064,7 +5066,9 @@ export default function App({
                           ? t("common.loading")
                           : t("reader.loadMore", {
                               value0: data.messages.length,
-                              value1: data.matched,
+                              value1: data.totalPending
+                                ? "…"
+                                : data.matched,
                             })}
                       </Button>
                     )}
@@ -5079,6 +5083,7 @@ export default function App({
                       search === query.search &&
                       !loading &&
                       dataScope.current === queryScope(query) &&
+                      !data.totalPending &&
                       data.matched === 0 && (
                         <Alert className="reader-search-notice" role="status">
                           <Info />

@@ -1288,6 +1288,7 @@
   "mail.list.invalidPagePositionSearch": "Invalid page position. Search again.",
   "mail.list.mailboxesTogether": "Your mailboxes, together",
   "mail.list.messageCount": "{value0} messages",
+  "mail.list.counting": "Counting…",
   "mail.list.messageNoLongerUsable": "This message no longer has a usable source for navigation",
   "mail.list.messagesConversation": "{value0} messages in this conversation",
   "mail.list.move": "Move up",

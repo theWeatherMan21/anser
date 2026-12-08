@@ -1706,8 +1706,13 @@ mod tests {
         let db = store.db().unwrap();
         // 30 exact ties and one NULL date exercise the ordering edge cases.
         db.execute_batch(
-            "UPDATE search_documents SET instant=2460100.5
-                 WHERE rowid IN (SELECT rowid FROM search_documents ORDER BY rowid LIMIT 30);
+            // 只给填充邮件制造同 instant 的撞车，别把跨文件夹线程的两封
+                 // 也压成同一个时间戳——那样代表邮件由 id 决定，测不到线程语义。
+                 "UPDATE search_documents SET instant=2460100.5
+                 WHERE rowid IN (SELECT rowid FROM search_documents
+                     WHERE mail_id NOT IN (SELECT id FROM message_listing
+                         WHERE json_extract(data,'$.messageId') IN ('<split-root@example.com>','<split-reply@example.com>'))
+                     ORDER BY rowid LIMIT 30);
              UPDATE search_documents SET instant=NULL
                  WHERE mail_id=(SELECT mail_id FROM search_documents ORDER BY rowid DESC LIMIT 1);",
         )

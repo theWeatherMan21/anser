@@ -1288,6 +1288,7 @@
   "mail.list.invalidPagePositionSearch": "分页位置无效，请重新搜索",
   "mail.list.mailboxesTogether": "把邮箱，放在一起",
   "mail.list.messageCount": "{value0} 封邮件",
+  "mail.list.counting": "统计中…",
   "mail.list.messageNoLongerUsable": "当前邮件已无可用来源，无法跳转",
   "mail.list.messagesConversation": "此对话包含 {value0} 封邮件",
   "mail.list.move": "上移",
