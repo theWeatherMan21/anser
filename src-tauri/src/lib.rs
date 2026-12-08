@@ -84,6 +84,8 @@ fn ui_probe() -> serde_json::Value {
         "hidden": profile_dir::hidden_ui(),
         // 只有 DEV 构建会读这个字段；release 用它做自动进演示的开关没意义，
         // 前端那段也被 import.meta.env.DEV 消除了。
+        "folders": std::env::var("ANSER_PROBE_FOLDERS")
+            .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"),
         "auto": std::env::var("ANSER_PROBE_AUTODEMO")
             .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"),
         "path": path

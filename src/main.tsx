@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import App from "./App";
 import { enterDemo } from "./lib/api";
+import { runFolderSwitchProbe } from "./lib/probe-folder-switch";
 import { AppErrorBoundary } from "./components/app-error-boundary";
 import { ExternalMailWindow } from "./components/external-mail-window";
 import "./index.css";
@@ -21,7 +22,12 @@ initializeAppearance();
 async function startProbeDemo() {
   if (import.meta.env.MODE === "production" || !isTauri()) return;
   try {
-    const probe = await invoke<{ auto?: boolean }>("ui_probe");
+    const probe = await invoke<{ auto?: boolean; folders?: boolean }>("ui_probe");
+    if (probe?.folders) {
+      setTimeout(() => {
+        void runFolderSwitchProbe((line) => invoke("ui_probe_write", { line }));
+      }, 500);
+    }
     if (!probe?.auto) return;
     (window as unknown as { __ANSER_PROBE_AUTO__?: boolean }).__ANSER_PROBE_AUTO__ =
       true;
