@@ -1,1 +1,3 @@
+src/App.test.tsx
 src/components/conversation-reader.test.tsx
+src/components/rich-toolbar.test.tsx
