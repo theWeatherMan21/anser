@@ -958,7 +958,7 @@ export function ConversationReader({
     if (!root) return;
     const frames: string[] = [];
     const started = performance.now();
-    let raf = 0;
+    let timer = 0;
     const tick = () => {
       const el = stream.current;
       frames.push(
@@ -970,15 +970,17 @@ export function ConversationReader({
         }),
       );
       if (performance.now() - started < 2500) {
-        raf = requestAnimationFrame(tick);
+        // 用 setTimeout 而不是 rAF：隐藏窗口里 rAF 会被 WebKit 节流到几乎不触发，
+        // 取样就断了；滚动位置是布局量，不依赖绘制也能读准。
+        timer = window.setTimeout(tick, 16);
         return;
       }
       void call("ui_probe_write", {
         line: JSON.stringify({ thread: selected.mail.id, frames }),
       }).catch(() => {});
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    tick();
+    return () => window.clearTimeout(timer);
   }, [loadedThread, selected.mail.id, singleMessage]);
   useEffect(() => {
     const scroll = scrollRef.current,

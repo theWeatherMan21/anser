@@ -521,6 +521,27 @@ impl Store {
                 LEFT JOIN message_listing listing ON listing.id=p.id
                 ORDER BY p.instant DESC,p.id ASC");
             let t_prepare = std::time::Instant::now();
+            // 冷缓存排查用：ANSER_SQL_DEBUG 置位时把真实 SQL 与执行计划写进日志，
+            // 只含 SQL 结构，不含邮件内容；默认关闭。
+            if std::env::var("ANSER_SQL_DEBUG").is_ok() {
+                let plan: String = tx
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .and_then(|mut st| {
+                        let mut out = String::new();
+                        let mut rows = st.query(params_from_iter(page_values.iter()))?;
+                        while let Some(row) = rows.next()? {
+                            out.push_str(&format!("{}; ", row.get::<_, String>(3)?));
+                        }
+                        Ok(out)
+                    })
+                    .unwrap_or_else(|e| format!("plan err {e}"));
+                let _ = self.log_diagnostic(
+                    "INFO",
+                    "perf",
+                    &format!("mail_page.sql plan=[{plan}]"),
+                );
+                let _ = self.log_diagnostic("INFO", "perf", &format!("mail_page.sqltext {sql}"));
+            }
             let mut stmt = tx.prepare(&sql).map_err(err)?;
             let mut rows = stmt.query(params_from_iter(page_values.iter())).map_err(err)?;
             let first = rows.next().map_err(err)?.ok_or("分页内部状态无效")?;

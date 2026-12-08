@@ -1,8 +1,9 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import App from "./App";
+import { enterDemo } from "./lib/api";
 import { AppErrorBoundary } from "./components/app-error-boundary";
 import { ExternalMailWindow } from "./components/external-mail-window";
 import "./index.css";
@@ -14,11 +15,29 @@ document.documentElement.dataset.desktop = String(isTauri());
 installBackspaceGuard();
 trackPointerFocus(document);
 initializeAppearance();
+// 无屏取样入口：只在 DEV 构建且主进程置了 ANSER_PROBE_AUTODEMO 时生效，
+// 先进演示（合成 40 封长对话）再渲染。release 产物里这段被
+// import.meta.env.DEV 消除，不含 __ANSER_PROBE_AUTO__。
+async function startProbeDemo() {
+  if (import.meta.env.MODE === "production" || !isTauri()) return;
+  try {
+    const probe = await invoke<{ auto?: boolean }>("ui_probe");
+    if (!probe?.auto) return;
+    (window as unknown as { __ANSER_PROBE_AUTO__?: boolean }).__ANSER_PROBE_AUTO__ =
+      true;
+    enterDemo();
+  } catch {
+    // 取样失败不影响正常启动
+  }
+}
+
 const label = isTauri() ? getCurrentWebviewWindow().label : "main";
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <AppErrorBoundary>
-      {label?.startsWith("external-mail-") ? <ExternalMailWindow /> : <App />}
-    </AppErrorBoundary>
-  </React.StrictMode>,
-);
+void startProbeDemo().finally(() => {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <AppErrorBoundary>
+        {label?.startsWith("external-mail-") ? <ExternalMailWindow /> : <App />}
+      </AppErrorBoundary>
+    </React.StrictMode>,
+  );
+});

@@ -147,3 +147,30 @@ export function makeDemo(): Snapshot {
     matched: messages.length,
   };
 }
+
+// 仅 DEV 构建、且主进程置了 ANSER_PROBE_AUTODEMO 时才会用到。
+// 合成一条 40 封的长对话，用来量「打开长对话」时的滚动轨迹；
+// 不含任何真实邮件，也不连接服务器。
+export function makeProbeDemo(): Snapshot {
+  const base = makeDemo();
+  const now = Date.now();
+  const thread = Array.from({ length: 40 }, (_, i) => ({
+    ...base.messages[0],
+    id: `probe-${i}`,
+    subject: "长对话回归：40 封往来",
+    body: `第 ${i + 1} 封。\n\n` + "这是用于测量滚动稳定性的合成正文。\n".repeat(30),
+    preview: `第 ${i + 1} 封`,
+    date: new Date(now - (40 - i) * 60_000).toISOString(),
+    isRead: true,
+    conversationCount: 40,
+    references: Array.from({ length: i }, (_, k) => `<probe-${k}@example.com>`),
+    ...(i > 0 ? { inReplyTo: [`<probe-${i - 1}@example.com>`] } : {}),
+  }));
+  const all = [...base.messages, ...thread];
+  return {
+    ...base,
+    messages: all,
+    stats: { ...base.stats, total: all.length, saved: all.length },
+    matched: all.length,
+  };
+}

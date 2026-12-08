@@ -23,7 +23,7 @@ import type {
   MailNeighbor,
   Preferences,
 } from "./types";
-import { makeDemo } from "./demo";
+import { makeDemo, makeProbeDemo } from "./demo";
 import { parseAddresses } from "./addresses";
 import type { Address, Contact, OutboxRecord } from "./types";
 export const publicPreview = import.meta.env.MODE === "preview";
@@ -69,10 +69,18 @@ function notifyTranslationActivity(command: string) {
 export function isDemo() {
   return demo !== null;
 }
+export function probeAutoDemo() {
+  return (
+    import.meta.env.MODE !== "production" &&
+    (window as unknown as { __ANSER_PROBE_AUTO__?: boolean })
+      .__ANSER_PROBE_AUTO__ === true
+  );
+}
 export function enterDemo() {
   if (native && !import.meta.env.DEV)
     throw new Error(t("demo.mailbox.releasedAppUnavailable"));
-  demo = makeDemo();
+  // 无屏取样时用合成 40 封长对话，其余情况仍是原来的演示数据。
+  demo = probeAutoDemo() ? makeProbeDemo() : makeDemo();
   demoPager.changed();
   demoStorage.setItem(key, JSON.stringify(demo));
 }
