@@ -1565,13 +1565,45 @@ impl Store {
         // 覆盖率描述的是范围里"本机有没有正文"，不跟着检索词走：正文缺失的
         // 邮件本来就不可能命中正文检索，把它排除会让 unknown 永远为 0。
         // 因此这里用 searching=false 的绑定（?2/?10 为空）只保留其它筛选。
-        let where_sql = filtered_where_ex(false, readable_all);
+        let mut where_sql = filtered_where_ex(false, readable_all);
         let values = bindings(request, from, before, false);
+        // 服务器文件夹范围：原来从账号下的整张 search_documents 起步（33 万行），
+        // 逐行展开 trusted_sources 视图，夹内搜索实测 11–15 秒（应用日志里
+        // 「3 字符搜索 8.8 秒」就是这一段）。改成从本夹活跃来源的
+        // (account,folder,active,mail_id) 覆盖索引起步，把已经由成员集合表达的
+        // 文件夹 EXISTS 换成 1=1；只剩视图才有的隔离判断——readable_all 时
+        // trusted_sources 等价于 sources，所以这个替换在 readable_all 下才做。
+        // 锚点对不上就退回原 SQL：宁可慢，也不静默改语义。
+        let folder_scope = !request.query.remote_folder.trim().is_empty()
+            && !request.query.account_id.trim().is_empty()
+            && readable_all;
+        let slow_folder = "EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))";
+        // 子文件夹范围（tree+分隔符）才需要 OR 前缀；单夹必须只写 `s.folder=?9`：
+        // 带 OR 时规划器用不上 (account,folder,active,mail_id) 覆盖索引，退化成
+        // 按 active 扫 36 万行（实测 0.36 秒 vs 0.024 秒）。
+        let members_folder = if request.query.remote_folder_tree
+            && !request.query.remote_folder_delimiter.is_empty()
+        {
+            "(s.folder=?9 OR substr(s.folder,1,length(?9||?14))=?9||?14)"
+        } else {
+            "s.folder=?9"
+        };
+        let from_sql = if folder_scope && where_sql.contains(slow_folder) {
+            where_sql = where_sql.replace(slow_folder, "1=1");
+            format!(
+                "(SELECT DISTINCT s.mail_id AS mid FROM sources s WHERE s.account_id=?1 AND s.active=1 \
+                  AND {members_folder}) m \
+                 JOIN search_documents d ON d.mail_id=m.mid \
+                 JOIN message_listing listing ON listing.id=d.mail_id"
+            )
+        } else {
+            "search_documents d JOIN message_listing listing ON listing.id=d.mail_id".to_string()
+        };
         let coverage = db
             .query_row(
                 &format!(
                     "SELECT COALESCE(SUM(d.body_known),0),COUNT(*)-COALESCE(SUM(d.body_known),0)
-                     FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id
+                     FROM {from_sql}
                      WHERE {where_sql}"
                 ),
                 params_from_iter(values.iter()),
@@ -1726,6 +1758,14 @@ mod tests {
         for word in words.split(',').flat_map(|w| [w, w]) {
             let mut q = crate::tests::query();
             q.view = view.clone();
+            // 复跑「在某个服务器文件夹里搜索」时必须带上同一范围：探针测到的
+            // 8.8 秒就是夹内搜索（0 行），不带 remote_folder 只是全局搜索。
+            if let Ok(remote) = std::env::var("ANSER_BENCH_REMOTE_FOLDER") {
+                q.remote_folder = remote;
+                if let Ok(acc) = std::env::var("ANSER_BENCH_ACCOUNT") {
+                    q.account_id = acc;
+                }
+            }
             q.search = word.to_string();
             let request = PageRequest {
                 query: q,
@@ -3224,6 +3264,24 @@ mod tests {
         let page = store.mail_page(&r).unwrap();
         assert_eq!(
             (page.body_coverage.known, page.body_coverage.unknown),
+            (6, 1)
+        );
+        // 同一封邮件在同一文件夹有两条活跃来源（重下/重复 UID）时，覆盖率
+        // 只算一次：文件夹范围的成员集合必须先 DISTINCT，否则计数翻倍。
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES(?1,'INBOX','duplicate-uid','fictional-00002',1)",
+                [&account().id],
+            )
+            .unwrap();
+        let duplicate = store.mail_page(&r).unwrap();
+        assert_eq!(
+            (
+                duplicate.body_coverage.known,
+                duplicate.body_coverage.unknown
+            ),
             (6, 1)
         );
         assert_eq!(
