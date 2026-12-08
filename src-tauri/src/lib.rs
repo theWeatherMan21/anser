@@ -3190,7 +3190,10 @@ pub fn run() {
                 let opening_mail = app
                     .try_state::<AppState>()
                     .is_some_and(|state| state.opening_mail.swap(false, Ordering::AcqRel));
-                if !opening_mail && !std::env::args().any(|arg| arg == "--autostart") {
+                if !opening_mail
+                    && !profile_dir::hidden_ui()
+                    && !std::env::args().any(|arg| arg == "--autostart")
+                {
                     show_main_window(app);
                 }
                 if let Some(state) = app.try_state::<AppState>() {
