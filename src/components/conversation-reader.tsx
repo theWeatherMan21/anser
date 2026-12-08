@@ -719,6 +719,10 @@ export function ConversationReader({
   // 修正全部在不可见状态下跑完、稳定后再淡入。爹地看到的是「点开停顿极短，
   // 然后直接是最后一封」，而不是闪几下。
   const [locating, setLocating] = useState(false);
+  // 3 秒兜底定时器：切邮件/卸载时必须清掉，否则会把下一封的定位提前揭开。
+  const locatingTimer = useRef(0);
+  // 无屏取样开关（ANSER_UI_PROBE）；未启用时一行都不采。
+  const probeOn = useRef(false);
   const [retry, setRetry] = useState(0);
   const [newBelow, setNewBelow] = useState(false);
   const [loadedThread, setLoadedThread] = useState("");
@@ -883,7 +887,19 @@ export function ConversationReader({
     pinned.current = true;
     jumpedThread.current = "";
     userScrolled.current = false;
-  }, [selected.mail.id]);
+    // R22：定位过程必须在「第一帧之前」就藏住，否则先画出单封、再藏、再淡入，
+    // 用户看到的就是两次变化。这里同步置位，不再等 mail_conversation 回来。
+    const knownThread =
+      (selected.mail.conversationCount ?? 1) > 1 ||
+      Boolean(selected.mail.inReplyTo?.length);
+    if (!singleMessage && knownThread) {
+      setLocating(true);
+      window.clearTimeout(locatingTimer.current);
+      // 兜底：再怎么折腾，3 秒后必须露出来，绝不能卡白屏。
+      locatingTimer.current = window.setTimeout(() => setLocating(false), 3000);
+    }
+  }, [selected.mail.id, singleMessage]);
+  useEffect(() => () => window.clearTimeout(locatingTimer.current), []);
   useEffect(() => {
     let live = true;
     if (singleMessage) return;
@@ -896,9 +912,9 @@ export function ConversationReader({
         // 后续 revision 变化（同步、刷新）不再动滚动位置。
         if (jumpedThread.current !== selected.mail.id) {
           jumpedThread.current = selected.mail.id;
-          setLocating(true);
-          // 兜底：再怎么折腾，3 秒后必须露出来，绝不能卡白屏。
-          window.setTimeout(() => setLocating(false), 3000);
+          // locating 已经在上面的 effect 里同步置位，这里只保证兜底定时器还在。
+          window.clearTimeout(locatingTimer.current);
+          locatingTimer.current = window.setTimeout(() => setLocating(false), 3000);
           const newestId = (list.length ? list[list.length - 1] : selected.mail).id;
           jumpedNewest.current = newestId;
           if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -923,6 +939,47 @@ export function ConversationReader({
       live = false;
     };
   }, [selected.mail.id, revision, retry, singleMessage]);
+  // 无屏取样开关：由主进程按 ANSER_UI_PROBE 决定，默认关闭。
+  useEffect(() => {
+    void call<{ enabled: boolean }>("ui_probe")
+      .then((r) => {
+        probeOn.current = Boolean(r?.enabled);
+      })
+      .catch(() => {});
+  }, []);
+  // R22 取样：打开一封后 2.5 秒内每帧记录滚动位置与内容透明度，交给主进程落盘。
+  // 判据：内容一旦可见（op≥1），之后不得再出现滚动位移。
+  useEffect(() => {
+    if (!probeOn.current || singleMessage) return;
+    if (loadedThread !== selected.mail.id) return;
+    const root =
+      scrollRef.current?.closest<HTMLElement>('[data-slot="scroll-area"]') ??
+      scrollRef.current;
+    if (!root) return;
+    const frames: string[] = [];
+    const started = performance.now();
+    let raf = 0;
+    const tick = () => {
+      const el = stream.current;
+      frames.push(
+        JSON.stringify({
+          t: Math.round(performance.now() - started),
+          top: Math.round(root.scrollTop),
+          h: Math.round(root.scrollHeight),
+          op: el ? Number(getComputedStyle(el).opacity || "1") : -1,
+        }),
+      );
+      if (performance.now() - started < 2500) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+      void call("ui_probe_write", {
+        line: JSON.stringify({ thread: selected.mail.id, frames }),
+      }).catch(() => {});
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [loadedThread, selected.mail.id, singleMessage]);
   useEffect(() => {
     const scroll = scrollRef.current,
       content = stream.current;

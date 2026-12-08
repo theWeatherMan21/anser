@@ -27,6 +27,7 @@ mod mail_styles;
 mod mail_tags;
 mod mailto_entry;
 mod models;
+mod profile_dir;
 mod msg_format;
 mod network;
 mod notification_open;
@@ -74,6 +75,25 @@ struct AppState {
     realtime: Arc<realtime::RealtimeControl>,
     opening_mail: Arc<AtomicBool>,
 }
+/// 无屏 UI 取样开关：前端据此决定要不要采帧，未设置环境变量时 enabled=false。
+#[tauri::command]
+fn ui_probe() -> serde_json::Value {
+    let path = profile_dir::probe_path();
+    serde_json::json!({
+        "enabled": path.is_some(),
+        "hidden": profile_dir::hidden_ui(),
+        "path": path
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    })
+}
+
+/// 前端把一段帧序列写回。未启用时静默丢弃，不影响主流程。
+#[tauri::command]
+fn ui_probe_write(line: String) -> Result<()> {
+    profile_dir::append_probe(&line).map_err(err)
+}
+
 #[tauri::command]
 async fn restart_for_update(
     app: tauri::AppHandle,
@@ -2645,13 +2665,27 @@ pub fn run() {
                 &std::env::current_dir()?,
             );
             let opening_link = mailto_entry::queue_arguments(app.handle(), &startup_args);
-            if (opening_mail && !opening_link) || std::env::args().any(|arg| arg == "--autostart") {
-                if let Some(window) = app.get_webview_window("main") {
+            // 主窗口在 tauri.conf.json 里以 visible:false 创建，是否显示由这里决定：
+            // 打开邮件 / 开机自启 / ANSER_HIDDEN_UI 都保持隐藏，其余情况立即显示。
+            // 这样无屏取样永远不会有窗口闪到用户桌面上。
+            let keep_hidden = (opening_mail && !opening_link)
+                || std::env::args().any(|arg| arg == "--autostart")
+                || profile_dir::hidden_ui();
+            if let Some(window) = app.get_webview_window("main") {
+                if keep_hidden {
                     let _ = window.hide();
+                } else {
+                    let _ = window.show();
                 }
             }
             let boot = std::time::Instant::now();
-            let store = Store::new(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
+            // ANSER_PROFILE_DIR 只在显式设置时覆盖数据根目录，用于拿合成或副本库
+            // 起隔离实例；未设置时与线上完全一致。
+            let data_root = profile_dir::resolve(
+                app.path().app_data_dir()?,
+                std::env::var("ANSER_PROFILE_DIR").ok(),
+            )?;
+            let store = Store::new(data_root).map_err(std::io::Error::other)?;
             // 冷启动 5.3 秒全在这一段里，先量出来是开库慢还是后面慢。
             let _ = store.log(&format!(
                 "启动计时：打开数据库与建表 {}ms",
@@ -2968,6 +3002,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ui_probe,
+            ui_probe_write,
             sync_progress,
             mail_print::print_mail,
             restart_for_update,
