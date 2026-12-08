@@ -94,17 +94,20 @@ pub fn phrase(input: &str) -> Option<String> {
 }
 
 pub fn predicate(indexed: bool) -> String {
-    let candidates = if indexed {
-        // FTS truncates at embedded NUL. Such derived text still participates
-        // in exact scans; never strip or rewrite MIME to make it indexable.
-        "AND rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0)"
+    // 字段选择与大小写口径的内联表达式，两分支必须逐字相同。
+    let haystack = "CASE ?8 WHEN 'subject' THEN subject WHEN 'sender' THEN sender WHEN 'recipients' THEN recipients WHEN 'body' THEN body ELSE all_text END";
+    if indexed {
+        // 先 JOIN FTS 命中的 rowid 再逐行 lower/instr：反过来写（WHERE instr(...)
+        // AND rowid IN (MATCH...)）时 SQLite 会拿 conversation_members 全表驱动、
+        // 对 33 万行 search_documents 各做一次行查再算 lower(body)，实测
+        // 冷缓存「Nor」6.7 秒、应用日志 8.7–14.3 秒。instr 仍逐行做最终判定，
+        // 语义与不走索引时完全一致；FTS 折叠只用于收窄候选，不外扩结果。
+        // FTS 在 NUL 处截断：这类派生文本单独并回候选集，绝不为建索引改写 MIME。
+        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents JOIN (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand ON cand.rid=search_documents.rowid WHERE instr(lower({haystack}),lower(?2))>0))")
     } else {
-        "AND ?10=''"
-    };
-    // Preserve field restrictions, exact ASCII-insensitive substring semantics
-    // and cross-field concatenation. FTS Unicode folding may be broader, so it
-    // cannot itself decide the final result. Trusted provenance stays outside.
-    format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents WHERE instr(lower(CASE ?8 WHEN 'subject' THEN subject WHEN 'sender' THEN sender WHEN 'recipients' THEN recipients WHEN 'body' THEN body ELSE all_text END),lower(?2))>0 {candidates}))")
+        // 短查询（<3 字符）与 NUL 输入保持原来的逐行扫描判定。
+        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents WHERE instr(lower({haystack}),lower(?2))>0 AND ?10=''))")
+    }
 }
 
 pub(crate) fn listing_predicate(indexed: bool) -> String {
@@ -259,7 +262,7 @@ mod tests {
         mail.sender = "Bar <abc@example.com>".into();
         mail.recipients = "接收人@example.com".into();
         mail.body =
-            "ABC_100% \"literal\" NOT OR café CAFÉ emoji😀😃😄 中文，标点 分隔   空格 \0尾部标记"
+            "ABC_100% \"literal\" NOT OR café CAFÉ emoji😀😃😄 中文，标点 分隔   空格 north NOR \0尾部标记"
                 .into();
         store.update_mail(&mail).unwrap();
         let db = store.db().unwrap();
@@ -307,6 +310,10 @@ mod tests {
                 "😀😃😄",
                 "中文，",
                 "尾部标记",
+                "nor",
+                "NOR",
+                "north",
+                "rth",
                 "\0尾部",
                 "   ",
                 "\" OR \"",

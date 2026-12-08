@@ -628,11 +628,18 @@ const FOLDER_PRIMARY_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
 /// 否则规划器会改用 (active) 索引全表扫 36 万行（实测 3.3 秒）。
 /// 这个集合会按修订号缓存，所以不能把游标条件写进 SQL：缓存的是整个文件夹的
 /// 次级候选，游标过滤在 Rust 侧做（否则第二页会命中首屏缓存、翻不动）。
-const FOLDER_SECONDARY_SQL: &str = "SELECT DISTINCT d.mail_id,d.instant,cm.root \
-     FROM sources s INDEXED BY sqlite_autoindex_sources_1 \
-     JOIN search_documents d ON d.mail_id=s.mail_id \
-     JOIN conversation_members cm ON cm.mail_id=s.mail_id \
-     WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1 AND d.source_folder<>?2 AND d.trashed=?3 \
+/// 「主来源在别处、本夹有活跃来源」的跨夹邮件。先用 (account,folder,active,mail_id)
+/// 覆盖索引把本夹 sources 与「主来源=本夹」的集合做成纯索引差集，再只对差集
+/// （实测一个 18 万封的夹只有 35 封）回表取 instant/root：老写法对 18 万行逐行
+/// 回表查 search_documents/conversation_members，冷缓存要 13.7 秒。
+const FOLDER_SECONDARY_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
+     FROM (SELECT s.mail_id AS mid FROM sources s \
+             WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1 \
+           EXCEPT \
+           SELECT d0.mail_id FROM search_documents d0 WHERE d0.account_id=?1 AND d0.source_folder=?2) cand \
+     JOIN search_documents d ON d.mail_id=cand.mid \
+     JOIN conversation_members cm ON cm.mail_id=cand.mid \
+     WHERE d.trashed=?3 \
      AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
      AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
 /// One batch query for the whole-root flags, one for the materialized member
@@ -1665,10 +1672,20 @@ mod tests {
             let _ = materialize_graph(&db);
         }
         // 具体文件夹路径：爹地点 Jevon 走的就是这条。
+        // ANSER_BENCH_REMOTE_FOLDER = 侧栏服务器文件夹（快路径只看 remote_folder）；
+        // ANSER_BENCH_FOLDER 是本地文件夹，走的是通用路径，别拿来冒充服务器夹。
         if let Ok(folder) = std::env::var("ANSER_BENCH_FOLDER") {
             for round in 0..2 {
                 let mut fq = crate::tests::query();
-                fq.folder = folder.clone();
+                if let Ok(remote) = std::env::var("ANSER_BENCH_REMOTE_FOLDER") {
+                    // 侧栏服务器文件夹：folder 必须为空，否则 folder_scan_scope
+                    // 直接拒绝（那是本地文件夹的维度）。
+                    fq.folder = String::new();
+                    fq.remote_folder = remote;
+                    fq.view = "remote".into();
+                } else {
+                    fq.folder = folder.clone();
+                }
                 // App 里切文件夹是带账号的（选中某个账号），bench 必须照抄，
                 // 否则测的是「全部账号」这个 App 永远不会走的路径。
                 if let Ok(acc) = std::env::var("ANSER_BENCH_ACCOUNT") {
@@ -1680,15 +1697,13 @@ mod tests {
                     date_from: String::new(),
                     date_before: String::new(),
                 };
-                // 打出实际走的 SQL，确认是不是快路径（含 top_roots）。
+                // 打出实际走的分支：folder_fast_path=true 才是侧栏点文件夹走的
+                // 专用路径（top_roots 是通用会话路径，两者不是一回事）。
                 let sql = units(&freq, true);
                 println!(
-                    "BENCH folder#{round} path={}",
-                    if sql.contains("top_roots") {
-                        "fast"
-                    } else {
-                        "full"
-                    }
+                    "BENCH folder#{round} folder_fast_path={} sql_has_top_roots={}",
+                    folder_scan_scope(&freq, true).is_some(),
+                    sql.contains("top_roots")
                 );
                 if std::env::var("ANSER_BENCH_SQL").is_ok() {
                     println!("SQL>>>{sql}<<<");
@@ -1705,8 +1720,12 @@ mod tests {
         let words =
             std::env::var("ANSER_BENCH_WORDS").unwrap_or_else(|_| ",Nor,MERSIN,terramar".into());
         // 每项跑两轮：第一轮含冷启动（页缓存空），第二轮才是稳态。
+        // ANSER_BENCH_VIEW 默认 local（测试夹具口径）；爹地实际搜索走 all，
+        // 复跑真实慢查询必须显式传 all，否则测到的是筛选后的 25k 行。
+        let view = std::env::var("ANSER_BENCH_VIEW").unwrap_or_else(|_| "local".into());
         for word in words.split(',').flat_map(|w| [w, w]) {
             let mut q = crate::tests::query();
+            q.view = view.clone();
             q.search = word.to_string();
             let request = PageRequest {
                 query: q,
@@ -1717,8 +1736,15 @@ mod tests {
             let started = std::time::Instant::now();
             let result = store.mail_page(&request);
             match &result {
-                Ok(_) => println!("BENCH {} {:?} ok", word, started.elapsed()),
-                Err(e) => println!("BENCH {} {:?} ERR {e}", word, started.elapsed()),
+                Ok(page) => println!(
+                    "BENCH [{}] {} {:?} matched={} rows={} ok",
+                    view,
+                    word,
+                    started.elapsed(),
+                    page.snapshot.matched,
+                    page.snapshot.messages.len()
+                ),
+                Err(e) => println!("BENCH [{}] {} {:?} ERR {e}", view, word, started.elapsed()),
             }
         }
     }

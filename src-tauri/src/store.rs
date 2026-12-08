@@ -191,6 +191,24 @@ impl Store {
             db.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(err)?;
         }
+        // 跨夹次级集合要 (account_id,folder,active,mail_id) 覆盖索引：18 万封的夹
+        // 逐行回表要 13.7 秒，索引差集只要几十毫秒。放在 schema 初始化之后（新库
+        // 到这里已有 sources 表）；用 pragma_index_list 判断，避免每次启动重跑
+        // CREATE INDEX IF NOT EXISTS 触发整份 schema 比对。老库首次启动建一次
+        // （365k 行约 0.4 秒）。
+        let has_source_folder_index: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('sources') WHERE name='sources_account_folder')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(true);
+        if !has_source_folder_index {
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS sources_account_folder ON sources(account_id,folder,active,mail_id)",
+            )
+            .map_err(err)?;
+        }
         // 列表投影是否完整是数据不变量，不是 schema 迁移：user_version 已是最新
         // 时上面整段会被跳过，于是「message_listing 被删掉/只写了一半」的库
         // 重新打开也不会自愈。每次打开都做一次 COUNT 对比（走覆盖索引，5.5GB
