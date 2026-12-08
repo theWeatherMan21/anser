@@ -27,6 +27,8 @@ pub struct Page {
     pub next_cursor: Option<String>,
     pub revision: i64,
     pub reset: bool,
+    #[serde(default)]
+    pub total_pending: bool,
     pub body_coverage: Coverage,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -332,6 +334,14 @@ fn filtered_where(indexed: bool) -> String {
     filtered_where_ex(indexed, false)
 }
 fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
+    filtered_where_alias(indexed, readable_all, "d", "listing")
+}
+/// Same predicate as `filtered_where_ex`, but emitted against arbitrary table
+/// aliases. The index-driven conversation path needs the identical filter over
+/// `search_documents`/`message_listing` under different aliases (candidate scan,
+/// per-root "is this the newest eligible mail" check, and per-root flag roll-up)
+/// so the three queries agree on exactly which mail is eligible.
+fn filtered_where_alias(indexed: bool, readable_all: bool, doc: &str, listing: &str) -> String {
     // The projection carries scalar filters; only Sent's role/source fallback
     // still needs the small body-free JSON record.
     let mut where_sql = search::listing_predicate(indexed);
@@ -344,17 +354,23 @@ fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
     ] {
         where_sql = where_sql.replace(
             &format!("json_extract(data,'$.{json}')"),
-            &format!("d.{column}"),
+            &format!("{doc}.{column}"),
         );
     }
     where_sql = where_sql.replace(
         "COALESCE(json_extract(data,'$.savedLocally'),1)",
-        "d.saved_locally",
+        &format!("{doc}.saved_locally"),
     );
+    // Prefer the indexed scalar `mail_id` for the search join, then retarget the
+    // remaining `listing.*` references (Sent roles, folder/tag membership) to the
+    // caller's listing alias.
     where_sql = where_sql.replace(
         "listing.id IN (SELECT mail_id FROM search_documents",
-        "d.mail_id IN (SELECT mail_id FROM search_documents",
+        &format!("{doc}.mail_id IN (SELECT mail_id FROM search_documents"),
     );
+    if listing != "listing" {
+        where_sql = where_sql.replace("listing.", &format!("{listing}."));
+    }
     // Match readable_listing without evaluating the quarantined-source view
     // for every saved message. Saved originals are always readable.
     // folder_health 为空 = 没有任何被判为不可信的源 = 所有邮件都可读，
@@ -366,16 +382,18 @@ fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
     // 25,645 行 × 3 个子查询 = 2.3 秒，首屏 3 秒几乎全在这。
     if readable_all {
         return format!(
-            "({where_sql}) AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)"
+            "({where_sql}) AND (?11 IS NULL OR {doc}.instant>=?11) AND (?12 IS NULL OR {doc}.instant<?12)"
         );
     }
-    let readable = "(d.saved_locally=1
+    let readable = format!(
+        "({doc}.saved_locally=1
         OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh
             ON rh.account_id=rs.account_id AND rh.folder=rs.folder
-            WHERE rs.mail_id=d.mail_id AND rs.active=1)
+            WHERE rs.mail_id={doc}.mail_id AND rs.active=1)
         OR EXISTS(SELECT 1 FROM trusted_sources rt
-            WHERE rt.mail_id=d.mail_id AND rt.active=1))";
-    format!("({readable}) AND {where_sql} AND (?11 IS NULL OR d.instant>=?11) AND (?12 IS NULL OR d.instant<?12)")
+            WHERE rt.mail_id={doc}.mail_id AND rt.active=1))"
+    );
+    format!("({readable}) AND {where_sql} AND (?11 IS NULL OR {doc}.instant>=?11) AND (?12 IS NULL OR {doc}.instant<?12)")
 }
 fn filtered(indexed: bool, readable_all: bool) -> String {
     format!(
@@ -399,6 +417,243 @@ fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> St
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
         units AS {materialized}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)",where_sql)
+}
+/// One conversation representative: the newest *eligible* mail of its root.
+struct ConvRow {
+    id: String,
+    instant: Option<f64>,
+    root: String,
+}
+/// Rolled-up per-conversation flags plus the materialized member count.
+struct ConvAgg {
+    is_read: i64,
+    starred: i64,
+    has_attachments: i64,
+    count: i64,
+}
+/// `conversation_counts` is the materialized per-root total; the legacy CTE
+/// inner-joins it, so a root without a row is not a unit. Mirror that here so the
+/// fast path returns exactly the same set.
+const CONV_COUNT_EXISTS: &str = "EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
+fn conv_where(readable_all: bool) -> String {
+    filtered_where_ex(false, readable_all)
+}
+/// Stream newest-first candidates off the `search_time` index. `?17` toggles the
+/// keyset, `?18/?19` are the previous page's (instant,id). NULL instants sort last
+/// in both the ORDER BY and the keyset, matching the legacy `instant DESC` order.
+fn conv_scan_sql(readable_all: bool) -> String {
+    let where_sql = conv_where(readable_all);
+    format!(
+        "SELECT d.mail_id,d.instant,cm.root FROM search_documents d \
+         JOIN message_listing listing ON listing.id=d.mail_id \
+         JOIN conversation_members cm ON cm.mail_id=d.mail_id \
+         WHERE {where_sql} AND {CONV_COUNT_EXISTS} \
+         AND (?17=0 OR CASE WHEN ?18 IS NULL THEN d.instant IS NULL AND d.mail_id>?19 \
+              ELSE d.instant<?18 OR d.instant IS NULL OR (d.instant=?18 AND d.mail_id>?19) END) \
+         ORDER BY d.instant DESC,d.mail_id ASC"
+    )
+}
+/// `(instant DESC, id ASC)` "sorts strictly before" test, evaluated under the
+/// second alias set. Used only when resuming: an older member of a root whose
+/// newest eligible mail is already on an earlier page must not be re-emitted.
+fn conv_before_exists_sql(readable_all: bool) -> String {
+    let where2 = filtered_where_alias(false, readable_all, "d2", "listing2");
+    format!(
+        "SELECT 1 FROM conversation_members cm2 JOIN search_documents d2 ON d2.mail_id=cm2.mail_id \
+         JOIN message_listing listing2 ON listing2.id=d2.mail_id \
+         WHERE cm2.root=?17 \
+         AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm2.root AND cc.trashed=d2.trashed) \
+         AND {where2} \
+         AND (CASE WHEN ?18 IS NULL THEN d2.instant IS NOT NULL OR (d2.instant IS NULL AND d2.mail_id<?19) \
+              ELSE d2.instant>?18 OR (d2.instant=?18 AND d2.mail_id<?19) END) LIMIT 1"
+    )
+}
+fn conv_flags_sql(readable_all: bool, placeholders: usize) -> String {
+    let where3 = filtered_where_alias(false, readable_all, "d3", "listing3");
+    let in_list = (0..placeholders)
+        .map(|i| format!("?{}", 17 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SELECT cm3.root,MIN(d3.is_read),MAX(d3.starred),MAX(d3.has_attachments) \
+         FROM conversation_members cm3 JOIN search_documents d3 ON d3.mail_id=cm3.mail_id \
+         JOIN message_listing listing3 ON listing3.id=d3.mail_id \
+         WHERE cm3.root IN ({in_list}) \
+         AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm3.root AND cc.trashed=d3.trashed) \
+         AND {where3} GROUP BY cm3.root"
+    )
+}
+/// Index-driven representative enumeration. Stops as soon as `size+1` distinct
+/// conversation roots are found (the extra one signals `more`); there is no fixed
+/// candidate cap. Filtering is identical to the legacy path, so "newest eligible
+/// mail of the root" is the same mail in both.
+fn conv_fast_reps(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    cursor: Option<&Cursor>,
+    size: usize,
+) -> Result<Vec<ConvRow>> {
+    let resume = cursor.is_some();
+    let mut values = bindings(request, from, before, false);
+    values.push((resume as i64).into());
+    values.push(cursor.and_then(|c| c.instant).into());
+    values.push(cursor.map(|c| c.id.clone()).unwrap_or_default().into());
+    let mut stmt = tx.prepare(&conv_scan_sql(readable_all)).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
+    let mut exists = if resume {
+        Some(tx.prepare(&conv_before_exists_sql(readable_all)).map_err(err)?)
+    } else {
+        None
+    };
+    let mut reps: Vec<ConvRow> = Vec::with_capacity(size + 1);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // `decided[root]` = "this root has a newer eligible mail before the cursor".
+    // Computed once per root per page; a root already emitted is short-circuited by
+    // `seen`, so older members can never be re-emitted.
+    let mut decided: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    while let Some(row) = rows.next().map_err(err)? {
+        let id: String = row.get(0).map_err(err)?;
+        let instant: Option<f64> = row.get(1).map_err(err)?;
+        let root: String = row.get(2).map_err(err)?;
+        if seen.contains(&root) {
+            continue;
+        }
+        if resume {
+            let better = match decided.get(&root).copied() {
+                Some(v) => v,
+                None => {
+                    let mut ev = bindings(request, from, before, false);
+                    ev.push(root.clone().into());
+                    ev.push(instant.into());
+                    ev.push(id.clone().into());
+                    let better = exists
+                        .as_mut()
+                        .expect("resume prepares exists")
+                        .query_row(params_from_iter(ev.iter()), |_| Ok(()))
+                        .optional()
+                        .map_err(err)?
+                        .is_some();
+                    decided.insert(root.clone(), better);
+                    better
+                }
+            };
+            if better {
+                // Newest eligible mail of this root is on an earlier page.
+                continue;
+            }
+        }
+        // First page: first eligible mail of a root is its newest by scan order.
+        seen.insert(root.clone());
+        reps.push(ConvRow { id, instant, root });
+        if reps.len() >= size + 1 {
+            break;
+        }
+    }
+    Ok(reps)
+}
+/// One batch query for the whole-root flags, one for the materialized member
+/// counts. Both stay keyed to the exact eligible set the representative scan saw.
+fn conv_aggregate(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    roots: &[String],
+    trashed: i64,
+) -> Result<std::collections::HashMap<String, ConvAgg>> {
+    let mut out: std::collections::HashMap<String, ConvAgg> = std::collections::HashMap::new();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    let mut values = bindings(request, from, before, false);
+    values.extend(roots.iter().cloned().map(Value::from));
+    let mut flags = tx.prepare(&conv_flags_sql(readable_all, roots.len())).map_err(err)?;
+    let mut rows = flags.query(params_from_iter(values.iter())).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let root: String = row.get(0).map_err(err)?;
+        out.insert(
+            root,
+            ConvAgg {
+                is_read: row.get(1).map_err(err)?,
+                starred: row.get(2).map_err(err)?,
+                has_attachments: row.get(3).map_err(err)?,
+                count: 0,
+            },
+        );
+    }
+    let mut counts_values: Vec<Value> = vec![trashed.into()];
+    counts_values.extend(roots.iter().cloned().map(Value::from));
+    let in_list = (0..roots.len())
+        .map(|i| format!("?{}", 2 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut counts = tx
+        .prepare(&format!(
+            "SELECT root,count FROM conversation_counts WHERE trashed=?1 AND root IN ({in_list})"
+        ))
+        .map_err(err)?;
+    let mut crows = counts.query(params_from_iter(counts_values.iter())).map_err(err)?;
+    while let Some(row) = crows.next().map_err(err)? {
+        let root: String = row.get(0).map_err(err)?;
+        let count: i64 = row.get(1).map_err(err)?;
+        out.entry(root).or_insert(ConvAgg {
+            is_read: 1,
+            starred: 0,
+            has_attachments: 0,
+            count: 0,
+        }).count = count;
+    }
+    Ok(out)
+}
+/// Exact count of distinct eligible conversation roots. Used only for small
+/// libraries where the scan is instant, and by the background warmer for big ones.
+fn compute_conv_total(
+    db: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+) -> Result<u64> {
+    let where_sql = conv_where(readable_all);
+    let values = bindings(request, from, before, false);
+    db.query_row(
+        &format!(
+            "SELECT COUNT(DISTINCT cm.root) FROM search_documents d \
+             JOIN message_listing listing ON listing.id=d.mail_id \
+             JOIN conversation_members cm ON cm.mail_id=d.mail_id \
+             WHERE {where_sql} AND {CONV_COUNT_EXISTS}"
+        ),
+        params_from_iter(values.iter()),
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n as u64)
+    .map_err(err)
+}
+/// The unbounded "all conversations" scope maps exactly onto the materialized
+/// `conversation_counts`, so its total is a single indexed aggregate.
+fn default_conversation_scope(
+    q: &Query,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+) -> bool {
+    readable_all
+        && from.is_none()
+        && before.is_none()
+        && q.account_id.is_empty()
+        && q.folder.is_empty()
+        && q.remote_folder.is_empty()
+        && q.tag.is_empty()
+        && !q.unread_only
+        && !q.starred_only
+        && !q.attachments_only
+        && !q.exclude_sent
+        && q.search.trim().is_empty()
+        && (q.view == "all" || q.view == "trash")
 }
 
 impl Store {
@@ -438,6 +693,163 @@ impl Store {
                 Some(mail)
             }else{None};
             Ok(Neighbor{mail,revision})
+        })
+    }
+    /// Revision-scoped conversation total. Never runs a `COUNT(*)` over the
+    /// expanded unit set on the list path:
+    /// - a cache hit returns the exact count;
+    /// - the unbounded "all conversations" scope reads the materialized
+    ///   `conversation_counts` (one indexed aggregate, ~ms even on 330k mail);
+    /// - small libraries compute the exact distinct-root count inline (instant);
+    /// - otherwise a background thread warms the cache and the caller is told the
+    ///   total is still pending instead of being handed a wrong or blocking number.
+    fn conv_total(
+        &self,
+        tx: &Connection,
+        request: &PageRequest,
+        from: Option<f64>,
+        before: Option<f64>,
+        readable_all: bool,
+        revision: i64,
+        fingerprint: &str,
+    ) -> Result<Option<u64>> {
+        if let Some((cached_revision, scope, total)) =
+            self.conv_total_cache.lock().map_err(err)?.as_ref()
+        {
+            if *cached_revision == revision && scope.as_str() == fingerprint {
+                return Ok(Some(*total));
+            }
+        }
+        let store_total = |total: u64, cache: &std::sync::Mutex<Option<(i64, String, u64)>>| {
+            if let Ok(mut slot) = cache.lock() {
+                *slot = Some((revision, fingerprint.to_string(), total));
+            }
+            total
+        };
+        if default_conversation_scope(&request.query, from, before, readable_all) {
+            let trashed = if request.query.view == "trash" { 1 } else { 0 };
+            let total: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM conversation_counts WHERE trashed=?1",
+                    [trashed],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            return Ok(Some(store_total(
+                total.max(0) as u64,
+                &self.conv_total_cache,
+            )));
+        }
+        // Small libraries: the distinct-root count is cheap enough to keep the
+        // total exact synchronously, which also keeps the test fixtures faithful.
+        let docs: i64 = tx
+            .query_row("SELECT COUNT(*) FROM search_documents", [], |r| r.get(0))
+            .map_err(err)?;
+        if docs <= 20_000 {
+            let total = compute_conv_total(tx, request, from, before, readable_all)?;
+            return Ok(Some(store_total(total, &self.conv_total_cache)));
+        }
+        // Big filtered library: warm in the background, report "pending" now.
+        {
+            let mut inflight = self.conv_total_inflight.lock().map_err(err)?;
+            let already = inflight
+                .as_ref()
+                .is_some_and(|(r, s)| *r == revision && s == fingerprint);
+            if !already {
+                *inflight = Some((revision, fingerprint.to_string()));
+                let store = self.clone();
+                let req = request.clone();
+                let scope = fingerprint.to_string();
+                std::thread::spawn(move || {
+                    if let Ok(db) = store.db() {
+                        if let Ok(total) =
+                            compute_conv_total(&db, &req, from, before, readable_all)
+                        {
+                            if let Ok(mut slot) = store.conv_total_cache.lock() {
+                                *slot = Some((revision, scope, total));
+                            }
+                        }
+                    }
+                    if let Ok(mut inflight) = store.conv_total_inflight.lock() {
+                        *inflight = None;
+                    }
+                });
+            }
+        }
+        Ok(None)
+    }
+    /// Index-driven first/continuation page for conversations with no search term.
+    #[allow(clippy::too_many_arguments)]
+    fn mail_page_conversations_fast(
+        &self,
+        tx: &Connection,
+        request: &PageRequest,
+        from: Option<f64>,
+        before: Option<f64>,
+        readable_all: bool,
+        cursor: Option<&Cursor>,
+        size: usize,
+        revision: i64,
+        fingerprint: &str,
+        reset: bool,
+    ) -> Result<Page> {
+        let total = self.conv_total(tx, request, from, before, readable_all, revision, fingerprint)?;
+        let mut reps = conv_fast_reps(tx, request, from, before, readable_all, cursor, size)?;
+        let more = reps.len() > size;
+        if more {
+            reps.truncate(size);
+        }
+        let roots: Vec<String> = reps.iter().map(|r| r.root.clone()).collect();
+        let trashed = if request.query.view == "trash" { 1 } else { 0 };
+        let mut aggs = conv_aggregate(tx, request, from, before, readable_all, &roots, trashed)?;
+        let mut messages = Vec::with_capacity(reps.len());
+        let mut last: Option<Cursor> = None;
+        for rep in &reps {
+            let data: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM message_listing WHERE id=?1",
+                    [&rep.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            let Some(data) = data else { continue };
+            let mut mail: Mail = serde_json::from_str(&data).map_err(err)?;
+            if let Some(agg) = aggs.remove(&rep.root) {
+                mail.is_read = agg.is_read != 0;
+                mail.starred = agg.starred != 0;
+                mail.has_attachments = agg.has_attachments != 0;
+                mail.conversation_count = agg.count.max(0) as usize;
+            }
+            mail.conversation_id = rep.root.clone();
+            last = Some(Cursor {
+                version: 1,
+                revision,
+                scope: fingerprint.to_string(),
+                instant: rep.instant,
+                id: mail.id.clone(),
+            });
+            messages.push(mail);
+        }
+        let next_cursor = if more {
+            last.map(|c| {
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default())
+            })
+        } else {
+            None
+        };
+        let matched = total.unwrap_or(0);
+        let snapshot = self.snapshot_metadata(tx, messages, matched, false)?;
+        Ok(Page {
+            snapshot,
+            next_cursor,
+            revision,
+            reset,
+            total_pending: total.is_none(),
+            body_coverage: Coverage {
+                known: 0,
+                unknown: 0,
+            },
         })
     }
     pub fn mail_page(&self, request: &PageRequest) -> Result<Page> {
@@ -495,6 +907,20 @@ impl Store {
             );
             let cte = units_ex(request, true, readable_all);
             let size = request.query.limit.clamp(1, 200) as usize;
+            if !searching && request.query.list_mode == ListMode::Conversations {
+                return self.mail_page_conversations_fast(
+                    &tx,
+                    request,
+                    from,
+                    before,
+                    readable_all,
+                    cursor,
+                    size,
+                    revision,
+                    &fingerprint,
+                    reset,
+                );
+            }
             let mut page_values = bindings(request, from, before, true);
             page_values.extend([
                 (cursor.is_some() as i64).into(),
@@ -631,6 +1057,7 @@ impl Store {
                 next_cursor,
                 revision,
                 reset,
+                total_pending: false,
                 body_coverage,
             })
         })
@@ -1246,6 +1673,147 @@ mod tests {
         );
     }
     #[test]
+    fn conversation_fast_path_orders_cross_folder_ties_and_null_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        let mut b = a.clone();
+        b.id = "fictional-second".into();
+        b.email = "second@example.com".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        for acc in [&a, &b] {
+            store
+                .save_remote_folders(&acc.id, &[folder(acc, "INBOX"), folder(acc, "Archive")])
+                .unwrap();
+        }
+        // One thread split across INBOX (older root) and Archive (newer reply).
+        let thread_first = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Split thread\r\nMessage-ID: <split-root@example.com>\r\nDate: Thu, 1 Oct 2026 08:00:00 +0800\r\n\r\nRoot";
+        let thread_reply = b"From: alice@example.com\r\nTo: test@example.com\r\nSubject: Re: Split thread\r\nMessage-ID: <split-reply@example.com>\r\nIn-Reply-To: <split-root@example.com>\r\nReferences: <split-root@example.com>\r\nDate: Thu, 1 Oct 2026 09:00:00 +0800\r\n\r\nReply";
+        store.ingest(&a, "INBOX", "1:1", thread_first, false).unwrap();
+        store.ingest(&a, "Archive", "1:2", thread_reply, false).unwrap();
+        // Fillers across two accounts sharing the folder name INBOX.
+        for i in 0..300 {
+            let bytes = String::from_utf8(raw())
+                .unwrap()
+                .replace("Project invoice", &format!("Fictional filler {i}"))
+                .into_bytes();
+            let acc = if i % 2 == 0 { &b } else { &a };
+            store
+                .ingest(acc, "INBOX", &format!("{}:{i}", acc.id.len()), &bytes, false)
+                .unwrap();
+        }
+        let db = store.db().unwrap();
+        // 30 exact ties and one NULL date exercise the ordering edge cases.
+        db.execute_batch(
+            "UPDATE search_documents SET instant=2460100.5
+                 WHERE rowid IN (SELECT rowid FROM search_documents ORDER BY rowid LIMIT 30);
+             UPDATE search_documents SET instant=NULL
+                 WHERE mail_id=(SELECT mail_id FROM search_documents ORDER BY rowid DESC LIMIT 1);",
+        )
+        .unwrap();
+        materialize_graph(&db).unwrap();
+        let expected: Vec<String> = independent_ids(
+            &db,
+            "WITH eligible AS (
+                 SELECT listing.id,d.instant,cm.root FROM search_documents d
+                 JOIN message_listing listing ON listing.id=d.mail_id
+                 JOIN conversation_members cm ON cm.mail_id=d.mail_id
+                 WHERE d.trashed=0),
+             ranked AS (SELECT id,instant,root,
+                 ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible)
+             SELECT r.id FROM ranked r JOIN conversation_counts c ON c.root=r.root AND c.trashed=0
+             WHERE n=1 ORDER BY r.instant DESC,r.id ASC",
+        );
+        assert!(expected.len() > 200, "fixture too small: {}", expected.len());
+        let mut r = request(ListMode::Conversations, 37);
+        r.query.view = "all".into();
+        let first = store.mail_page(&r).unwrap();
+        assert!(!first.total_pending, "all-conversations total is materialized");
+        assert_eq!(first.snapshot.matched, expected.len() as u64);
+        let actual: Vec<String> = all(&store, r).into_iter().map(|m| m.id).collect();
+        assert_eq!(actual, expected, "fast path must match the legacy projection");
+        // The cross-folder thread appears once, represented by its newest mail.
+        let reply_id: String = db
+            .query_row(
+                "SELECT id FROM message_listing WHERE json_extract(data,'$.messageId')='<split-reply@example.com>'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(actual.contains(&reply_id));
+        let mut roots = HashSet::new();
+        for mail in all(&store, request(ListMode::Conversations, 37)) {
+            assert!(roots.insert(mail.conversation_id.clone()), "root appeared twice");
+        }
+    }
+    #[test]
+    fn conversation_cursor_pages_every_root_once_without_repeats() {
+        let (_dir, store) = seed(900);
+        let db = store.db().unwrap();
+        materialize_graph(&db).unwrap();
+        let expected: Vec<String> = independent_ids(
+            &db,
+            "WITH eligible AS (
+                 SELECT listing.id,d.instant,cm.root FROM search_documents d
+                 JOIN message_listing listing ON listing.id=d.mail_id
+                 JOIN conversation_members cm ON cm.mail_id=d.mail_id
+                 WHERE d.trashed=0),
+             ranked AS (SELECT id,instant,root,
+                 ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible)
+             SELECT r.id FROM ranked r JOIN conversation_counts c ON c.root=r.root AND c.trashed=0
+             WHERE n=1 ORDER BY r.instant DESC,r.id ASC",
+        );
+        let mut r = request(ListMode::Conversations, 11);
+        r.query.view = "all".into();
+        let mut seen_roots = HashSet::new();
+        let mut ids = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = store.mail_page(&r).unwrap();
+            pages += 1;
+            for mail in &page.snapshot.messages {
+                assert!(
+                    seen_roots.insert(mail.conversation_id.clone()),
+                    "conversation root {} repeated on page {}",
+                    mail.conversation_id,
+                    pages
+                );
+                ids.push(mail.id.clone());
+            }
+            match page.next_cursor {
+                Some(cursor) => r.cursor = cursor,
+                None => break,
+            }
+        }
+        assert!(pages > 10, "expected deep pagination, got {pages} pages");
+        assert_eq!(ids, expected, "deep cursor pagination must not miss or repeat");
+    }
+    #[test]
+    fn quarantine_change_bumps_revision_and_resets_conversation_cursor() {
+        let (_dir, store) = seed(200);
+        let mut r = request(ListMode::Conversations, 40);
+        r.query.view = "all".into();
+        let first = store.mail_page(&r).unwrap();
+        assert!(!first.total_pending);
+        let before_revision = first.revision;
+        let before_total = first.snapshot.matched;
+        r.cursor = first.next_cursor.clone().unwrap_or_default();
+        let a = account();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO folder_health VALUES(?1,'INBOX','fid','isolation','now','{}')",
+                [&a.id],
+            )
+            .unwrap();
+        let after = store.mail_page(&r).unwrap();
+        assert!(after.revision > before_revision, "revision must advance");
+        assert!(after.reset, "a cursor from before quarantine must reset");
+        assert!(after.snapshot.matched <= before_total);
+    }
+    #[test]
     #[ignore = "manual real-library measurement; ANSER_BENCH_DIR points at a .backup copy"]
     fn bench_real_store_scale() {
         let root = std::path::PathBuf::from(
@@ -1335,6 +1903,75 @@ mod tests {
                 started.elapsed().as_micros()
             );
             tx.commit().unwrap();
+        }
+    }
+    /// Index-driven conversation paging benchmark on the real library copy.
+    /// Prints first page, page 2, deep pages, plus the Messages-mode baseline so a
+    /// regression there is visible in the same run.
+    #[test]
+    #[ignore = "manual real-library paging benchmark; ANSER_BENCH_DIR points at a copy"]
+    fn bench_real_conversations_paged() {
+        let root = std::path::PathBuf::from(
+            std::env::var("ANSER_BENCH_DIR").expect("需要 ANSER_BENCH_DIR"),
+        );
+        let store = Store::new(root).expect("打开库");
+        if let Ok(db) = store.db() {
+            if graph_revision(&db).unwrap_or(0) != projection_revision(&db).unwrap_or(-1) {
+                let _ = materialize_graph(&db);
+            }
+        }
+        // Conversations: first / second / deep pages.
+        let mut r = request(ListMode::Conversations, 200);
+        r.query.view = "all".into();
+        let started = std::time::Instant::now();
+        let first = store.mail_page(&r).unwrap();
+        println!(
+            "bench conv page1={}ms returned={} matched={} pending={}",
+            started.elapsed().as_millis(),
+            first.snapshot.messages.len(),
+            first.snapshot.matched,
+            first.total_pending,
+        );
+        let mut cursor = first.next_cursor.clone();
+        let mut page_no = 1;
+        while let Some(c) = cursor {
+            r.cursor = c;
+            let started = std::time::Instant::now();
+            let page = store.mail_page(&r).unwrap();
+            page_no += 1;
+            if page_no == 2 || page_no % 5 == 0 {
+                println!(
+                    "bench conv page{page_no}={}ms returned={}",
+                    started.elapsed().as_millis(),
+                    page.snapshot.messages.len()
+                );
+            }
+            cursor = page.next_cursor.clone();
+            if page_no >= 20 {
+                break;
+            }
+        }
+        // Messages mode stays on the legacy path; confirm it did not regress.
+        for mode in [ListMode::Messages] {
+            let mut m = request(mode, 200);
+            m.query.view = "all".into();
+            let started = std::time::Instant::now();
+            let page = store.mail_page(&m).unwrap();
+            println!(
+                "bench {mode:?} page1={}ms matched={}",
+                started.elapsed().as_millis(),
+                page.snapshot.matched
+            );
+            if let Some(c) = page.next_cursor {
+                m.cursor = c;
+                let started = std::time::Instant::now();
+                let p2 = store.mail_page(&m).unwrap();
+                println!(
+                    "bench {mode:?} page2={}ms matched={}",
+                    started.elapsed().as_millis(),
+                    p2.snapshot.matched
+                );
+            }
         }
     }
     #[test]

@@ -26,6 +26,9 @@ pub struct Store {
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
     counters_cache: Arc<Mutex<Option<(i64, CachedCounts)>>>,
     pub(crate) coverage_cache: Arc<Mutex<Option<(String, i64, crate::paging::Coverage)>>>,
+    /// Revision-scoped conversation total and its background warmer marker.
+    pub(crate) conv_total_cache: Arc<Mutex<Option<(i64, String, u64)>>>,
+    pub(crate) conv_total_inflight: Arc<Mutex<Option<(i64, String)>>>,
 }
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -36,6 +39,8 @@ impl Store {
             conversation_cache: Arc::new(Mutex::new(None)),
             counters_cache: Arc::new(Mutex::new(None)),
             coverage_cache: Arc::new(Mutex::new(None)),
+            conv_total_cache: Arc::new(Mutex::new(None)),
+            conv_total_inflight: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，

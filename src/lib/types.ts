@@ -229,6 +229,7 @@ export interface MailPage extends Snapshot {
   nextCursor: string | null;
   revision: number;
   reset: boolean;
+  totalPending?: boolean;
   bodyCoverage: { known: number; unknown: number };
 }
 export interface MailNeighbor {
