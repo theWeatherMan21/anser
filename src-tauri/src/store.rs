@@ -1610,7 +1610,11 @@ impl Store {
                 counts.account_starred_unread,
             )
         } else {
-            let mut stats=db.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN saved_locally=1 THEN size ELSE 0 END),0),COALESCE(SUM(saved_locally),0) FROM search_documents",[],|r|Ok(Stats{total:r.get(0)?,saved:r.get(2)?,unread:0,bytes:r.get(1)?,index_bytes:0})).map_err(err)?;
+            // 只从 search_summary(saved_locally,trashed,is_read,size) 这个覆盖索引
+            // 里算：三列都在索引里，不用回表。以前不带 INDEXED BY 时 SQLite 走
+            // 全表扫描，冷启动要读完整份 search_documents（实测 4.1 秒），而侧栏
+            // 统计在首屏返回路径上，用户干等的就是这 4 秒。
+            let mut stats=db.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN saved_locally=1 THEN size ELSE 0 END),0),COALESCE(SUM(saved_locally),0) FROM search_documents INDEXED BY search_summary",[],|r|Ok(Stats{total:r.get(0)?,saved:r.get(2)?,unread:0,bytes:r.get(1)?,index_bytes:0})).map_err(err)?;
             // 谓词要跟着实际查询里的别名走：下面几条 SQL 用的是 d
             // （search_documents）和 listing 两种，统一用 d 的列名。
             let non_unread = crate::search::non_unread_mail_predicate("listing");
@@ -1623,10 +1627,14 @@ impl Store {
                     row.get(0)
                 })
                 .unwrap_or(false);
+            // 顺序必须由未读驱动：不加 INDEXED BY/CROSS JOIN 时 SQLite 会拿
+            // sources 的 active 索引当驱动表，对 35 万行逐行回查 search_documents，
+            // 冷缓存 5.5 秒。强制先扫 search_summary（未读只有 1,400 行）再回表，
+            // 结果集完全一样。
             let unread_from = if quarantined {
-                "search_documents d JOIN readable_listing listing ON listing.id=d.mail_id"
+                "search_documents d INDEXED BY search_summary CROSS JOIN readable_listing listing ON listing.id=d.mail_id"
             } else {
-                "search_documents d JOIN message_listing listing ON listing.id=d.mail_id"
+                "search_documents d INDEXED BY search_summary CROSS JOIN message_listing listing ON listing.id=d.mail_id"
             };
             stats.unread = db
                 .query_row(
@@ -1650,9 +1658,9 @@ impl Store {
                     // 的视图，SQLite 展开后逐行跑子查询，实测 5.5 秒；换 sources
                     // 直连 + 从未读出发只要 0.5 秒。folder_health 真有数据时在
                     // 下面 Rust 里按 (account,folder) 过滤，一个 HashSet 的事。
-                    "SELECT s.account_id,s.folder,s.mail_id FROM search_documents d
-                    JOIN message_listing listing ON listing.id=d.mail_id
-                    JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+                    "SELECT s.account_id,s.folder,s.mail_id FROM search_documents d INDEXED BY search_summary
+                    CROSS JOIN message_listing listing ON listing.id=d.mail_id
+                    CROSS JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
                     WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
                 ))
                 .map_err(err)?;
@@ -1738,8 +1746,11 @@ impl Store {
                 .collect::<Vec<_>>();
             let mut starred = db
                     .prepare(&format!(
-                        "SELECT d.account_id,COUNT(*) FROM search_documents d
-                    JOIN readable_listing listing ON listing.id=d.mail_id
+                        // 同上：从 search_summary 的未读条目出发，readable_listing
+                        // 的隔离判定只对这几百行展开。不加的话 SQLite 扫全表并对
+                        // 26 万行逐行跑视图里的两个子查询，实测 5.3 秒。
+                        "SELECT d.account_id,COUNT(*) FROM search_documents d INDEXED BY search_summary
+                    CROSS JOIN readable_listing listing ON listing.id=d.mail_id
                     WHERE d.is_read=0 AND d.starred=1 AND d.trashed=0 AND NOT ({non_unread}) GROUP BY d.account_id",
                     ))
                     .map_err(err)?;

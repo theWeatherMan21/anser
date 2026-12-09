@@ -267,7 +267,7 @@ export async function runFolderSwitchProbe(
       });
     }
     // 让 R22 取样跑满 2.5 秒再开下一封，避免两封的帧序列串在一起。
-    await wait(2700);
+    await wait(6500);
   }
   const clear = document.querySelector<HTMLInputElement>(".search-box input");
   if (clear) setInputValue(clear, "");

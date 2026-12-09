@@ -26,6 +26,13 @@ const scrollRef = createRef<HTMLDivElement>();
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  // jsdom 没有 scrollIntoView；组件在正文加载后会调用它做瞬时对齐。
+  // 补一个空实现，让断言落在滚动更新的结果上，而不是环境缺 API。
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    value: () => {},
+    writable: true,
+    configurable: true,
+  });
   selected = {
     mail: { ...makeDemo().messages[0], conversationCount: 41 },
     html: "",
@@ -158,6 +165,140 @@ it("keeps the selected header in view as a 41-message conversation loads, then r
   expect(
     scrollRef.current?.contains(host.querySelector(".conversation-reply")),
   ).toBe(false);
+});
+
+it("长对话线程未返回前不揭盖，返回后仍锚住最新那封", async () => {
+  // R22：单封主干正文本身就能让高度稳定 150ms。旧实现只按高度判稳，
+  // 线程还没回来就揭盖，随后整段被替换（高度 21,865→851、滚动 0→253→0）。
+  let deliver!: (list: Mail[]) => void;
+  backend.call.mockImplementation((command: string, args: { id: string }) => {
+    if (command === "mail_conversation")
+      return new Promise<Mail[]>((resolve) => {
+        deliver = resolve;
+      });
+    if (command === "mail_detail")
+      return Promise.resolve({
+        ...selected,
+        mail: { ...selected.mail, id: args.id },
+      });
+    return Promise.resolve([]);
+  });
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={selected}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  Object.defineProperties(scrollRef.current!, {
+    scrollHeight: { value: 60000 },
+    clientHeight: { value: 500 },
+  });
+  await resize();
+  // 超过 150ms 的稳定窗口，线程依旧没回来：必须还藏着。
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  expect(host.querySelector(".conversation-scroll")!.className).toContain(
+    "locating",
+  );
+  selectedOffset = 40000;
+  await act(async () =>
+    deliver([
+      ...Array.from({ length: 40 }, (_, i) => ({
+        ...selected.mail,
+        id: `older-${i}`,
+      })),
+      selected.mail,
+    ]),
+  );
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(41);
+  await resize();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  // 揭盖后必须已经锚在最新那封上：内容再撑高时由滚动校正跟随，
+  // 而不是先展示一个错位位置再被拉过去（帧序列里看 a 是否保持在 0 附近）。
+  const revealed = host.querySelector(".conversation-scroll")!;
+  expect(revealed.className).not.toContain("locating");
+});
+
+it("内容一直在变时，3 秒兜底也先贴底再揭盖（R22）", async () => {
+  // 正文一直撑高时 150ms 稳定定时器永远续不上，3 秒兜底是唯一出口。
+  // 旧实现只把盖子摘掉：露出时最新那封还在视口外（实测偏差 644px），
+  // 之后才被校正——用户看到的就是一次错位展示。
+  backend.call.mockImplementation((command: string) =>
+    command === "mail_conversation"
+      ? new Promise<Mail[]>(() => {})
+      : Promise.resolve({ ...selected }),
+  );
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={selected}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  Object.defineProperties(scrollRef.current!, {
+    scrollHeight: { value: 60000, configurable: true },
+    clientHeight: { value: 500, configurable: true },
+  });
+  await resize();
+  for (let i = 0; i < 20; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    await resize();
+  }
+  // 2 秒时还在藏：线程没回来，兜底也没到点。
+  expect(host.querySelector(".conversation-scroll")!.className).toContain(
+    "locating",
+  );
+  for (let i = 0; i < 12; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    await resize();
+  }
+  const shell = host.querySelector(".conversation-scroll")!;
+  expect(shell.className).not.toContain("locating");
+  // 揭盖时视口落在最新那封的头部（mock 里 newest.top = offset - scrollTop，
+  // 对齐即 scrollTop === offset），而不是停在内容顶端。
+  expect(scrollRef.current?.scrollTop).toBe(24);
+  // 揭盖后仍锚住最新那封：正文继续撑高，滚动同步跟上。
+  selectedOffset = 30500;
+  await resize();
+  expect(scrollRef.current?.scrollTop).toBe(30500);
 });
 
 it("shows the delegating sender only when the message carries one", async () => {

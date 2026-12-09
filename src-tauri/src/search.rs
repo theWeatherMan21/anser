@@ -93,20 +93,32 @@ pub fn phrase(input: &str) -> Option<String> {
         .then(|| format!("\"{}\"", input.replace('"', "\"\"")))
 }
 
+/// 逐行子串判定，与 `instr(lower(x),lower(term))>0` 严格等价：
+/// - 含 ASCII 字母且不含 `%`/`_`：用 LIKE。SQLite 的 LIKE 只折叠 ASCII 大小写，
+///   和 lower() 口径一致，但不给每行正文做一次 lower() 分配；
+/// - 含 ASCII 字母但也含 `%`/`_`：仍走 lower+instr，免得把用户打的字符当通配符；
+/// - 不含 ASCII 字母（中文、数字、符号）：大小写折叠不可能改变结果，直接 instr。
+fn substring_match(haystack: &str) -> String {
+    format!(
+        "(CASE WHEN ?2 GLOB '*[A-Za-z]*' AND NOT (?2 GLOB '*[%_]*') THEN {haystack} LIKE '%'||?2||'%' WHEN ?2 GLOB '*[A-Za-z]*' THEN instr(lower({haystack}),lower(?2)) ELSE instr({haystack},?2) END)>0"
+    )
+}
+
 pub fn predicate(indexed: bool) -> String {
     // 字段选择与大小写口径的内联表达式，两分支必须逐字相同。
     let haystack = "CASE ?8 WHEN 'subject' THEN subject WHEN 'sender' THEN sender WHEN 'recipients' THEN recipients WHEN 'body' THEN body ELSE all_text END";
+    let matched = substring_match(haystack);
     if indexed {
         // 先 JOIN FTS 命中的 rowid 再逐行 lower/instr：反过来写（WHERE instr(...)
         // AND rowid IN (MATCH...)）时 SQLite 会拿 conversation_members 全表驱动、
         // 对 33 万行 search_documents 各做一次行查再算 lower(body)，实测
-        // 冷缓存「Nor」6.7 秒、应用日志 8.7–14.3 秒。instr 仍逐行做最终判定，
-        // 语义与不走索引时完全一致；FTS 折叠只用于收窄候选，不外扩结果。
+        // 冷缓存「Nor」6.7 秒、应用日志 8.7–14.3 秒。子串判定仍逐行做最终
+        // 过滤，语义与不走索引时完全一致；FTS 折叠只用于收窄候选，不外扩结果。
         // FTS 在 NUL 处截断：这类派生文本单独并回候选集，绝不为建索引改写 MIME。
-        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents JOIN (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand ON cand.rid=search_documents.rowid WHERE instr(lower({haystack}),lower(?2))>0))")
+        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents JOIN (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand ON cand.rid=search_documents.rowid WHERE {matched}))")
     } else {
         // 短查询（<3 字符）与 NUL 输入保持原来的逐行扫描判定。
-        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents WHERE instr(lower({haystack}),lower(?2))>0 AND ?10=''))")
+        format!("(?2='' OR listing.id IN (SELECT mail_id FROM search_documents WHERE {matched} AND ?10=''))")
     }
 }
 
@@ -329,6 +341,57 @@ mod tests {
             }
         }
         integrity(&db);
+    }
+    /// 真实库副本上的 1–2 字符差集与耗时。只读打开，绝不写库。
+    /// 用法：ANSER_SHORT_DB=<mail.sqlite3> cargo test --lib short_search_diff_real_db -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn short_search_diff_real_db() {
+        use std::collections::HashSet;
+        let path = std::env::var("ANSER_SHORT_DB").expect("需要 ANSER_SHORT_DB 指向库副本");
+        let db = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        db.execute_batch(
+            "PRAGMA cache_size=-1048576; PRAGMA mmap_size=2147483648; PRAGMA temp_store=2;",
+        )
+        .unwrap();
+        let legacy = "instr(lower(all_text),lower(?1))>0";
+        // production 里这个表达式用 ?2；这里只绑一个参数，编号换成 ?1。
+        let modern = substring_match("all_text").replace("?2", "?1");
+        let terms = std::env::var("ANSER_SHORT_TERMS").unwrap_or_else(|_| {
+            "a,z,1,5,@,船,费,no,nt,..,--,预算,订舱".to_string()
+        });
+        let collect = |expr: &str, term: &str| -> (HashSet<String>, std::time::Duration) {
+            let started = std::time::Instant::now();
+            let mut st = db
+                .prepare(&format!("SELECT mail_id FROM search_documents WHERE {expr}"))
+                .unwrap();
+            let rows = st
+                .query_map([term], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<HashSet<_>>();
+            (rows, started.elapsed())
+        };
+        for term in terms.split(',') {
+            let (old, old_t) = collect(legacy, term);
+            let (new, new_t) = collect(&modern, term);
+            println!(
+                "SHORT {:?} same={} old={} new={} old_t={:?} new_t={:?} only_old={} only_new={}",
+                term,
+                old == new,
+                old.len(),
+                new.len(),
+                old_t,
+                new_t,
+                old.difference(&new).count(),
+                new.difference(&old).count()
+            );
+            assert_eq!(old, new, "term={term:?}");
+        }
     }
     #[test]
     fn unknown_body_and_quarantined_sources_do_not_gain_visibility_from_fts() {
