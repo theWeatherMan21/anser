@@ -1,4 +1,14 @@
-# 开发计划与继续检查点（更新：2026-12-08）
+# 开发计划与继续检查点（更新：2026-12-09）
+
+## 已交付 · 长对话滚动、短词检索与侧栏统计（2026-12-09，已装机 0.1.55）
+
+- **R22 长对话跳动（`b595e1f`）**。根因不是「揭盖时机」本身：`conversation-reader.tsx` 四处把 Radix ScrollArea 的外层 Root 当滚动节点，而真正滚动的是 Viewport（`scrollRef`），Root 的 `scrollTop` 恒 0，锚点校正全是空写，正文一撑高视图就漂。修正为滚动一律走 Viewport；揭盖必须等 `mail_conversation` 回来（`threadLoaded`）；3 秒兜底先 `scrollTop=scrollHeight` 再揭；揭盖后保持 anchoring。证据：`~/.hermes/cache/scratch/anser-r22/probe-fix7.log`（same=0、root.scrollTop=0、viewport.scrollTop=7925）与 `probe-fix8.log`（t=4555 揭盖，top=7922=h 8776−ch 854）。单测：新增 2 条（去掉守卫/兜底对齐即红），`conversation-reader*.test.tsx` 8/0，原本在 HEAD 红的「scrollTop 期望 24 实得 0」转绿；`tsc -b` 干净。
+- **<3 字符检索（`b595e1f`）**。`search.rs` 的短词判定从「整段 lower()+instr」改成三档等价表达式（ASCII 字母用 LIKE、含 %/_ 仍 lower+instr、无 ASCII 字母直接 instr）。真库副本 14 词差集全部 0；SQL 级 a 5.08→0.335 s、no 0.377→0.154 s、船 0.311→0.210 s。端到端 1 字符仍慢（船 24.7 s 首次 / 0.68–3.2 s 后续；z 7.8–19.8 s），瓶颈已移到按对话归组取页，未在本轮改。
+- **冷启动侧栏统计（`b595e1f`）**。未读总数 / 文件夹未读 / 星标未读三处固定从 `search_summary` 覆盖索引起步（原为全表扫描或由 sources 35 万行驱动）：4.79 s→0.12–0.15 s、5.47 s→0.04–0.05 s、5.27 s→0.21 s。同一副本同一条启动路径：首个 `snapshot` 4,154→2,523 ms，热态 351/662/296/452/230/232→371/462/264/148 ms；开库建表 1,844→625 ms。
+- **验证口径**。`cargo test --lib` 基线（HEAD）555 passed / 13 failed，改动后 555 / 13，失败项逐条同名、新增 0；`npx vitest run` 全量 690 passed / 9 failed（均在超时的 App.test.tsx，单跑基线同为 7 failed/96 passed，改动前后同名）；`pnpm check:ui`、`pnpm check:i18n`、`npx tsc -b` 通过。
+- **装机**。备份 `~/.hermes/backups/anser-20261209-111512`；`pnpm tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'` 出包 37.80 MiB；`ditto` 替换后 `codesign --verify --deep --strict` 通过，二进制 `12-09 11:13:06`、39,566,384 B；隐藏冒烟 `ONSCREEN=0`、进程存活（装前确认未在运行）。release 二进制内 `PROBE_SLOW_THREAD` / `ANSER_UI_PROBE` 命中 0，`INDEXED BY search_summary` 命中 3。
+- **未验证 / 缺口**。隐藏窗口里 WKWebView 不给邮件 iframe 排版，选中正文约 2.5 s 后塌成 0 高（22,345→8,776），像素级「有没有闪」无法无头取证，需要爹地在可见窗口打开 36 轮对话确认；1 字符端到端延迟仍高（归组路径未改）；push、云端构建、发布未做。
+
 
 依据 PRD 第 5、8、9 节、实施记录和当前代码核查。当前仍为 Alpha；功能代码已存在与真实场景验收通过分别记录。早期回归使用临时存储/演示数据；2026-10-05 用户授权后增加当前腾讯企业邮箱与 QQ 邮箱互发测试，未向其他地址发送，未删除真实邮件。
 
