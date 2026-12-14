@@ -33,6 +33,22 @@ pub struct Store {
     pub(crate) folder_candidates_cache:
         Arc<Mutex<Option<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
 }
+
+/// server-total 键的两种形态：
+/// 新（12-14 起）：`server-total:<account_id>:<folder>`——多账号同名文件夹
+/// 不再互相覆盖（知澜 910：两账号各 1 条同名 INBOX，旧键实测 2 / 1）。
+/// 旧（历史单账号格式）：`server-total:<folder>`——读侧兼容，写入侧逐夹退役。
+/// 前提：账号 ID 不含冒号（现实里是邮箱/UUID）。
+fn parse_server_total_key(key: &str) -> (Option<String>, String) {
+    let rest = &key["server-total:".len()..];
+    match rest.split_once(':') {
+        Some((account, folder)) if !account.is_empty() && !folder.is_empty() => {
+            (Some(account.to_string()), folder.to_string())
+        }
+        _ => (None, rest.to_string()),
+    }
+}
+
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(err)?;
@@ -476,6 +492,13 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn clear_setting(&self, key: &str) -> Result<()> {
+        let db = self.db()?;
+        db.execute("DELETE FROM preferences WHERE key = ?1", params![key])
+            .map_err(err)?;
+        Ok(())
+    }
+
     pub fn edit_account_preferences(&self, account: &Account) -> Result<()> {
         account.validate()?;
         let mut db = self.db()?;
@@ -884,22 +907,21 @@ impl Store {
             }
         }
         let db = self.db()?;
-        // 进度条两侧必须同一口径：服务器侧的文件夹集合以 server-total:* 键为准
-        // （整箱扫描时逐文件夹写入），本地只数这些文件夹里的来源。
+        // 进度条两侧必须同一口径：服务器侧以 server-total:* 键为准（整箱扫描时
+        // 逐「账号×文件夹」写入），本地只数落在同一批「账号×文件夹」里的来源。
         // 本地「已发送」（发送后落在本地 folder=Sent，服务器侧已发送往往叫
         // Sent Messages 之类）不再算进「已收」，但邮件列表照常显示。
-        let folders: Vec<String> = {
+        let pairs: Vec<(Option<String>, String)> = {
             let mut st = db
-                .prepare("SELECT substr(key, 14) FROM preferences WHERE key LIKE 'server-total:%'")
+                .prepare("SELECT key FROM preferences WHERE key LIKE 'server-total:%'")
                 .map_err(err)?;
-            let rows = st
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(err)?;
-            rows.filter_map(|r| r.ok()).filter(|f| !f.is_empty()).collect()
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+            rows.filter_map(|r| r.ok())
+                .map(|k| parse_server_total_key(&k))
+                .filter(|(_, f)| !f.is_empty())
+                .collect()
         };
-        // 'server-total:' 前缀 13 字符，substr(key, 14) 取到的就是文件夹名本身。
-        debug_assert_eq!("server-total:".len(), 13);
-        let raw: i64 = if folders.is_empty() {
+        let raw: i64 = if pairs.is_empty() {
             // 首次启动还没跑过整箱扫描时没有任何 server-total 记录；
             // 退回全量本地计数，避免进度条两边一起归零。
             db.query_row(
@@ -909,12 +931,25 @@ impl Store {
             )
             .map_err(err)?
         } else {
+            // 账号×文件夹聚合：新键限定 (account_id, folder)，旧键（无账号段）
+            // 保持历史语义——该文件夹名下的所有账号都算。
+            let mut conds: Vec<String> = Vec::with_capacity(pairs.len());
+            let mut args: Vec<String> = Vec::with_capacity(pairs.len() * 2);
+            for (acc, folder) in &pairs {
+                if let Some(a) = acc {
+                    conds.push("(account_id = ? AND folder = ?)".to_string());
+                    args.push(a.clone());
+                } else {
+                    conds.push("folder = ?".to_string());
+                }
+                args.push(folder.clone());
+            }
             let sql = format!(
-                "SELECT count(*) FROM sources WHERE active=1 AND folder IN ({})",
-                vec!["?"; folders.len()].join(",")
+                "SELECT count(*) FROM sources WHERE active=1 AND ({})",
+                conds.join(" OR ")
             );
             let mut st = db.prepare(&sql).map_err(err)?;
-            st.query_row(rusqlite::params_from_iter(folders.iter()), |row| {
+            st.query_row(rusqlite::params_from_iter(args.iter()), |row| {
                 row.get::<_, i64>(0)
             })
             .map_err(err)?
@@ -2467,5 +2502,83 @@ mod progress_count_tests {
         reset_count_cache();
         // Reports 已停用：服务器侧若它还挂着总数也不该靠本地凑数。
         assert_eq!(store.count_local_mail().unwrap(), 4);
+    }
+
+    /// 知澜 910 夹具：两账号各 1 条同名 INBOX。旧键互相覆盖得 2 / 1；
+    /// 新键（账号×文件夹）两侧都应是 2。
+    #[test]
+    fn multi_account_same_name_folders_counted_per_account() {
+        let root = temp_root("multi-account");
+        let store = Store::new(root).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        store.set_setting("server-total:b@y:INBOX", "1").unwrap();
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 2);
+        assert_eq!(store.server_mail_total_all().unwrap(), 2);
+    }
+
+    /// 账号×文件夹限定：a1 服务器有夹 X、a2 的 X 是本地独有 → 只算 a1 的。
+    #[test]
+    fn per_account_scoping_excludes_other_accounts_local_only_folder() {
+        let root = temp_root("acct-scope");
+        let store = Store::new(root).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a1','INBOX','1','m1'),('a1','X','1','m2'),('a2','X','1','m3')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a1:INBOX", "1").unwrap();
+        store.set_setting("server-total:a1:X", "1").unwrap();
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 2);
+    }
+
+    /// 旧格式键（无账号段）保持历史语义：该夹名下所有账号都算。
+    #[test]
+    fn legacy_key_counts_folder_across_accounts() {
+        let root = temp_root("legacy");
+        let store = Store::new(root).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a1','INBOX','1','m1'),('a2','INBOX','1','m2')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:INBOX", "1").unwrap();
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 2);
+    }
+
+    /// 键解析：新三段、旧两段、夹名含冒号。
+    #[test]
+    fn parse_server_total_key_shapes() {
+        assert_eq!(
+            parse_server_total_key("server-total:a@x:INBOX"),
+            (Some("a@x".into()), "INBOX".into())
+        );
+        assert_eq!(
+            parse_server_total_key("server-total:a@x:Work/Sent:2024"),
+            (Some("a@x".into()), "Work/Sent:2024".into())
+        );
+        assert_eq!(
+            parse_server_total_key("server-total:INBOX"),
+            (None, "INBOX".into())
+        );
     }
 }

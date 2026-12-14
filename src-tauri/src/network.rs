@@ -1283,9 +1283,13 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             // 所有文件夹加起来，而不是只算「本轮扫到哪儿」。以前只累加本轮，
             // 一轮没跑完时「服务器」是残缺的，本地却是全库，两边对不上。
             let _ = store.set_setting(
-                &format!("server-total:{}", folder),
+                // 12-14 起键带账号维度：多账号同名文件夹不再互相覆盖。
+                &format!("server-total:{}:{}", a.id, folder),
                 &(ids.len() as u32).to_string(),
             );
+            // 旧格式键（无账号段）在同名新键写入时退役，避免两代键对同一夹重复求和；
+            // 还没扫到的文件夹旧键暂时保留，扫到即替换。
+            let _ = store.clear_setting(&format!("server-total:{}", folder));
             if only.is_none() && server_mail_total > 0 {
                 // Publish the running total: the sidebar can show a whole
                 // mailbox number minutes after startup, not 50 minutes later.
