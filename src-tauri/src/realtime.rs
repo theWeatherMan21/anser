@@ -212,6 +212,12 @@ fn spawn_worker(
             let ready = || {
                 connected.set(true);
                 let _ = store.log(&format!("{email} 实时收取已连接（IMAP IDLE）"));
+                // 知澜 924：连接挂上只说明监听在线，还不能证明能收信。
+                // 若侧栏还挂着断线告警，先改成「连接已恢复，正在补查」；
+                // 补查成功由 sync_scope 收尾清掉，再失败被新错误覆盖。
+                if let Err(error) = store.mark_reconnect_pending(&current) {
+                    let _ = store.log(&format!("{email} 重连提示更新失败：{error}"));
+                }
             };
             let result = auth::credentials(&current).and_then(|secret| {
                 network::watch_imap(

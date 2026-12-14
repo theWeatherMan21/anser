@@ -148,17 +148,38 @@ impl Store {
             .map(|n| n.max(0) as u32)
             .map_err(err)?;
         let has_legacy = pairs.iter().any(|(a, _)| a.is_none());
-        let covered: std::collections::HashSet<&str> = pairs
+        // 知澜 924：判据细化到「启用账号 × 其可选远端文件夹」全覆盖——
+        // 两账号都刷了收件箱、归档夹还挂着旧统计时（4/3），不得标完整。
+        // 归属不明的旧键一律待更新；某账号还没列出任何可选文件夹也算未知。
+        let mut expected: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut st2 = tx
+            .prepare(
+                "SELECT rf.account_id, rf.name FROM remote_folders rf
+                 JOIN accounts a ON a.id = rf.account_id
+                 WHERE json_extract(a.data,'$.enabled') != 0
+                   AND json_extract(rf.data,'$.selectable') != 0",
+            )
+            .map_err(err)?;
+        let frows = st2
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        for row in frows {
+            let (acc, folder) = row.map_err(err)?;
+            expected.insert((acc, folder));
+        }
+        drop(st2);
+        let covered_pairs: std::collections::HashSet<(String, String)> = pairs
             .iter()
-            .filter_map(|(a, _)| a.as_deref())
+            .filter_map(|(a, f)| a.as_ref().map(|a| (a.clone(), f.clone())))
             .collect();
-        let complete = match accounts.len() {
-            // 账号表空且无键：冷启动，没有可统计的全量 → 不完整。
-            0 => !pairs.is_empty(),
-            // 单账号：旧键（无账号段）归属唯一账号，算已覆盖。
-            1 => covered.contains(accounts[0].as_str()) || has_legacy,
-            _ => accounts.iter().all(|a| covered.contains(a.as_str())),
-        };
+        // 账号表空且无键：冷启动，没有可统计的全量 → 不完整。
+        let complete = !accounts.is_empty()
+            && !has_legacy
+            && !expected.is_empty()
+            && expected.is_subset(&covered_pairs);
         Ok(SyncTotals {
             server_total: server_total.min(u32::MAX as u64) as u32,
             local_count,
@@ -663,6 +684,35 @@ impl Store {
         tx.commit().map_err(err)?;
         Ok(enabled)
     }
+    /// 实时连接挂上时的侧栏提示（知澜 924）：连接已恢复但还没证明能收信，
+    /// 显示「连接已恢复，正在补查」；补查成功由 sync_scope 的正常收尾清掉，
+    /// 补查再失败则被新错误覆盖。告警干净（error 为空）时不打扰。
+    pub fn mark_reconnect_pending(&self, account: &Account) -> Result<()> {
+        const RECONNECT_PENDING: &str = "连接已恢复，正在补查";
+        let db = self.db()?;
+        let data: Option<String> = db
+            .query_row(
+                "SELECT data FROM accounts WHERE id=?1",
+                [&account.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if let Some(data) = data {
+            let mut current: Account = serde_json::from_str(&data).map_err(err)?;
+            if current.error.is_none() || current.error.as_deref() == Some(RECONNECT_PENDING) {
+                return Ok(());
+            }
+            current.error = Some(RECONNECT_PENDING.to_string());
+            db.execute(
+                "UPDATE accounts SET data=?2 WHERE id=?1",
+                params![account.id, serde_json::to_string(&current).map_err(err)?],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
     // A completed sync may have begun before local preferences were edited.
     pub fn save_sync_status(&self, account: &Account) -> Result<()> {
         let mut db = self.db()?;
@@ -2517,24 +2567,43 @@ mod progress_count_tests {
         store
             .db()
             .unwrap()
-            .execute("INSERT INTO accounts(id,data) VALUES(?1,'{}')", params![id])
+            .execute(
+                "INSERT INTO accounts(id,data) VALUES(?1,'{\"enabled\":true}')",
+                params![id],
+            )
             .unwrap();
     }
 
-    /// 知澜 912 指定用例：完整写入路径 A 先刷新、B 延迟、B 恢复。
-    /// 升级过渡里 B 没键的那段时间必须判「待更新」，不能亮 1/1 冒充全量。
+    /// 知澜 912/924 指定用例：完整写入路径 A 先刷新、B 延迟、B 恢复、
+    /// 再补齐归档夹覆盖。任何一步没扫齐都判「待更新」。
     #[test]
     fn upgrade_transition_pending_until_second_account_refreshes() {
         let root = temp_root("transition");
         let store = Store::new(root).unwrap();
         add_account(&store, "a@x");
         add_account(&store, "b@y");
+        for (acc, folder) in [
+            ("a@x", "INBOX"),
+            ("a@x", "Archive"),
+            ("b@y", "INBOX"),
+            ("b@y", "Archive"),
+        ] {
+            store
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO remote_folders(account_id,name,data) VALUES(?1,?2,'{\"selectable\":true}')",
+                    params![acc, folder],
+                )
+                .unwrap();
+        }
         store
             .db()
             .unwrap()
             .execute(
                 "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
-                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2')",
+                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2'),
+                 ('a@x','Archive','1','m3'),('b@y','Archive','1','m4')",
                 [],
             )
             .unwrap();
@@ -2548,16 +2617,157 @@ mod progress_count_tests {
         assert!(!t.complete, "B 未刷新时不得声称统计完整");
         assert_eq!(t.server_total, 1);
         assert_eq!(t.local_count, 1);
-        // B 恢复（延迟后完成刷新）：两侧归一，统计完整。
+        // B 恢复（延迟后完成刷新）：收件箱归一，但归档夹还没扫 → 仍待更新。
         store.set_setting("server-total:b@y:INBOX", "1").unwrap();
         let t = store.sync_progress_totals().unwrap();
-        assert!(t.complete);
+        assert!(!t.complete, "归档夹未采样时不得声称统计完整");
         assert_eq!(t.server_total, 2);
         assert_eq!(t.local_count, 2);
-        // B 失败后旧键残留的场景不在新路径里——新键一旦写入就不回退旧键。
+        // 归档夹也扫齐（旧键此时已由各自扫描退役）：4/4 才算完整。
+        store.set_setting("server-total:a@x:Archive", "1").unwrap();
+        store.set_setting("server-total:b@y:Archive", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete);
+        assert_eq!(t.server_total, 4);
+        assert_eq!(t.local_count, 4);
+    }
+
+    /// 知澜 924 夹具：两账号都刷了收件箱，归档夹还留着旧统计 → 4/3 不得标完整。
+    #[test]
+    fn archive_folder_left_on_legacy_stats_stays_pending() {
+        let root = temp_root("archive-legacy");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        add_account(&store, "b@y");
+        for (acc, folder) in [
+            ("a@x", "INBOX"),
+            ("a@x", "Archive"),
+            ("b@y", "INBOX"),
+            ("b@y", "Archive"),
+        ] {
+            store
+                .db()
+                .unwrap()
+                .execute(
+                    "INSERT INTO remote_folders(account_id,name,data) VALUES(?1,?2,'{\"selectable\":true}')",
+                    params![acc, folder],
+                )
+                .unwrap();
+        }
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2'),
+                 ('a@x','Archive','1','m3'),('b@y','Archive','1','m4')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        store.set_setting("server-total:b@y:INBOX", "1").unwrap();
+        // 归档夹还是升级前的单一旧键（归属不明）。
+        store.set_setting("server-total:Archive", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(!t.complete, "4/3 不得标完整");
+        assert_eq!(t.server_total, 3);
+        assert_eq!(t.local_count, 4);
+        // 归档夹各自扫齐并退役旧键 → 4/4 完整。
+        store.set_setting("server-total:a@x:Archive", "1").unwrap();
+        store.set_setting("server-total:b@y:Archive", "1").unwrap();
+        store.clear_setting("server-total:Archive").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete);
+        assert_eq!(t.server_total, 4);
+        assert_eq!(t.local_count, 4);
+    }
+
+    /// 侧栏断线提示（知澜 924）：重连 → 「连接已恢复，正在补查」；
+    /// 补查成功清掉；重连后再失败被新错误覆盖；告警干净时不打扰。
+    #[test]
+    fn reconnect_pending_text_replaces_connection_lost_then_resolves() {
+        let root = temp_root("reconnect");
+        let store = Store::new(root).unwrap();
+        let json = serde_json::json!({
+            "id": "a1", "name": "A", "email": "a@x", "provider": "imap",
+            "protocol": "imap", "incomingHost": "h", "incomingPort": 993,
+            "incomingTls": "tls", "smtpHost": "s", "smtpPort": 465,
+            "smtpTls": "tls", "username": "u", "smtpUsername": "u",
+            "auth": "password", "enabled": true,
+            "error": "Connection Lost"
+        });
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO accounts(id,data) VALUES('a1',?1)",
+                params![json.to_string()],
+            )
+            .unwrap();
+        let account: Account = serde_json::from_value(json).unwrap();
+        // 重连：Connection Lost → 连接已恢复，正在补查。
+        store.mark_reconnect_pending(&account).unwrap();
+        let data: String = store
+            .db()
+            .unwrap()
+            .query_row("SELECT data FROM accounts WHERE id='a1'", [], |r| r.get(0))
+            .unwrap();
+        let current: Account = serde_json::from_str(&data).unwrap();
+        assert_eq!(current.error.as_deref(), Some("连接已恢复，正在补查"));
+        // 幂等：重复重连不重复写。
+        store.mark_reconnect_pending(&account).unwrap();
+        // 补查成功 → sync_scope 收尾清掉（这里直接模拟清空）。
+        let cleared = serde_json::to_string(&Account {
+            error: None,
+            ..serde_json::from_str::<Account>(&data).unwrap()
+        })
+        .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute("UPDATE accounts SET data=?1 WHERE id='a1'", params![cleared])
+            .unwrap();
+        // 干净状态下再重连：不打扰。
+        store.mark_reconnect_pending(&account).unwrap();
+        let data: String = store
+            .db()
+            .unwrap()
+            .query_row("SELECT data FROM accounts WHERE id='a1'", [], |r| r.get(0))
+            .unwrap();
+        let current: Account = serde_json::from_str(&data).unwrap();
+        assert!(current.error.is_none(), "干净状态重连不得凭空造告警");
+        // 重连后再失败：新错误覆盖「正在补查」。
+        let failed = serde_json::to_string(&Account {
+            error: Some("连接已恢复，正在补查".into()),
+            ..serde_json::from_str::<Account>(&data).unwrap()
+        })
+        .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute("UPDATE accounts SET data=?1 WHERE id='a1'", params![failed])
+            .unwrap();
+        let refailed = serde_json::to_string(&Account {
+            error: Some("Connection Lost".into()),
+            ..serde_json::from_str::<Account>(&failed).unwrap()
+        })
+        .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute("UPDATE accounts SET data=?1 WHERE id='a1'", params![refailed])
+            .unwrap();
+        let data: String = store
+            .db()
+            .unwrap()
+            .query_row("SELECT data FROM accounts WHERE id='a1'", [], |r| r.get(0))
+            .unwrap();
+        let current: Account = serde_json::from_str(&data).unwrap();
+        assert_eq!(current.error.as_deref(), Some("Connection Lost"));
     }
 
     /// 旧夹名自身带冒号：账号表里没有 "a" 这个账号 → 整段当旧键夹名。
+    /// 知澜 924：归属不明的旧键一律「统计待更新」，不再因单账号视为已覆盖。
     #[test]
     fn colon_in_legacy_folder_name_not_misparsed() {
         let root = temp_root("colon-folder");
@@ -2575,7 +2785,10 @@ mod progress_count_tests {
         // 旧键夹名 "Work:Sent"——首段 "Work" 不是账号 → 不得误判成新键。
         store.set_setting("server-total:Work:Sent", "1").unwrap();
         let t = store.sync_progress_totals().unwrap();
-        assert!(t.complete, "单账号+旧键归属唯一账号");
+        assert!(
+            !t.complete,
+            "归属不明的旧键只能当待更新，不得冒充完整统计"
+        );
         assert_eq!(t.server_total, 1);
         assert_eq!(t.local_count, 1);
     }
