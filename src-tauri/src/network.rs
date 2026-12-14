@@ -1084,8 +1084,67 @@ pub(crate) fn sync_imap_scope<T: std::io::Read + Write>(
     updated: &impl Fn(),
     only: Option<&str>,
 ) -> Result<u32> {
-    sync_imap_scope_controlled(store, a, session, updated, only, None)
+    sync_with_same_round_reconnect(store, a, session, updated, only, None, || {
+        Err("夹具未提供重连闭包".into())
+    })
 }
+/// 同轮有限重连：传输中断后不再弃轮，重建会话并重扫全部文件夹补齐断点——
+/// 已收文件夹按 sources 幂等跳过，不会重复下载；重连前清游标，保证断点
+/// 文件夹一定在重扫范围内；额度（3 次）用尽必须显式报「本轮收取未完成」，
+/// 绝不静默当成功。全量 sweep（sync_inner）与夹具实测共用此入口。
+pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    control: Option<&Arc<ConnectionControl>>,
+    mut reconnect: impl FnMut() -> Result<imap::Session<T>>,
+) -> Result<u32> {
+    const SAME_ROUND_RECONNECTS: usize = 3;
+    let mut reconnects = 0usize;
+    let cursor_key = format!("sync-cursor:{}", a.id);
+    loop {
+        let attempt = sync_imap_scope_controlled(store, a, session, updated, only, control);
+        match attempt {
+            Err(reason)
+                if is_transport_failure(&reason)
+                    && reconnects < SAME_ROUND_RECONNECTS
+                    && !sync_cancelled()
+                    && !account_stopped(store, a) =>
+            {
+                reconnects += 1;
+                // 清游标：重连轮从清单头整轮重扫，断点文件夹一定在内。
+                let _ = store.set_setting(&cursor_key, "");
+                store.log(&format!(
+                    "{} 传输中断（{reason}）；同轮有限重连 {reconnects}/{SAME_ROUND_RECONNECTS}，重连后重扫全部文件夹补齐断点",
+                    a.email
+                ))?;
+                match reconnect() {
+                    Ok(fresh) => {
+                        *session = fresh;
+                        continue;
+                    }
+                    Err(e) => {
+                        store.log(&format!("{} 同轮重连失败：{e}", a.email))?;
+                        return Err(format!(
+                            "{} 本轮收取未完成：同轮重连失败（{e}）；已收邮件已保留，缺项待下一轮补齐",
+                            a.email
+                        ));
+                    }
+                }
+            }
+            Err(reason) if is_transport_failure(&reason) => {
+                return Err(format!(
+                    "{} 本轮收取未完成：同轮重连额度用尽（{SAME_ROUND_RECONNECTS} 次后仍中断：{reason}）；已收邮件已保留，缺项待下一轮补齐",
+                    a.email
+                ));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     store: &Store,
     a: &Account,
@@ -1224,6 +1283,12 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 {
                     return Err(UNVERIFIED_EMPTY_SELECTION.into());
                 }
+                // 空夹也要留痕：没有这行，服务端本来就空的文件夹（如草稿箱、
+                // Notes）在一轮里零日志，对账时无法证明「扫过」。
+                store.log(&format!(
+                    "{} 文件夹「{folder}」目录为空（EXISTS={exists}，UID SEARCH 0 项），来源对齐为空",
+                    a.email
+                ))?;
                 store.reconcile_folder(&a.id, &folder, &[])?;
                 return store.restore_folder_trust(a, &folder);
             }
@@ -1896,8 +1961,18 @@ fn sync_inner(store: &Store, a: &Account, updated: &impl Fn()) -> Result<u32> {
     if a.protocol == "imap" {
         let control = Arc::new(ConnectionControl::default());
         let mut session = imap_session_using(a, &secret, Some(&control), |stream| stream)?;
-        let result =
-            sync_imap_scope_controlled(store, a, &mut session, updated, None, Some(&control));
+        let mut reconnect = || -> Result<imap::Session<TlsStream<TcpStream>>> {
+            imap_session_using(a, &secret, Some(&control), |stream| stream)
+        };
+        let result = sync_with_same_round_reconnect(
+            store,
+            a,
+            &mut session,
+            updated,
+            None,
+            Some(&control),
+            &mut reconnect,
+        );
         count = finish_readonly_sync(&mut session, &control, result)?;
     } else {
         let folder_gate = crate::sync_control::folder_gate(&store.root, &a.id, "INBOX")?;

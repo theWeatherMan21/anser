@@ -40,6 +40,10 @@ struct FixtureFolder {
     drop_after_body: Option<u32>,
     /// Same as `drop_after_body` but on the header-only fetch path.
     drop_after_header: Option<u32>,
+    /// 断连故障持续存在（每次会话都断）：用于验证同轮重连额度用尽后
+    /// 必须显式报「本轮收取未完成」。默认 false = 故障一次性（断一次后
+    /// 自动清除，模拟服务器恢复，让同轮重连能成功收敛）。
+    persist_fault: bool,
 }
 
 impl FixtureFolder {
@@ -53,6 +57,7 @@ impl FixtureFolder {
             search_empty: false,
             drop_after_body: None,
             drop_after_header: None,
+            persist_fault: false,
         }
     }
 }
@@ -80,10 +85,34 @@ fn parse_set(set: &str) -> Vec<u32> {
 /// Minimal IMAP4rev1 subset used by the receive path. It answers by command
 /// shape instead of a fixed transcript, so the client may issue any valid
 /// order (and retries) without the fixture desynchronizing.
-fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<String>>>) {
-    let Ok((socket, _)) = listener.accept() else {
-        return;
-    };
+fn serve(
+    listener: TcpListener,
+    folders: FolderState,
+    commands: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    // 同轮有限重连（DoD③）：服务器必须能接受重连后的新会话。这里循环
+    // accept 直到测试方给出停止信号；每个会话独立处理，断连故障默认只
+    // 发生一次（触发后自动清除，模拟服务器恢复）。
+    let _ = listener.set_nonblocking(true);
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let _ = socket.set_nonblocking(false);
+                handle_session(socket, folders.clone(), commands.clone());
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<Vec<String>>>) {
     let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
     let mut peer = BufReader::new(socket);
@@ -224,6 +253,17 @@ fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<St
                     out.extend_from_slice(&raw);
                     out.extend_from_slice(b")\r\n");
                     if folder.drop_after_body == Some(uid) {
+                        // 断连故障默认一次性：触发后清除标记，重连会话不再断，
+                        // 同轮有限重连才能走到收敛（persist_fault=true 除外）。
+                        if !folder.persist_fault {
+                            if let Ok(mut guard) = folders.lock() {
+                                if let Some(f) =
+                                    guard.iter_mut().find(|f| f.name == folder.name)
+                                {
+                                    f.drop_after_body = None;
+                                }
+                            }
+                        }
                         // Cut BEFORE the tagged OK: the BODY octets were sent,
                         // but the client never sees the completion for this
                         // UID, and later UIDs are never transmitted. This is
@@ -260,6 +300,16 @@ fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<St
                     out.extend_from_slice(header);
                     out.extend_from_slice(b")\r\n");
                     if folder.drop_after_header == Some(uid) {
+                        // 与 BODY 断连同款的一次性语义：触发后清除标记。
+                        if !folder.persist_fault {
+                            if let Ok(mut guard) = folders.lock() {
+                                if let Some(f) =
+                                    guard.iter_mut().find(|f| f.name == folder.name)
+                                {
+                                    f.drop_after_header = None;
+                                }
+                            }
+                        }
                         // Cut BEFORE the tagged OK: header octets were sent,
                         // tagged response and later UIDs never delivered.
                         let _ = peer.get_mut().write_all(&out);
@@ -335,25 +385,49 @@ fn sync_account(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let commands = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_folders = folders.clone();
     let server_commands = commands.clone();
-    let server = std::thread::spawn(move || serve(listener, server_folders, server_commands));
-    let socket = TcpStream::connect(address).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    socket
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut session = {
-        let mut client = imap::Client::new(socket);
-        // login() consumes the greeting emitted by serve().
-        client
-            .login("fixture", "fixture-only")
-            .map_err(|(error, _)| error)
-            .unwrap()
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        serve(listener, server_folders, server_commands, server_stop)
+    });
+    let connect_session = |attempts: u32| -> crate::models::Result<imap::Session<TcpStream>> {
+        let mut last = String::from("未知错误");
+        for _ in 0..=attempts {
+            match TcpStream::connect(address) {
+                Ok(socket) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut client = imap::Client::new(socket);
+                    // login() consumes the greeting emitted by serve().
+                    return client
+                        .login("fixture", "fixture-only")
+                        .map_err(|(error, _)| error.to_string());
+                }
+                Err(e) => last = e.to_string(),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(last)
     };
-    let result = crate::network::sync_imap_scope(store, account, &mut session, updated, only);
+    let mut session = connect_session(10).unwrap();
+    // 同轮有限重连的夹具入口：断连后经此闭包重建会话（服务器循环 accept）。
+    let mut reconnect = move || connect_session(10);
+    let result = crate::network::sync_with_same_round_reconnect(
+        store,
+        account,
+        &mut session,
+        updated,
+        only,
+        None,
+        &mut reconnect,
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(session);
     let _ = server.join();
     let written = commands.lock().unwrap().clone();
@@ -901,17 +975,16 @@ fn empty_search_with_messages_never_erases_the_folder_sources() {
     );
 }
 
-/// 拉取中途 TCP 断连：真实故障形态是连接层 Connection Lost，不是 tagged NO。
-/// 断连轮次必须错误冒泡、已确认来源保留、不得对账掉旧来源；下一轮重连收敛。
+/// 拉取中途 TCP 断连（真实故障形态是连接层 Connection Lost，不是 tagged NO）：
+/// 同轮有限重连必须在同一轮内恢复——重建会话、补回被切断的邮件、扫完全部
+/// 文件夹并收敛到服务端全集；全程只读。
 #[test]
-fn mid_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
+fn mid_fetch_connection_drop_recovers_within_the_same_round() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().into()).unwrap();
     let account = fixture_account("uid-fixture-drop");
     store.save_account(&account).unwrap();
     // Pre-existing local locations: 7:1 exists on the server, 7:9 does not.
-    // The interrupted round must not reconcile 9 away, because its snapshot
-    // is incomplete (the connection died mid-fetch).
     for remote in ["7:1", "7:9"] {
         store
             .ingest(&account, "INBOX", remote, &raw_for("INBOX", 1), false)
@@ -921,51 +994,35 @@ fn mid_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
     folders.lock().unwrap()[0].drop_after_body = Some(2);
     let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
     assert!(
-        result.is_err(),
-        "中途断连必须报告失败，不得静默宣称本轮完成；result={result:?}"
+        result.is_ok(),
+        "同轮有限重连必须补齐断点并完成本轮，不得弃轮；result={result:?}"
     );
+    let logins = written.iter().filter(|c| c.contains("LOGIN")).count();
     assert!(
-        result.as_ref().unwrap_err().contains("Connection Lost"),
-        "断连错误必须如实命名 Connection Lost；result={result:?}"
+        logins >= 2,
+        "同一轮内必须出现重连建链（LOGIN ≥ 2）证明断点后重建了会话；logins={logins}"
     );
-    assert_read_only(&written, "单封中断轮");
-    let local = local_uids(&store, &account, "INBOX", 7);
-    println!(
-        "[uid-reconcile] mid-drop account={} folder=INBOX local={local:?}",
-        account.id
-    );
-    assert!(local.contains(&1), "已确认来源 1 不得因断连被停用");
-    assert!(
-        local.contains(&9),
-        "中断轮的快照不完整，不得把不在快照里的本地来源 9 对账掉"
-    );
-    // UID 2 的 tagged OK 未发出，客户端如实判它失败——中断轮必须仍缺它，
-    // 否则没有「缺项补齐」可言。UID 3 在断连前已完整收下，允许保留。
-    assert!(
-        !local.contains(&2),
-        "UID 2 的 tagged 响应被切断，中断轮不得虚报已收 2；local={local:?}"
-    );
-
-    // 服务器恢复：不再断连，下一轮重连后收敛到服务端全集。
-    folders.lock().unwrap()[0].drop_after_body = None;
-    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
-    assert!(result.is_ok(), "恢复轮应正常收敛；result={result:?}");
-    assert_read_only(&written, "单封恢复轮");
+    assert_read_only(&written, "单封断连同轮重连");
     let folder = folders.lock().unwrap()[0].clone();
     let local = local_uids(&store, &account, "INBOX", 7);
-    assert_folder_matches(&account, &folder, &local, "mid-drop-retry");
+    println!(
+        "[uid-reconcile] mid-drop-same-round account={} folder=INBOX local={local:?}",
+        account.id
+    );
+    // 一轮之内收敛到服务端全集：被切断的 UID 2 补回，全集与服务器相等。
+    assert_folder_matches(&account, &folder, &local, "mid-drop-same-round");
+    assert!(local.contains(&1), "已确认来源 1 不得因断连被停用");
 }
 
-/// 头模式（save_locally=false）拉取中途 TCP 断连：批量邮件头路径的同一故障形态。
-/// 中断轮 Err 冒泡、旧来源保留、无写命令、被切断 UID 不虚报；恢复轮补齐并收敛。
+/// 头模式（save_locally=false）拉取中途 TCP 断连：批量邮件头路径的同一故障
+/// 形态，同轮有限重连同样必须一轮收敛。
 #[test]
-fn mid_header_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
+fn mid_header_fetch_connection_drop_recovers_within_the_same_round() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().into()).unwrap();
     let mut account = fixture_account("uid-fixture-drop-hdr");
     account.save_locally = false;
     store.save_account(&account).unwrap();
-    // 7:1 服务器上有；7:9 没有——中断轮快照不完整，不得把 9 对账掉。
     for remote in ["7:1", "7:9"] {
         store
             .ingest(&account, "INBOX", remote, &raw_for("INBOX", 1), false)
@@ -975,37 +1032,81 @@ fn mid_header_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
     folders.lock().unwrap()[0].drop_after_header = Some(2);
     let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
     assert!(
-        result.is_err(),
-        "中途断连必须报告失败，不得静默宣称本轮完成；result={result:?}"
+        result.is_ok(),
+        "头路径同轮有限重连必须补齐断点并完成本轮；result={result:?}"
+    );
+    let logins = written.iter().filter(|c| c.contains("LOGIN")).count();
+    assert!(
+        logins >= 2,
+        "同一轮内必须出现重连建链（LOGIN ≥ 2）；logins={logins}"
+    );
+    assert_read_only(&written, "头路径断连同轮重连");
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "mid-drop-hdr-same-round");
+}
+
+/// 断连故障持续存在（persist_fault）：同轮重连额度（3 次）用尽后必须显式
+/// 报「本轮收取未完成」，已确认来源保留、被切断的邮件不虚报、全程只读。
+#[test]
+fn exhausted_same_round_reconnect_reports_incomplete() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-drop-storm");
+    store.save_account(&account).unwrap();
+    for remote in ["7:1", "7:9"] {
+        store
+            .ingest(&account, "INBOX", remote, &raw_for("INBOX", 1), false)
+            .unwrap();
+    }
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    {
+        let mut guard = folders.lock().unwrap();
+        guard[0].drop_after_body = Some(2);
+        guard[0].persist_fault = true;
+    }
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    let err = result
+        .as_ref()
+        .expect_err("持续断连时不得静默宣称本轮完成");
+    assert!(
+        err.contains("本轮收取未完成"),
+        "重连额度用尽必须明确报未完成；err={err}"
     );
     assert!(
-        result.as_ref().unwrap_err().contains("Connection Lost"),
-        "断连错误必须如实命名 Connection Lost；result={result:?}"
+        err.contains("同轮重连额度用尽"),
+        "未完成报告必须说明额度用尽；err={err}"
     );
-    assert_read_only(&written, "头路径中断轮");
+    let logins = written.iter().filter(|c| c.contains("LOGIN")).count();
+    assert_eq!(
+        logins, 4,
+        "初始会话 + 3 次同轮重连，第 4 次尝试失败后报未完成；logins={logins}"
+    );
+    assert_read_only(&written, "重连用尽轮");
     let local = local_uids(&store, &account, "INBOX", 7);
     println!(
-        "[uid-reconcile] mid-drop-hdr account={} folder=INBOX local={local:?}",
+        "[uid-reconcile] reconnect-exhausted account={} local={local:?}",
         account.id
     );
     assert!(local.contains(&1), "已确认来源 1 不得因断连被停用");
     assert!(
         local.contains(&9),
-        "中断轮的快照不完整，不得把不在快照里的本地来源 9 对账掉"
+        "中断轮快照不完整，不得把不在快照里的本地来源 9 对账掉"
     );
     assert!(
         !local.contains(&2),
-        "UID 2 的 tagged 响应被切断，中断轮不得虚报已收 2；local={local:?}"
+        "UID 2 的 tagged 响应始终被切断，不得虚报已收 2；local={local:?}"
     );
 
-    // 服务器恢复：不再断连，下一轮重连后收敛到服务端全集。
-    folders.lock().unwrap()[0].drop_after_header = None;
+    // 服务器恢复：故障清除后，下一轮正常收敛到服务端全集。
+    folders.lock().unwrap()[0].persist_fault = false;
+    folders.lock().unwrap()[0].drop_after_body = None;
     let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
     assert!(result.is_ok(), "恢复轮应正常收敛；result={result:?}");
-    assert_read_only(&written, "头路径恢复轮");
+    assert_read_only(&written, "恢复轮");
     let folder = folders.lock().unwrap()[0].clone();
     let local = local_uids(&store, &account, "INBOX", 7);
-    assert_folder_matches(&account, &folder, &local, "mid-drop-hdr-retry");
+    assert_folder_matches(&account, &folder, &local, "reconnect-exhausted-retry");
 }
 
 /// 脱敏协议 trace 的场景验证：流层只留 EOF / I/O 错误 / 本地 Drop；
@@ -1079,7 +1180,11 @@ fn trace_scenario(drop_after_body: Option<u32>) -> (Vec<String>, Vec<crate::imap
     let commands = Arc::new(Mutex::new(Vec::new()));
     let server_folders = folders.clone();
     let server_commands = commands.clone();
-    let server = std::thread::spawn(move || serve(listener, server_folders, server_commands));
+    let trace_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_stop = trace_stop.clone();
+    let server = std::thread::spawn(move || {
+        serve(listener, server_folders, server_commands, server_stop)
+    });
     let socket = TcpStream::connect(address).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1101,6 +1206,7 @@ fn trace_scenario(drop_after_body: Option<u32>) -> (Vec<String>, Vec<crate::imap
     let result = crate::network::sync_imap_scope(&store, &account, &mut session, &|| {}, None);
     drop(session);
     drop(result);
+    trace_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     server.join().ok();
     let events = crate::imap_trace::ring_events();
     let structured = crate::imap_trace::ring_structured();
