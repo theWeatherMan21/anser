@@ -493,6 +493,54 @@ fn item_allowed(item: &str) -> bool {
     item.starts_with("BODY.PEEK[") || ["UID", "FLAGS", "INTERNALDATE", "RFC822.SIZE", "BODYSTRUCTURE"].contains(&item)
 }
 
+/// DoD③ 实测入口：对隔离沙箱库串行跑三轮真实收取（不在常规测试里执行）。
+/// 沙箱由 live3/build_sandbox.py 生成：accounts+sources 副本、规则清空、
+/// 凭据库副本；生产库只读不受影响。断线注入由外层驱动经故障代理完成。
+///
+/// ```text
+/// ANSER_LIVE_STORE=<sandbox-store> cargo test --manifest-path src-tauri/Cargo.toml \
+///   --lib sync_uid_fixture::live_reconnect_three_rounds -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "live run: 需 ANSER_LIVE_STORE 指向沙箱库；由 live3rounds.py 驱动"]
+fn live_reconnect_three_rounds_sandbox() {
+    let root = std::env::var_os("ANSER_LIVE_STORE")
+        .map(std::path::PathBuf::from)
+        .expect("需要 ANSER_LIVE_STORE 指向沙箱库目录");
+    let store = Store::new(root).expect("沙箱库打不开");
+    crate::credentials::initialize(&store.root);
+    let account = store
+        .accounts()
+        .expect("沙箱账号读取失败")
+        .into_iter()
+        .next()
+        .expect("沙箱内无账号");
+    let host = account.incoming_host.clone();
+    let port = account.incoming_port;
+    let trace_dir = std::env::var_os("ANSER_LIVE_TRACE_DIR").map(std::path::PathBuf::from);
+    let rounds: u32 = std::env::var("ANSER_LIVE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    crate::imap_trace::enable();
+    for round in 1..=rounds {
+        if let Some(dir) = &trace_dir {
+            let _ = std::env::set_var(
+                "ANSER_IMAP_TRACE_LOG",
+                dir.join(format!("round{round}-imap-trace.log")),
+            );
+        }
+        crate::imap_trace::clear_ring();
+        let t0 = std::time::Instant::now();
+        let result = crate::network::sync_with_updates(&store, &account, || {});
+        let elapsed = t0.elapsed().as_millis();
+        match result {
+            Ok(count) => println!("LIVE round {round}: host={host}:{port} elapsed_ms={elapsed} new={count} status=ok"),
+            Err(e) => println!("LIVE round {round}: host={host}:{port} elapsed_ms={elapsed} status=err error={e}"),
+        }
+    }
+}
+
 /// 负向用例：证明上面的白名单真的会拦——写动词与裸 BODY[]/RFC822 任何一条
 /// 混进日志都必须红，防止断言本身静默失效。
 #[test]
