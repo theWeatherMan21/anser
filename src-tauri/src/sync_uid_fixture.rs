@@ -408,22 +408,73 @@ fn assert_folder_matches(
     (missing, extra)
 }
 
-/// 两条断连路径共用：一轮的命令日志不得包含任何写命令——收取全程只读。
-/// STORE/EXPUNGE/COPY/MOVE/APPEND/DELETE 覆盖现有协议面；新写命令出现时
-/// 这里先红。
+/// 逐条校验完整命令日志：每条命令的动词都必须落在只读白名单内，白名单外
+/// 的动词（STORE/EXPUNGE/COPY/MOVE/APPEND/CREATE/DELETE/RENAME 等一切写操作）
+/// 一律失败，不再依赖六动词黑名单的枚举式排除；同时断言取信条目全部 PEEK
+/// （裸 BODY[ / RFC822 会隐式置 \Seen），证明收取全程不会把未读改成已读。
 fn assert_read_only(written: &[String], context: &str) {
-    let bad: Vec<&String> = written
-        .iter()
-        .filter(|c| {
-            [" STORE ", "EXPUNGE", "COPY ", " MOVE ", "APPEND ", "DELETE"]
-                .iter()
-                .any(|w| c.contains(w))
-        })
-        .collect();
+    const ALLOWED: &[&str] = &[
+        "LOGIN", "CAPABILITY", "ID", "ENABLE", "NAMESPACE", "LIST", "LSUB",
+        "EXAMINE", "STATUS", "SEARCH", "UID SEARCH", "FETCH", "UID FETCH",
+        "NOOP", "LOGOUT",
+    ];
+    let mut disallowed: Vec<&String> = Vec::new();
+    let mut non_peek_fetch: Vec<&String> = Vec::new();
+    for command in written {
+        let body = command.splitn(2, ' ').nth(1).unwrap_or("").trim();
+        let mut words = body.split(' ');
+        let first = words.next().unwrap_or("").to_uppercase();
+        let verb = if first == "UID" {
+            format!("UID {}", words.next().unwrap_or("").to_uppercase())
+        } else {
+            first
+        };
+        if !ALLOWED.contains(&verb.as_str()) {
+            disallowed.push(command);
+        }
+        let upper = command.to_uppercase();
+        if (upper.contains("BODY[") && !upper.contains("PEEK"))
+            || (upper.contains("RFC822") && !upper.contains("RFC822.SIZE"))
+        {
+            non_peek_fetch.push(command);
+        }
+    }
     assert!(
-        bad.is_empty(),
-        "{context}: 不得对服务器发写命令；commands={bad:?}"
+        disallowed.is_empty() && non_peek_fetch.is_empty(),
+        "{context}: 命令日志必须逐条只读且取信全 PEEK；\
+         白名单外动词={disallowed:?}，会隐式置 \\Seen 的非 PEEK 取正文={non_peek_fetch:?}"
     );
+}
+
+/// 负向用例：证明上面的白名单真的会拦——写动词与裸 BODY[]/RFC822 任何一条
+/// 混进日志都必须红，防止断言本身静默失效。
+#[test]
+fn read_only_whitelist_rejects_write_and_non_peek_commands() {
+    let clean = vec![
+        "a1 LOGIN user pass".to_string(),
+        "a2 EXAMINE \"INBOX\"".to_string(),
+        "a3 UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])".to_string(),
+    ];
+    assert_read_only(&clean, "negative-clean");
+    let must_reject = [
+        "a4 UID STORE 1 +FLAGS (\\Seen)",
+        "a5 UID FETCH 1 (UID BODY[])",
+        "a6 UID FETCH 1 RFC822.TEXT",
+        "a7 EXPUNGE",
+        "a8 UID COPY 1 Archive",
+        "a9 UID MOVE 1 Archive",
+        "a10 APPEND INBOX {3}",
+        "a11 CREATE Junk",
+        "a12 SELECT \"INBOX\"",
+    ];
+    for bad in must_reject {
+        let log = clean.iter().cloned().chain([bad.to_string()]).collect::<Vec<_>>();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_read_only(&log, "negative-bad")
+        }))
+        .is_err();
+        assert!(caught, "白名单必须拦截：{bad}");
+    }
 }
 
 /// 基线：两账号 × 两文件夹，首轮全量后本地活动 UID 集合与服务端逐文件夹全等。
@@ -443,11 +494,7 @@ fn baseline_full_sync_matches_every_folder_uid_set() {
         ]));
         let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
         assert_eq!(result.unwrap(), inbox.len() as u32 + archive.len() as u32);
-        assert!(!written.iter().any(|c| {
-            [" STORE ", "EXPUNGE", "COPY ", " MOVE ", "APPEND "]
-                .iter()
-                .any(|bad| c.contains(bad))
-        }));
+        assert_read_only(&written, "baseline");
         let state = folders.lock().unwrap().clone();
         for folder in &state {
             let local = local_uids(&store, &account, &folder.name, folder.validity);
