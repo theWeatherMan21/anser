@@ -25,7 +25,7 @@
 | 自有仓 | `https://github.com/theWeatherMan21/anser`（fork，origin） |
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
 | 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致；12-07 三批修复未升版本） |
-| 已装 | `/Applications/雁信.app`，可执行文件 `Contents/MacOS/anser` mtime 12-04 15:36:52，签名时间 15:39:13，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**12-07 修复未装机，装机件早于本轮改动** |
+| 已装 | `/Applications/雁信.app`，**12-14 16:11 重新装机**（HEAD `40a12d6`）：Info.plist 0.1.55，二进制 SHA-256 `2fcefbd0…e5ac46`，二进制 mtime Dec 14 16:09:25，`codesign --verify --deep --strict` 通过（ad-hoc）；旧包备份 `~/.hermes/backups/anser-20261214-161127`（SHA-256 `7477b157…2d582`）；装机时 App 未运行，未触碰用户实例。装机证据 `~/.hermes/evidence/anser-r22-install-2026-12-14/README.txt` |
 | 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`：372,316 条活动来源（12-11 12:39 实读；12-11 同步补回 7,470 封，见 R08） |
 | 本地提交 | 12-07 分页 `b098e99`、同步 `69aad2b`、预览 `1dc3d9e`、证据/脚本 `77b0019`；均未 push |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
@@ -57,7 +57,7 @@
 | R19 | 悬浮按钮旁边再加「上一封 / 下一封」，三个都跳到对应邮件头部 | 11-30 18:20 | ✅ | `c0e36b0` |
 | R20 | 修「点上一封有时候会弹回来」 | 12-01 09:26 | ✅ | `2084056` scrollIntoView + readingId 失配兜底 |
 | R21 | 附件默认折叠，点箭头展开 | 11-30 16:43 | ✅ | `ac28c5e` |
-| R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | 🔁 | 12-07 代码审查（未改代码）定位到两处：① `conversation-reader.tsx` 四处把 Radix `[data-slot="scroll-area"]` **Root** 当滚动节点（`.reader-scroll{overflow:hidden}`，真正可滚的是 Viewport），所以 `scrollTop/scrollHeight` 写入全是空操作，`alignNewest` 只能每帧 `scrollIntoView` 重试最多 600 帧；② `jumpTo` 在内容稳定前把 `anchoring` 置 false，`locating` 的正常解锁路径（150ms 稳定计时）走不到，只能等 3 秒兜底。**未盲改**：本卡严格隔离、无法无头运行生产 WKWebView，改 UI 无法验收；jsdom 回归也因此在 HEAD 稳定红 2 项（见体验工作点） |
+| R22 | 修对话首次打开的渲染闪屏 | 11-30 16:43 | 🔁 12-14 三轮隐藏窗口复测全 PASS、已装机待真机目验 | 12-07 代码审查（未改代码）定位到两处：① `conversation-reader.tsx` 四处把 Radix `[data-slot="scroll-area"]` **Root** 当滚动节点（`.reader-scroll{overflow:hidden}`，真正可滚的是 Viewport），所以 `scrollTop/scrollHeight` 写入全是空操作，`alignNewest` 只能每帧 `scrollIntoView` 重试最多 600 帧；② `jumpTo` 在内容稳定前把 `anchoring` 置 false，`locating` 的正常解锁路径（150ms 稳定计时）走不到，只能等 3 秒兜底。**12-14**：`b595e1f` 修复在隐藏 WKWebView 三轮独立实例全 PASS（判据：揭盖后相邻帧 top/锚点偏差变化 ≤64px，三轮揭盖后 top 一帧未动；证据 `~/.hermes/evidence/anser-r22-20261214/`）；16:11 按 `40a12d6` 装机（`~/.hermes/evidence/anser-r22-install-2026-12-14/`）。剩余：真实库最长对话（2,760 封）经 probe 无法固定流程打开，真机目验靠爹地点开 |
 | R23 | 修正文预览乱码 | 12-01 14:13 / 17:43 / **12-02 11:11** | ✅ | 两批：①0.1.54 三处写入口全过 `tidy_preview`（`apply_header_extra`、`!needs_header` 批量分支、header-only ingest），脏预览 0、`preview-sanitized-v7` 置位；②**12-02 另一类乱码**——`�` 满屏，根因是 charset：土耳其/欧洲信是 windows-1254 却按 UTF-8 解、中文正文 512 字节切片切在三字节汉字中间。现在按 Content-Type 的 charset 用 encoding_rs 解码、UTF-8 截断回退到最后一个完整字符、预览含 U+FFFD 一律丢弃；顺带修了「纯英文正文被误判成 base64 后整条丢弃」（判定加「无空格」条件）。实测全库 U+FFFD **0**、MIME 头脏 **0**；各文件夹前 100 行 INBOX 100% / Teemo 100% / Poland 99% / Jevon 97% / SOA 94% / Marketing 93% |
 | R24 | 快捷回复默认「全部回复」 | 11-30 16:21 | ✅ | `8392a9d` |
 | R25 | 快捷回复发信要带签名 | 12-01 15:19 | ⚠️ | 17:42 已改成走 `prepareCompose`；待真机发一封验 |
@@ -69,7 +69,7 @@
 
 ## 3 · 当前真正的缺口（按优先级）
 
-1. **R22 对话打开滚动** — 12-08 已有可用通道：隐藏窗口里的生产 WKWebView（`ANSER_HIDDEN_UI=1`，屏上窗口 0）能按帧采 `scrollTop/scrollHeight/opacity`。三封实测 13–14 帧（16 ms/帧）：两封 `top` 恒 0；一封 21,865 px 的长对话出现 `top 0→253→0`，期间内容高度从 21,865 塌到 851，属可见位移。代码审查同时定位 D6（Root vs Radix Viewport，四处 `scrollTop` 写入空操作）与 D7（`locating` 只能靠 3 秒兜底）；**未盲改**，下一步按这份帧证据改滚动节点与内容塌缩时序。
+1. **R22 对话打开滚动** — 12-14 隐藏窗口三轮复测全 PASS（`b595e1f` 快照、真实库只读副本 + 假 IMAP、AUTODEMO 合成 40 封长对话 36,929px；判据为揭盖后相邻帧 top 与锚点偏差变化 ≤64px，三轮揭盖后 top 一帧未动；证据 `~/.hermes/evidence/anser-r22-20261214/`）。12-14 16:11 已按 `40a12d6` 装机（证据 `~/.hermes/evidence/anser-r22-install-2026-12-14/`）。**剩余：真机目验**——复测用的是合成 40 封，真实库最长对话（2,760 封，Teemo 夹）无法经 probe 固定流程打开，真库长对话验证依赖爹地点开目验。
 2. **真实服务端对账与预览补全** — 需要 Keychain 凭据登录 IMAP，会与用户 App 争用同账号连接；合成夹具已绿（同步 7/0、预览 6/0），但服务端 UID 集合与真实补全未验证。
 3. **R27/R23 真机验收** — 预览管道与字符集修复已有合成证据和只读库证据；打开文件夹后列表是否即时出现可读正文、真实服务端退避到期重取，仍需真机。
 4. **R26 文件夹拖动** — 真机复测；pointer 事件在 WebView 里是否被滚动容器吞掉，要用真实点击验证。
