@@ -1279,11 +1279,19 @@ async fn sync_progress(state: tauri::State<'_, AppState>) -> Result<network::Syn
 }
 fn sync_progress_inner(store: &crate::store::Store) -> network::SyncProgress {
     let mut progress = network::sync_progress();
-    // 总数是整库口径：本地 = 所有启用来源的行数（以前漏了 active=1，
-    // 把停用的也算进去，才会出现 30 万对 12 万）；服务器 = 本轮各文件夹
-    // UID 数之和。两者同源同轮，差值才是「还差多少没到」。
-    progress.all_local_total = store.count_local_mail().unwrap_or(0);
-    progress.all_server_total = store.server_mail_total_all().unwrap_or(0);
+    // 知澜 912：两边必须来自同一读快照，且要判断统计是否完整——
+    // 有账号还没刷新（没写 server-total 键）时部分合计不能当全量。
+    match store.sync_progress_totals() {
+        Ok(totals) => {
+            progress.all_local_total = totals.local_count;
+            progress.all_server_total = totals.server_total;
+            progress.totals_pending = !totals.complete;
+        }
+        Err(_) => {
+            // 读快照失败：保守按「待更新」处理，别把旧值当全量亮着。
+            progress.totals_pending = true;
+        }
+    }
     progress
 }
 

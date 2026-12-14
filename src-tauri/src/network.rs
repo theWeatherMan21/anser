@@ -6730,6 +6730,9 @@ pub struct SyncProgress {
     pub all_server_total: u32,
     pub all_local_total: u32,
     pub local_total: u32,
+    /// 知澜 912：有账号还没有任何服务器总量记录（未刷新/失败待恢复）时，
+    /// 部分合计不能当全量——前端显示「统计待更新」而不是两个数。
+    pub totals_pending: bool,
 }
 
 static SYNC_PROGRESS: std::sync::Mutex<Option<SyncProgress>> = std::sync::Mutex::new(None);
@@ -6750,6 +6753,7 @@ pub fn sync_progress() -> SyncProgress {
             local_total: 0,
             all_server_total: 0,
             all_local_total: 0,
+            totals_pending: false,
         });
     progress
 }
@@ -6773,6 +6777,7 @@ fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
             local_total: previous.as_ref().map_or(0, |p| p.local_total),
             all_server_total: previous.as_ref().map_or(0, |p| p.all_server_total),
             all_local_total: previous.as_ref().map_or(0, |p| p.all_local_total),
+            totals_pending: previous.as_ref().map_or(false, |p| p.totals_pending),
         });
     }
 }

@@ -416,6 +416,7 @@ export default function App({
       local_total: number;
       all_server_total: number;
       all_local_total: number;
+      totals_pending: boolean;
     }>({
       active: false,
       folder: "",
@@ -426,6 +427,7 @@ export default function App({
       local_total: 0,
       all_server_total: 0,
       all_local_total: 0,
+      totals_pending: false,
     }),
     [syncVisible, setSyncVisible] = useState(false),
     [loading, setLoading] = useState(true),
@@ -1028,6 +1030,7 @@ export default function App({
         local_total: number;
         all_server_total: number;
         all_local_total: number;
+        totals_pending: boolean;
       }>("sync_progress")
         .then((next) => {
           if (!live) return;
@@ -1041,7 +1044,8 @@ export default function App({
             prev.server_total === next.server_total &&
             prev.local_total === next.local_total &&
             prev.all_server_total === next.all_server_total &&
-            prev.all_local_total === next.all_local_total
+            prev.all_local_total === next.all_local_total &&
+            prev.totals_pending === next.totals_pending
               ? prev
               : next,
           );
@@ -3130,21 +3134,30 @@ export default function App({
                     {syncProgress.server_total > 0 && (
                       <div
                         className="sync-overlay-totals"
-                        title={t("app.syncTotals", {
-                          value0: syncProgress.all_local_total.toLocaleString(),
-                          value1:
-                            syncProgress.all_server_total.toLocaleString(),
-                        })}
+                        title={
+                          syncProgress.totals_pending
+                            ? t("app.syncTotalsPending")
+                            : t("app.syncTotals", {
+                                value0:
+                                  syncProgress.all_local_total.toLocaleString(),
+                                value1:
+                                  syncProgress.all_server_total.toLocaleString(),
+                              })
+                        }
                       >
                         {/* 数字是整库口径：本地已有 / 服务器总量，差值就是还差
-                            多少没到。当前在收哪个文件夹写在上面那行标题里。 */}
-                        {syncProgress.all_server_total > 0 &&
-                          t("app.syncTotals", {
-                            value0:
-                              syncProgress.all_local_total.toLocaleString(),
-                            value1:
-                              syncProgress.all_server_total.toLocaleString(),
-                          })}
+                            多少没到。当前在收哪个文件夹写在上面那行标题里。
+                            知澜 912：有账号还没刷新时部分合计不能当全量，
+                            显示「统计待更新」而不是两个数。 */}
+                        {syncProgress.totals_pending
+                          ? t("app.syncTotalsPending")
+                          : syncProgress.all_server_total > 0 &&
+                            t("app.syncTotals", {
+                              value0:
+                                syncProgress.all_local_total.toLocaleString(),
+                              value1:
+                                syncProgress.all_server_total.toLocaleString(),
+                            })}
                       </div>
                     )}
                   </div>

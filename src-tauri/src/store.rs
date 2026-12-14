@@ -37,19 +37,135 @@ pub struct Store {
 /// server-total 键的两种形态：
 /// 新（12-14 起）：`server-total:<account_id>:<folder>`——多账号同名文件夹
 /// 不再互相覆盖（知澜 910：两账号各 1 条同名 INBOX，旧键实测 2 / 1）。
-/// 旧（历史单账号格式）：`server-total:<folder>`——读侧兼容，写入侧逐夹退役。
-/// 前提：账号 ID 不含冒号（现实里是邮箱/UUID）。
-fn parse_server_total_key(key: &str) -> (Option<String>, String) {
+/// 旧（历史单账号格式）：`server-total:<folder>`——读侧回退。
+/// 歧义判定（知澜 912）：只有首段命中**真实存在的账号 ID** 才当新键；
+/// 否则一律当旧键、整段都是文件夹名——旧夹名自身带冒号（如 "a:b"）
+/// 不会被误判成新键，代价是真账号 ID 开头的旧夹名理论上仍会歧义（现实罕见）。
+/// 旧键因此只作「无歧义时的回退」。
+fn parse_server_total_key(key: &str, accounts: &[String]) -> (Option<String>, String) {
     let rest = &key["server-total:".len()..];
-    match rest.split_once(':') {
-        Some((account, folder)) if !account.is_empty() && !folder.is_empty() => {
-            (Some(account.to_string()), folder.to_string())
+    if let Some((head, tail)) = rest.split_once(':') {
+        if !head.is_empty() && !tail.is_empty() && accounts.iter().any(|a| a == head) {
+            return (Some(head.to_string()), tail.to_string());
         }
-        _ => (None, rest.to_string()),
     }
+    (None, rest.to_string())
+}
+
+fn read_account_ids(c: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT id FROM accounts")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// 读全部 server-total 键并按账号表消歧。
+fn read_server_total_pairs(
+    c: &rusqlite::Connection,
+    accounts: &[String],
+) -> rusqlite::Result<Vec<(Option<String>, String)>> {
+    let mut st = c.prepare("SELECT key FROM preferences WHERE key LIKE 'server-total:%'")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(|r| r.ok())
+        .map(|k| parse_server_total_key(&k, accounts))
+        .filter(|(_, f)| !f.is_empty())
+        .collect())
+}
+
+/// 「已收」的口径：只数与 server-total 键同一批「账号×文件夹」里的来源。
+/// 旧键（无账号段）保持历史语义——该文件夹名下所有账号都算。
+fn count_sources_for_pairs(
+    c: &rusqlite::Connection,
+    pairs: &[(Option<String>, String)],
+) -> rusqlite::Result<i64> {
+    if pairs.is_empty() {
+        return c.query_row(
+            "SELECT count(*) FROM sources WHERE active=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        );
+    }
+    let mut conds: Vec<String> = Vec::with_capacity(pairs.len());
+    let mut args: Vec<String> = Vec::with_capacity(pairs.len() * 2);
+    for (acc, folder) in pairs {
+        if let Some(a) = acc {
+            conds.push("(account_id = ? AND folder = ?)".to_string());
+            args.push(a.clone());
+        } else {
+            conds.push("folder = ?".to_string());
+        }
+        args.push(folder.clone());
+    }
+    let sql = format!(
+        "SELECT count(*) FROM sources WHERE active=1 AND ({})",
+        conds.join(" OR ")
+    );
+    let mut st = c.prepare(&sql)?;
+    st.query_row(rusqlite::params_from_iter(args.iter()), |row| {
+        row.get::<_, i64>(0)
+    })
+}
+
+/// 进度条两个数的完整口径（知澜 912）：同一读快照里取两边，
+/// 并判断统计是否完整——有账号还没有任何 server-total 记录（未刷新/
+/// 失败待恢复）时 complete=false，前端显示「统计待更新」，不把部分合计
+/// 当全量。多账号下只剩旧键也判不完整（旧键归属不明，本就不可信）。
+#[derive(Debug, Clone)]
+pub struct SyncTotals {
+    pub server_total: u32,
+    pub local_count: u32,
+    pub complete: bool,
 }
 
 impl Store {
+    pub fn sync_progress_totals(&self) -> Result<SyncTotals> {
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let accounts = read_account_ids(&tx).map_err(err)?;
+        let mut st = tx
+            .prepare("SELECT key, data FROM preferences WHERE key LIKE 'server-total:%'")
+            .map_err(err)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        let mut pairs: Vec<(Option<String>, String)> = Vec::new();
+        let mut server_total: u64 = 0;
+        for row in rows {
+            let (key, data) = row.map_err(err)?;
+            let (acc, folder) = parse_server_total_key(&key, &accounts);
+            if folder.is_empty() {
+                continue;
+            }
+            server_total = server_total.saturating_add(data.parse::<u64>().unwrap_or(0));
+            pairs.push((acc, folder));
+        }
+        drop(st);
+        let local_count = count_sources_for_pairs(&tx, &pairs)
+            .map(|n| n.max(0) as u32)
+            .map_err(err)?;
+        let has_legacy = pairs.iter().any(|(a, _)| a.is_none());
+        let covered: std::collections::HashSet<&str> = pairs
+            .iter()
+            .filter_map(|(a, _)| a.as_deref())
+            .collect();
+        let complete = match accounts.len() {
+            // 账号表空且无键：冷启动，没有可统计的全量 → 不完整。
+            0 => !pairs.is_empty(),
+            // 单账号：旧键（无账号段）归属唯一账号，算已覆盖。
+            1 => covered.contains(accounts[0].as_str()) || has_legacy,
+            _ => accounts.iter().all(|a| covered.contains(a.as_str())),
+        };
+        Ok(SyncTotals {
+            server_total: server_total.min(u32::MAX as u64) as u32,
+            local_count,
+            complete,
+        })
+    }
+
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(err)?;
         let s = Self {
@@ -911,49 +1027,11 @@ impl Store {
         // 逐「账号×文件夹」写入），本地只数落在同一批「账号×文件夹」里的来源。
         // 本地「已发送」（发送后落在本地 folder=Sent，服务器侧已发送往往叫
         // Sent Messages 之类）不再算进「已收」，但邮件列表照常显示。
-        let pairs: Vec<(Option<String>, String)> = {
-            let mut st = db
-                .prepare("SELECT key FROM preferences WHERE key LIKE 'server-total:%'")
-                .map_err(err)?;
-            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
-            rows.filter_map(|r| r.ok())
-                .map(|k| parse_server_total_key(&k))
-                .filter(|(_, f)| !f.is_empty())
-                .collect()
-        };
-        let raw: i64 = if pairs.is_empty() {
-            // 首次启动还没跑过整箱扫描时没有任何 server-total 记录；
-            // 退回全量本地计数，避免进度条两边一起归零。
-            db.query_row(
-                "SELECT count(*) FROM sources WHERE active=1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(err)?
-        } else {
-            // 账号×文件夹聚合：新键限定 (account_id, folder)，旧键（无账号段）
-            // 保持历史语义——该文件夹名下的所有账号都算。
-            let mut conds: Vec<String> = Vec::with_capacity(pairs.len());
-            let mut args: Vec<String> = Vec::with_capacity(pairs.len() * 2);
-            for (acc, folder) in &pairs {
-                if let Some(a) = acc {
-                    conds.push("(account_id = ? AND folder = ?)".to_string());
-                    args.push(a.clone());
-                } else {
-                    conds.push("folder = ?".to_string());
-                }
-                args.push(folder.clone());
-            }
-            let sql = format!(
-                "SELECT count(*) FROM sources WHERE active=1 AND ({})",
-                conds.join(" OR ")
-            );
-            let mut st = db.prepare(&sql).map_err(err)?;
-            st.query_row(rusqlite::params_from_iter(args.iter()), |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(err)?
-        };
+        let accounts = read_account_ids(&db).map_err(err)?;
+        let pairs = read_server_total_pairs(&db, &accounts).map_err(err)?;
+        // 没有任何 server-total 记录（首次启动还没跑过整箱扫描）时
+        // 退回全量本地计数，避免进度条两边一起归零。
+        let raw: i64 = count_sources_for_pairs(&db, &pairs).map_err(err)?;
         let count = raw.max(0) as u32;
         *LOCAL_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, count));
         Ok(count)
@@ -2419,12 +2497,13 @@ mod progress_count_tests {
         d
     }
 
-    /// 7 封：INBOX 3、Sent 2、Reports 1、Trash 1。
+    /// 7 封：INBOX 3、Sent 2、Reports 1、Trash 1。账号 a1 也要进 accounts 表，
+    /// server-total 新键的账号消歧要靠它。
     fn seed(store: &Store) {
-        store
-            .db()
-            .unwrap()
-            .execute(
+        let db = store.db().unwrap();
+        db.execute("INSERT INTO accounts(id,data) VALUES('a1','{}')", [])
+            .unwrap();
+        db.execute(
                 "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
                  ('a1','INBOX','1','m1'),('a1','INBOX','2','m2'),('a1','INBOX','3','m3'),
                  ('a1','Sent','1','m4'),('a1','Sent','2','m5'),
@@ -2432,6 +2511,94 @@ mod progress_count_tests {
                 [],
             )
             .unwrap();
+    }
+
+    fn add_account(store: &Store, id: &str) {
+        store
+            .db()
+            .unwrap()
+            .execute("INSERT INTO accounts(id,data) VALUES(?1,'{}')", params![id])
+            .unwrap();
+    }
+
+    /// 知澜 912 指定用例：完整写入路径 A 先刷新、B 延迟、B 恢复。
+    /// 升级过渡里 B 没键的那段时间必须判「待更新」，不能亮 1/1 冒充全量。
+    #[test]
+    fn upgrade_transition_pending_until_second_account_refreshes() {
+        let root = temp_root("transition");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        add_account(&store, "b@y");
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2')",
+                [],
+            )
+            .unwrap();
+        // 升级前旧键（两账号共有的旧格式遗留）。
+        store.set_setting("server-total:INBOX", "2").unwrap();
+        // 账号 A 整箱扫描：写新键 + 退役同名旧键（与 network.rs 写入路径一致）。
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        store.clear_setting("server-total:INBOX").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        // B 还没刷：服务器只剩 A 的 1，本地按口径也只算 A——但必须标待更新。
+        assert!(!t.complete, "B 未刷新时不得声称统计完整");
+        assert_eq!(t.server_total, 1);
+        assert_eq!(t.local_count, 1);
+        // B 恢复（延迟后完成刷新）：两侧归一，统计完整。
+        store.set_setting("server-total:b@y:INBOX", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete);
+        assert_eq!(t.server_total, 2);
+        assert_eq!(t.local_count, 2);
+        // B 失败后旧键残留的场景不在新路径里——新键一旦写入就不回退旧键。
+    }
+
+    /// 旧夹名自身带冒号：账号表里没有 "a" 这个账号 → 整段当旧键夹名。
+    #[test]
+    fn colon_in_legacy_folder_name_not_misparsed() {
+        let root = temp_root("colon-folder");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "solo");
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('solo','Work:Sent','1','m1')",
+                [],
+            )
+            .unwrap();
+        // 旧键夹名 "Work:Sent"——首段 "Work" 不是账号 → 不得误判成新键。
+        store.set_setting("server-total:Work:Sent", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete, "单账号+旧键归属唯一账号");
+        assert_eq!(t.server_total, 1);
+        assert_eq!(t.local_count, 1);
+    }
+
+    /// 无计数冷启：账号表有账号但一次扫描都没跑过 → 待更新，不冒充 0/0 全量。
+    #[test]
+    fn cold_start_without_any_sweep_is_pending() {
+        let root = temp_root("cold-start");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1')",
+                [],
+            )
+            .unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(!t.complete);
+        assert_eq!(t.server_total, 0);
+        assert_eq!(t.local_count, 1);
     }
 
     #[test]
@@ -2510,6 +2677,8 @@ mod progress_count_tests {
     fn multi_account_same_name_folders_counted_per_account() {
         let root = temp_root("multi-account");
         let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        add_account(&store, "b@y");
         store
             .db()
             .unwrap()
@@ -2531,6 +2700,8 @@ mod progress_count_tests {
     fn per_account_scoping_excludes_other_accounts_local_only_folder() {
         let root = temp_root("acct-scope");
         let store = Store::new(root).unwrap();
+        add_account(&store, "a1");
+        add_account(&store, "a2");
         store
             .db()
             .unwrap()
@@ -2551,6 +2722,8 @@ mod progress_count_tests {
     fn legacy_key_counts_folder_across_accounts() {
         let root = temp_root("legacy");
         let store = Store::new(root).unwrap();
+        add_account(&store, "a1");
+        add_account(&store, "a2");
         store
             .db()
             .unwrap()
@@ -2565,19 +2738,25 @@ mod progress_count_tests {
         assert_eq!(store.count_local_mail().unwrap(), 2);
     }
 
-    /// 键解析：新三段、旧两段、夹名含冒号。
+    /// 键解析：新三段（须命中真实账号）、旧两段、夹名含冒号不误判。
     #[test]
     fn parse_server_total_key_shapes() {
+        let accounts = vec!["a@x".to_string()];
         assert_eq!(
-            parse_server_total_key("server-total:a@x:INBOX"),
+            parse_server_total_key("server-total:a@x:INBOX", &accounts),
             (Some("a@x".into()), "INBOX".into())
         );
         assert_eq!(
-            parse_server_total_key("server-total:a@x:Work/Sent:2024"),
+            parse_server_total_key("server-total:a@x:Work/Sent:2024", &accounts),
             (Some("a@x".into()), "Work/Sent:2024".into())
         );
+        // 首段不是真实账号 → 旧键，整段是夹名。
         assert_eq!(
-            parse_server_total_key("server-total:INBOX"),
+            parse_server_total_key("server-total:ghost:INBOX", &accounts),
+            (None, "ghost:INBOX".into())
+        );
+        assert_eq!(
+            parse_server_total_key("server-total:INBOX", &accounts),
             (None, "INBOX".into())
         );
     }
