@@ -410,8 +410,9 @@ fn assert_folder_matches(
 
 /// 逐条校验完整命令日志：每条命令的动词都必须落在只读白名单内，白名单外
 /// 的动词（STORE/EXPUNGE/COPY/MOVE/APPEND/CREATE/DELETE/RENAME 等一切写操作）
-/// 一律失败，不再依赖六动词黑名单的枚举式排除；同时断言取信条目全部 PEEK
-/// （裸 BODY[ / RFC822 会隐式置 \Seen），证明收取全程不会把未读改成已读。
+/// 一律失败，不再依赖六动词黑名单的枚举式排除；FETCH 命令再拆到条目级逐项
+/// 校验——会隐式置 \Seen 的裸 BODY[ / RFC822 / RFC822.HEADER / RFC822.TEXT
+/// 混在合法条目（BODY.PEEK / RFC822.SIZE）中间也必须被拦下。
 fn assert_read_only(written: &[String], context: &str) {
     const ALLOWED: &[&str] = &[
         "LOGIN", "CAPABILITY", "ID", "ENABLE", "NAMESPACE", "LIST", "LSUB",
@@ -419,7 +420,7 @@ fn assert_read_only(written: &[String], context: &str) {
         "NOOP", "LOGOUT",
     ];
     let mut disallowed: Vec<&String> = Vec::new();
-    let mut non_peek_fetch: Vec<&String> = Vec::new();
+    let mut non_peek_fetch: Vec<(String, Vec<String>)> = Vec::new();
     for command in written {
         let body = command.splitn(2, ' ').nth(1).unwrap_or("").trim();
         let mut words = body.split(' ');
@@ -432,18 +433,64 @@ fn assert_read_only(written: &[String], context: &str) {
         if !ALLOWED.contains(&verb.as_str()) {
             disallowed.push(command);
         }
-        let upper = command.to_uppercase();
-        if (upper.contains("BODY[") && !upper.contains("PEEK"))
-            || (upper.contains("RFC822") && !upper.contains("RFC822.SIZE"))
-        {
-            non_peek_fetch.push(command);
+        let violations = fetch_item_violations(command);
+        if !violations.is_empty() {
+            non_peek_fetch.push((command.clone(), violations));
         }
     }
     assert!(
         disallowed.is_empty() && non_peek_fetch.is_empty(),
-        "{context}: 命令日志必须逐条只读且取信全 PEEK；\
-         白名单外动词={disallowed:?}，会隐式置 \\Seen 的非 PEEK 取正文={non_peek_fetch:?}"
+        "{context}: 命令日志必须逐条只读且取信条目全白名单；\
+         白名单外动词={disallowed:?}，会隐式置 \\Seen 的取信条目={non_peek_fetch:?}"
     );
+}
+
+/// FETCH 取信条目的逐项白名单：顶层空格切分（`[...]` 内的空格与括号原样
+/// 保留），每项必须是无副作用的元数据原子或 BODY.PEEK[...]。混合条目
+/// （如 `(UID BODY.PEEK[HEADER] BODY[])`）不再被合法项掩盖。
+fn fetch_item_violations(command: &str) -> Vec<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some(fetch_at) = words.iter().position(|w| w.eq_ignore_ascii_case("FETCH")) else {
+        return vec![];
+    };
+    // FETCH 之后依次是序列集与条目串；条目串剥掉外层括号再逐项切分。
+    if fetch_at + 2 >= words.len() {
+        return vec![];
+    }
+    let joined = words[fetch_at + 2..].join(" ");
+    let items = joined.trim_start_matches('(').trim_end_matches(')');
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut violations = Vec::new();
+    for ch in items.chars() {
+        match ch {
+            '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                let item = cur.trim().to_uppercase();
+                if !item.is_empty() && !item_allowed(&item) {
+                    violations.push(item);
+                }
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    let item = cur.trim().to_uppercase();
+    if !item.is_empty() && !item_allowed(&item) {
+        violations.push(item);
+    }
+    violations
+}
+
+fn item_allowed(item: &str) -> bool {
+    item.starts_with("BODY.PEEK[") || ["UID", "FLAGS", "INTERNALDATE", "RFC822.SIZE", "BODYSTRUCTURE"].contains(&item)
 }
 
 /// 负向用例：证明上面的白名单真的会拦——写动词与裸 BODY[]/RFC822 任何一条
@@ -454,12 +501,16 @@ fn read_only_whitelist_rejects_write_and_non_peek_commands() {
         "a1 LOGIN user pass".to_string(),
         "a2 EXAMINE \"INBOX\"".to_string(),
         "a3 UID FETCH 1 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])".to_string(),
+        "a3b UID FETCH 2 (BODY.PEEK[HEADER.FIELDS (Subject From Date)])".to_string(),
     ];
     assert_read_only(&clean, "negative-clean");
     let must_reject = [
         "a4 UID STORE 1 +FLAGS (\\Seen)",
         "a5 UID FETCH 1 (UID BODY[])",
+        "a5b UID FETCH 1 (UID BODY.PEEK[HEADER] BODY[])",
         "a6 UID FETCH 1 RFC822.TEXT",
+        "a6b UID FETCH 1 (UID RFC822.SIZE RFC822.TEXT)",
+        "a6c UID FETCH 1 (UID RFC822.HEADER BODY.PEEK[])",
         "a7 EXPUNGE",
         "a8 UID COPY 1 Archive",
         "a9 UID MOVE 1 Archive",
