@@ -115,6 +115,8 @@ pub struct Session<T: Read + Write> {
     /// Server responses that are not related to the current command. See also the note on
     /// [unilateral server responses in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7).
     pub unsolicited_responses: mpsc::Receiver<UnsolicitedResponse>,
+    /// Optional opaque diagnostic connection ID. Set by the application after login.
+    trace_id: u64,
 }
 
 /// An (unauthenticated) handle to talk to an IMAP server. This is what you get when first
@@ -497,7 +499,23 @@ impl<T: Read + Write> Session<T> {
             conn,
             unsolicited_responses: rx,
             unsolicited_responses_tx: tx,
+            trace_id: 0,
         }
+    }
+
+    /// Opaque connection ID for application-level, redacted diagnostics.
+    pub fn trace_id(&self) -> u64 {
+        self.trace_id
+    }
+
+    /// Set the diagnostic ID associated with this exact session.
+    pub fn set_trace_id(&mut self, id: u64) {
+        self.trace_id = id;
+    }
+
+    /// Borrow the transport stream for diagnostic identity only.
+    pub fn transport_ref(&self) -> &T {
+        self.conn.stream.get_ref()
     }
 
     /// Selects a mailbox

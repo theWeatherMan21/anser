@@ -35,6 +35,11 @@ struct FixtureFolder {
     reject_flags: bool,
     /// EXAMINE reports messages but `UID SEARCH ALL` returns an empty list.
     search_empty: bool,
+    /// Deliver the BODY for this UID, then drop the TCP connection without a
+    /// tagged response: the real "Connection Lost" mid-fetch shape.
+    drop_after_body: Option<u32>,
+    /// Same as `drop_after_body` but on the header-only fetch path.
+    drop_after_header: Option<u32>,
 }
 
 impl FixtureFolder {
@@ -46,6 +51,8 @@ impl FixtureFolder {
             reject_fetch: None,
             reject_flags: false,
             search_empty: false,
+            drop_after_body: None,
+            drop_after_header: None,
         }
     }
 }
@@ -54,7 +61,7 @@ type FolderState = Arc<Mutex<Vec<FixtureFolder>>>;
 
 fn raw_for(folder: &str, uid: u32) -> Vec<u8> {
     format!(
-        "From: fixture@example.com\r\nTo: ops@example.com\r\nSubject: UID fixture {folder} {uid}\r\nDate: Fri, 9 Oct 2026 01:00:00 +0000\r\nMessage-ID: <uid-fixture-{folder}-{uid}@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSynthetic body for {folder} UID {uid}.\r\n"
+        "From: fixture@example.com\r\nTo: ops@example.com\r\nSubject: UID fixture {folder} {uid}\r\nDate: Fri, 9 Oct 2026 01:00:00 +0000\r\nMessage-ID: <uid-fixture-{folder}-{uid}@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSynthetic body for {folder} UID {uid}. ANSER_SECRET_MARKER leak-canary\r\n"
     )
     .into_bytes()
 }
@@ -216,6 +223,17 @@ fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<St
                     );
                     out.extend_from_slice(&raw);
                     out.extend_from_slice(b")\r\n");
+                    if folder.drop_after_body == Some(uid) {
+                        // Cut BEFORE the tagged OK: the BODY octets were sent,
+                        // but the client never sees the completion for this
+                        // UID, and later UIDs are never transmitted. This is
+                        // the real mid-fetch "Connection Lost" shape: the
+                        // server does NOT say BYE — a polite BYE would make
+                        // the imap crate classify the teardown differently.
+                        let _ = peer.get_mut().write_all(&out);
+                        std::thread::sleep(Duration::from_millis(100));
+                        return;
+                    }
                     out.extend_from_slice(format!("{tag} OK Body\r\n").as_bytes());
                 }
             } else if items_upper.contains("BODY.PEEK[HEADER") {
@@ -241,6 +259,13 @@ fn serve(listener: TcpListener, folders: FolderState, commands: Arc<Mutex<Vec<St
                     );
                     out.extend_from_slice(header);
                     out.extend_from_slice(b")\r\n");
+                    if folder.drop_after_header == Some(uid) {
+                        // Cut BEFORE the tagged OK: header octets were sent,
+                        // tagged response and later UIDs never delivered.
+                        let _ = peer.get_mut().write_all(&out);
+                        std::thread::sleep(Duration::from_millis(100));
+                        return;
+                    }
                 }
                 out.extend_from_slice(format!("{tag} OK Header batch\r\n").as_bytes());
             } else if items_upper.contains("INTERNALDATE") && !items_upper.contains("FLAGS") {
@@ -381,6 +406,24 @@ fn assert_folder_matches(
     );
     assert_eq!(extra, 0, "{context}: 本地多出 UID {local:?} vs {server:?}");
     (missing, extra)
+}
+
+/// 两条断连路径共用：一轮的命令日志不得包含任何写命令——收取全程只读。
+/// STORE/EXPUNGE/COPY/MOVE/APPEND/DELETE 覆盖现有协议面；新写命令出现时
+/// 这里先红。
+fn assert_read_only(written: &[String], context: &str) {
+    let bad: Vec<&String> = written
+        .iter()
+        .filter(|c| {
+            [" STORE ", "EXPUNGE", "COPY ", " MOVE ", "APPEND ", "DELETE"]
+                .iter()
+                .any(|w| c.contains(w))
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "{context}: 不得对服务器发写命令；commands={bad:?}"
+    );
 }
 
 /// 基线：两账号 × 两文件夹，首轮全量后本地活动 UID 集合与服务端逐文件夹全等。
@@ -710,4 +753,218 @@ fn empty_search_with_messages_never_erases_the_folder_sources() {
         store.folder_health().unwrap().is_empty(),
         "恢复正常后隔离应解除"
     );
+}
+
+/// 拉取中途 TCP 断连：真实故障形态是连接层 Connection Lost，不是 tagged NO。
+/// 断连轮次必须错误冒泡、已确认来源保留、不得对账掉旧来源；下一轮重连收敛。
+#[test]
+fn mid_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-drop");
+    store.save_account(&account).unwrap();
+    // Pre-existing local locations: 7:1 exists on the server, 7:9 does not.
+    // The interrupted round must not reconcile 9 away, because its snapshot
+    // is incomplete (the connection died mid-fetch).
+    for remote in ["7:1", "7:9"] {
+        store
+            .ingest(&account, "INBOX", remote, &raw_for("INBOX", 1), false)
+            .unwrap();
+    }
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    folders.lock().unwrap()[0].drop_after_body = Some(2);
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(
+        result.is_err(),
+        "中途断连必须报告失败，不得静默宣称本轮完成；result={result:?}"
+    );
+    assert!(
+        result.as_ref().unwrap_err().contains("Connection Lost"),
+        "断连错误必须如实命名 Connection Lost；result={result:?}"
+    );
+    assert_read_only(&written, "单封中断轮");
+    let local = local_uids(&store, &account, "INBOX", 7);
+    println!(
+        "[uid-reconcile] mid-drop account={} folder=INBOX local={local:?}",
+        account.id
+    );
+    assert!(local.contains(&1), "已确认来源 1 不得因断连被停用");
+    assert!(
+        local.contains(&9),
+        "中断轮的快照不完整，不得把不在快照里的本地来源 9 对账掉"
+    );
+    // UID 2 的 tagged OK 未发出，客户端如实判它失败——中断轮必须仍缺它，
+    // 否则没有「缺项补齐」可言。UID 3 在断连前已完整收下，允许保留。
+    assert!(
+        !local.contains(&2),
+        "UID 2 的 tagged 响应被切断，中断轮不得虚报已收 2；local={local:?}"
+    );
+
+    // 服务器恢复：不再断连，下一轮重连后收敛到服务端全集。
+    folders.lock().unwrap()[0].drop_after_body = None;
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok(), "恢复轮应正常收敛；result={result:?}");
+    assert_read_only(&written, "单封恢复轮");
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "mid-drop-retry");
+}
+
+/// 头模式（save_locally=false）拉取中途 TCP 断连：批量邮件头路径的同一故障形态。
+/// 中断轮 Err 冒泡、旧来源保留、无写命令、被切断 UID 不虚报；恢复轮补齐并收敛。
+#[test]
+fn mid_header_fetch_connection_drop_keeps_prior_sources_then_retry_converges() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let mut account = fixture_account("uid-fixture-drop-hdr");
+    account.save_locally = false;
+    store.save_account(&account).unwrap();
+    // 7:1 服务器上有；7:9 没有——中断轮快照不完整，不得把 9 对账掉。
+    for remote in ["7:1", "7:9"] {
+        store
+            .ingest(&account, "INBOX", remote, &raw_for("INBOX", 1), false)
+            .unwrap();
+    }
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    folders.lock().unwrap()[0].drop_after_header = Some(2);
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(
+        result.is_err(),
+        "中途断连必须报告失败，不得静默宣称本轮完成；result={result:?}"
+    );
+    assert!(
+        result.as_ref().unwrap_err().contains("Connection Lost"),
+        "断连错误必须如实命名 Connection Lost；result={result:?}"
+    );
+    assert_read_only(&written, "头路径中断轮");
+    let local = local_uids(&store, &account, "INBOX", 7);
+    println!(
+        "[uid-reconcile] mid-drop-hdr account={} folder=INBOX local={local:?}",
+        account.id
+    );
+    assert!(local.contains(&1), "已确认来源 1 不得因断连被停用");
+    assert!(
+        local.contains(&9),
+        "中断轮的快照不完整，不得把不在快照里的本地来源 9 对账掉"
+    );
+    assert!(
+        !local.contains(&2),
+        "UID 2 的 tagged 响应被切断，中断轮不得虚报已收 2；local={local:?}"
+    );
+
+    // 服务器恢复：不再断连，下一轮重连后收敛到服务端全集。
+    folders.lock().unwrap()[0].drop_after_header = None;
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    assert!(result.is_ok(), "恢复轮应正常收敛；result={result:?}");
+    assert_read_only(&written, "头路径恢复轮");
+    let folder = folders.lock().unwrap()[0].clone();
+    let local = local_uids(&store, &account, "INBOX", 7);
+    assert_folder_matches(&account, &folder, &local, "mid-drop-hdr-retry");
+}
+
+/// 脱敏协议 trace 的场景验证：流层只留 EOF / I/O 错误 / 本地 Drop；
+/// 协议边界记录断连前最后发出的命令（取证要的「最后一条命令」）。
+/// BYE 的解析行为由 imap_trace 单元测试锁定（正文 BYE 不误报、完整响应不漏）。
+#[test]
+fn imap_trace_distinguishes_bye_eof_and_client_drop() {
+    let _trace_guard = crate::imap_trace::test_lock();
+    // ① 客户端主动关闭：正常同步完成后直接 drop，无 EOF。
+    let (events, structured) = trace_scenario(None);
+    assert!(
+        events.iter().any(|e| e.contains("close client-drop")),
+        "正常完成后的 drop 必须记为 client-drop；events={events:?}"
+    );
+    assert!(
+        structured.iter().any(|e| e.kind == "close" && e.detail == "client-drop" && e.conn > 0),
+        "client-drop 必须携带实际连接编号；structured={structured:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.contains("read-eof")),
+        "正常完成的连接不应出现 EOF；events={events:?}"
+    );
+
+    // ② 中途 EOF：BODY 发出后连接被切断——流层记 EOF，协议边界记下
+    //    断开前最后发出的命令（UID FETCH），且不得误记 client-drop。
+    let (events, structured) = trace_scenario(Some(1));
+    assert!(
+        events.iter().any(|e| e.contains("read-eof")),
+        "服务端切断必须记为 EOF；events={events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.contains("cmd UID FETCH")),
+        "断开前最后发出的 UID FETCH 必须可见；events={events:?}"
+    );
+    let last_fetch = structured
+        .iter()
+        .rev()
+        .find(|e| e.kind == "cmd" && e.detail == "UID FETCH")
+        .expect("存在 UID FETCH 命令事件");
+    let eof = structured.iter().find(|e| e.kind == "read-eof").expect("存在 EOF 事件");
+    assert_eq!(last_fetch.conn, eof.conn, "命令与流 EOF 必须归同一真实 Session ID：{structured:?}");
+    assert!(last_fetch.conn > 0, "trace session ID 不得为 0：{structured:?}");
+    assert!(
+        !events.iter().any(|e| e.contains("close client-drop")),
+        "EOF 关闭的连接不得记成 client-drop；events={events:?}"
+    );
+    // 流里的 `* BYE` 字节不是库确认的状态：流层不猜，事件不得出现 resp BYE。
+    assert!(
+        !events.iter().any(|e| e.contains("resp BYE")),
+        "流层字节不得被猜成服务端状态；events={events:?}"
+    );
+    // 端到端脱敏：夹具正文带 marker（见 raw_for），流经读写后事件不得出现。
+    let joined = events.join("\n");
+    assert!(
+        !joined.contains("ANSER_SECRET_MARKER"),
+        "trace 事件不得透传任意字节片段；events={joined}"
+    );
+}
+
+fn trace_scenario(drop_after_body: Option<u32>) -> (Vec<String>, Vec<crate::imap_trace::TraceEvent>) {
+    crate::imap_trace::enable();
+    crate::imap_trace::clear_ring();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-trace-scenario");
+    store.save_account(&account).unwrap();
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 7, &[1, 2, 3])]));
+    folders.lock().unwrap()[0].drop_after_body = drop_after_body;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let server_folders = folders.clone();
+    let server_commands = commands.clone();
+    let server = std::thread::spawn(move || serve(listener, server_folders, server_commands));
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut session = {
+        let traced = crate::imap_trace::TracedStream::new(socket);
+        let trace_id = traced.conn_id();
+        let mut client = imap::Client::new(traced);
+        let mut session = client
+            .login("fixture", "fixture-only")
+            .map_err(|(error, _)| error)
+            .unwrap();
+        session.set_trace_id(trace_id);
+        session
+    };
+    let result = crate::network::sync_imap_scope(&store, &account, &mut session, &|| {}, None);
+    drop(session);
+    drop(result);
+    server.join().ok();
+    let events = crate::imap_trace::ring_events();
+    let structured = crate::imap_trace::ring_structured();
+    drop(store);
+    drop(temp);
+    // 端到端脱敏：夹具正文带 ANSER_SECRET_MARKER，流经真实读写后事件里不得出现。
+    let joined = events.join("\n");
+    assert!(
+        !joined.contains("ANSER_SECRET_MARKER"),
+        "trace 事件不得透传任意字节片段（marker 出现了）；events={joined}"
+    );
+    (events, structured)
 }

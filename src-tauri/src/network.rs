@@ -239,8 +239,17 @@ fn imap_session_using<T: std::io::Read + Write>(
     Ok(session)
 }
 
-fn imap_session(a: &Account, s: &Secret) -> Result<imap::Session<TlsStream<TcpStream>>> {
-    imap_session_using(a, s, None, |stream| stream)
+fn imap_session(
+    a: &Account,
+    s: &Secret,
+) -> Result<imap::Session<crate::imap_trace::TracedStream<TlsStream<TcpStream>>>> {
+    // 脱敏协议取证（默认关闭，ANSER_IMAP_TRACE=1 才记）：
+    // 只记命令类型 / 响应状态 token / 读写时刻 / 关闭原因。
+    // Bind this exact Session to its actual stream; event and EOF/Drop IDs now match.
+    let mut session = imap_session_using(a, s, None, crate::imap_trace::TracedStream::new)?;
+    let trace_id = session.transport_ref().conn_id();
+    session.set_trace_id(trace_id);
+    Ok(session)
 }
 
 // Ask for RFC 6154 attributes only when the server advertises SPECIAL-USE.
@@ -254,8 +263,10 @@ fn discover_remote_folders<T: std::io::Read + Write>(
         matches!(cap, imap_proto::types::Capability::Atom(name) if name.eq_ignore_ascii_case("SPECIAL-USE"))
     });
     if special_use {
+        crate::imap_trace::record_command(session.trace_id(), "LIST \"\" \"*\" RETURN (SPECIAL-USE)");
         match session.run_command_and_read_response("LIST \"\" \"*\" RETURN (SPECIAL-USE)") {
             Ok(response) => {
+                crate::imap_trace::record_unknown(session.trace_id());
                 let mut remaining = response.as_slice();
                 let mut folders = Vec::new();
                 while !remaining.is_empty() {
@@ -315,7 +326,8 @@ pub enum WatchSignal {
     Poll,
 }
 /// The transport of the one IMAP connection an account uses for INBOX.
-pub type WatchSession = imap::Session<ObservedStream<TlsStream<TcpStream>>>;
+pub type WatchSession =
+    imap::Session<crate::imap_trace::TracedStream<ObservedStream<TlsStream<TcpStream>>>>;
 
 // Read-only directory refresh while idling. The same connection that listens
 // also downloads the inbox: desktop clients keep one INBOX session per account,
@@ -362,11 +374,11 @@ fn refresh_snapshot<T: std::io::Read + Write>(
     Ok(take_changed(activity))
 }
 fn watch_session<T: TimedStream>(
-    session: &mut imap::Session<ObservedStream<T>>,
+    session: &mut imap::Session<crate::imap_trace::TracedStream<ObservedStream<T>>>,
     activity: &Arc<Mutex<MailboxActivity>>,
     control: &ConnectionControl,
     mut ready: impl FnMut(),
-    mut sync: impl FnMut(WatchSignal, &mut imap::Session<ObservedStream<T>>) -> Result<()>,
+    mut sync: impl FnMut(WatchSignal, &mut imap::Session<crate::imap_trace::TracedStream<ObservedStream<T>>>) -> Result<()>,
     interval: impl Fn() -> Duration,
     refresh: Duration,
 ) -> Result<WatchOutcome> {
@@ -454,9 +466,12 @@ pub fn watch_imap(
     let result = catch_unwind(AssertUnwindSafe(|| {
         let activity = Arc::new(Mutex::new(MailboxActivity::default()));
         let observed = activity.clone();
-        let mut session = imap_session_using(a, secret, Some(control), |stream| {
-            ObservedStream::new(stream, observed)
-        })?;
+        let mut session =
+            imap_session_using(a, secret, Some(control), |stream| {
+                crate::imap_trace::TracedStream::new(ObservedStream::new(stream, observed))
+            })?;
+        let trace_id = session.transport_ref().conn_id();
+        session.set_trace_id(trace_id);
         watch_session(
             &mut session,
             &activity,
@@ -726,9 +741,11 @@ pub(crate) fn examine_verified<T: std::io::Read + Write>(
         return Err("文件夹名称无效".into());
     }
     let quoted = folder.replace('\\', "\\\\").replace('"', "\\\"");
+    crate::imap_trace::record_command(session.trace_id(), &format!("EXAMINE \"{quoted}\""));
     let response = session
         .run_command_and_read_response(format!("EXAMINE \"{quoted}\""))
         .map_err(err)?;
+    crate::imap_trace::record_unknown(session.trace_id());
     let mut remaining = response.as_slice();
     let mut mailbox = imap::types::Mailbox::default();
     let mut exists = false;
@@ -783,8 +800,12 @@ fn mailbox_uid_validity<T: std::io::Read + Write>(
     // imap 2.4 sends STATUS attributes to unsolicited_responses instead of
     // filling the returned Mailbox. Discard older events before this query.
     for _ in session.unsolicited_responses.try_iter() {}
+    crate::imap_trace::record_command(session.trace_id(), &format!("STATUS \"{folder}\" (UIDVALIDITY)"));
     let status = match session.status(folder, "(UIDVALIDITY)") {
-        Ok(status) => status,
+        Ok(status) => {
+            crate::imap_trace::record_status(session.trace_id(), "OK");
+            status
+        }
         // Some servers omit or do not implement this item. Re-fetch content
         // rather than trusting a made-up UID namespace across sessions.
         Err(imap::error::Error::No(_)) | Err(imap::error::Error::Bad(_)) => {
@@ -1443,12 +1464,14 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         })
                         .transpose()?;
                     let interrupted = || control.is_some_and(|control| control.stopped());
+                    let fetch_cmd = if full { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])") }
+                        else { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])") };
+                    crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
                     let fetched = if interrupted() {
                         None
                     } else {
                         Some(session.run_command_and_read_response(
-                        if full { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])") }
-                        else { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])") }
+                        fetch_cmd
                     ))
                     };
                     drop(registration);
@@ -1585,10 +1608,15 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         .map(u32::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
+                    let flags_cmd = format!("UID FETCH {set} (UID FLAGS)");
+                    crate::imap_trace::record_command(session.trace_id(), &flags_cmd);
                     let fetched = match session
-                        .run_command_and_read_response(format!("UID FETCH {set} (UID FLAGS)"))
+                        .run_command_and_read_response(flags_cmd)
                     {
-                        Ok(fetched) => fetched,
+                        Ok(fetched) => {
+                            crate::imap_trace::record_unknown(session.trace_id());
+                            fetched
+                        }
                         Err(e) => {
                             let _ = store.log(&format!(
                                 "{} 文件夹「{}」回读已读/星标中断（{}），跳过这一段，收取继续",
@@ -1776,15 +1804,21 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                         return Ok(1);
                     }
                     let envelope = fetch_uid_envelope(a, &folder, uid);
-                    let _ = store.record_sync_failure(
-                        &a.id,
-                        &folder,
-                        &failure_key,
-                        uid,
-                        &stage,
-                        reason,
-                        envelope.as_ref(),
-                    );
+                    // 传输级失败（断连/超时）是连接问题，不是这一封邮件的问题。
+                    // 若记进冷却名单，下一轮 sweep 会直接跳过该 UID——夹具实锤：
+                    // 中途断连后恢复轮 missing=1，5 分钟内补不上，全量对账
+                    // 也因此要多轮才能磨齐。坏邮件（协议/大小问题）才记异常名单。
+                    if !is_transport_failure(reason) {
+                        let _ = store.record_sync_failure(
+                            &a.id,
+                            &folder,
+                            &failure_key,
+                            uid,
+                            &stage,
+                            reason,
+                            envelope.as_ref(),
+                        );
+                    }
                     let message = crate::sync_failures::format_uid_failure_message(
                         &folder,
                         uid,
@@ -1818,7 +1852,9 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     "{} 文件夹「{folder}」{stage}失败：{reason}；本轮提前结束，下一轮重连继续",
                     a.email
                 ));
-                break;
+                // 如实冒泡，不得静默返回 Ok：断连轮没有完成，上层和用户都必须
+                // 知道「本轮没做完」——夹具实锤 Ok(0) 会把断连藏成「无新邮件」。
+                return Err(reason);
             }
             let message = format!("文件夹「{folder}」{stage}失败：{reason}");
             let _ = store.log(&message);
@@ -2425,7 +2461,7 @@ mod tests {
         let control = Arc::new(ConnectionControl::default());
         control.attach(&socket).unwrap();
         let activity = Arc::new(Mutex::new(MailboxActivity::default()));
-        let mut client = imap::Client::new(ObservedStream::new(socket, activity.clone()));
+        let mut client = imap::Client::new(crate::imap_trace::TracedStream::new(ObservedStream::new(socket, activity.clone())));
         client.read_greeting().unwrap();
         let mut session = client.login("test", "test").map_err(|(e, _)| e).unwrap();
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2615,7 +2651,7 @@ mod tests {
             let control = Arc::new(ConnectionControl::default());
             control.attach(&socket).unwrap();
             let activity = Arc::new(Mutex::new(MailboxActivity::default()));
-            let mut client = imap::Client::new(ObservedStream::new(socket, activity.clone()));
+            let mut client = imap::Client::new(crate::imap_trace::TracedStream::new(ObservedStream::new(socket, activity.clone())));
             client.read_greeting().unwrap();
             let mut session = client
                 .login("fixture", "fixture-only")
@@ -2712,7 +2748,7 @@ mod tests {
         let control = Arc::new(ConnectionControl::default());
         control.attach(&socket).unwrap();
         let activity = Arc::new(Mutex::new(MailboxActivity::default()));
-        let mut client = imap::Client::new(ObservedStream::new(socket, activity.clone()));
+        let mut client = imap::Client::new(crate::imap_trace::TracedStream::new(ObservedStream::new(socket, activity.clone())));
         client.read_greeting().unwrap();
         let mut session = client
             .login("fixture", "fixture-only")
@@ -2788,7 +2824,7 @@ mod tests {
         let signals = Arc::new(Mutex::new(Vec::new()));
         let received = signals.clone();
         let cancelled = control.clone();
-        let mut client = imap::Client::new(ObservedStream::new(socket, activity.clone()));
+        let mut client = imap::Client::new(crate::imap_trace::TracedStream::new(ObservedStream::new(socket, activity.clone())));
         client.read_greeting().unwrap();
         let mut session = client.login("test", "test").map_err(|(e, _)| e).unwrap();
         let result = watch_session(
@@ -5476,7 +5512,8 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
             .push((remote, String::new()));
     }
     // 连接按需打开：所有文件夹都被同步占着时，连一条多余的 IMAP 连接都不开。
-    let mut session: Option<imap::Session<TlsStream<TcpStream>>> = None;
+    let mut session: Option<imap::Session<crate::imap_trace::TracedStream<TlsStream<TcpStream>>>> =
+    None;
     let mut total = PreviewOutcome::default();
     let mut skipped_folders = 0usize;
     let mut failed_folders = 0usize;
@@ -5737,11 +5774,12 @@ pub(crate) fn read_remote_source(
             {
                 return Err("服务器文件夹已重建，请刷新后再打开邮件".into());
             }
+            let fetch_cmd = format!("UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])");
+            crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
             let response = session
-                .run_command_and_read_response(format!(
-                    "UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])"
-                ))
+                .run_command_and_read_response(fetch_cmd)
                 .map_err(err)?;
+            crate::imap_trace::record_unknown(session.trace_id());
             let raw = parse_full_fetch(&response, uid)?.0.to_vec();
             let _ = session.logout();
             Ok(raw)
@@ -5986,9 +6024,11 @@ fn fetch_and_ingest_uid(
         } else {
             format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)")
         };
+        crate::imap_trace::record_command(session.trace_id(), &command);
         let response = session
-            .run_command_and_read_response(command)
+            .run_command_and_read_response(command.clone())
             .map_err(err)?;
+        crate::imap_trace::record_unknown(session.trace_id());
         let _ = session.logout();
         Ok(response)
     });
@@ -6839,7 +6879,16 @@ fn sync_header_batch<T: std::io::Read + Write>(
     // 正文保留 2048（512 时 base64 样式表开头的信列表会空白）。
     let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)";
     let batch_started = std::time::Instant::now();
-    let fetches = session.uid_fetch(set, query).map_err(err)?;
+    let fetches = {
+        crate::imap_trace::record_command(session.trace_id(), &format!("UID FETCH {set} (headers)"));
+        match session.uid_fetch(set, query) {
+            Ok(f) => {
+                crate::imap_trace::record_status(session.trace_id(), "OK");
+                f
+            }
+            Err(e) => return Err(err(e)),
+        }
+    };
     let fetch_ms = batch_started.elapsed().as_millis() as u64;
     let mut ingest_ms = 0u64;
     let mut db = store.db()?;
@@ -7029,8 +7078,19 @@ fn sync_header_batch<T: std::io::Read + Write>(
         let _ = store.clear_sync_failure(&account.id, folder, &key);
     }
     for (key, uid, error) in failed {
-        let _ =
-            store.record_sync_failure(&account.id, folder, &key, uid, "下载邮件头", &error, None);
+        // 传输级失败不进异常名单：整条连接断了，换连接重试即可；记进冷却名单
+        // 只会把这批 UID 从下一轮 sweep 剔除，拖慢补收（与单封路径同一问题）。
+        if !is_transport_failure(&error) {
+            let _ = store.record_sync_failure(
+                &account.id,
+                folder,
+                &key,
+                uid,
+                "下载邮件头",
+                &error,
+                None,
+            );
+        }
     }
     for warning in warnings {
         let _ = store.log(&format!("文件夹「{folder}」{warning}"));

@@ -7,6 +7,16 @@
 
 把开源邮件客户端 Anser（雁信）改成爹地自己天天用的主力邮箱：**Mail 的手感 + 全量本地收件 + 只翻当前这封的 AI 翻译**，在他自己这台 Mac 上点开就能用。
 
+## 0.5 · 协作场所（2026-12-09 变更）
+
+> 爹地 2026-12-09 16:3x 在 Hermes 桌面 bot_room「雁信」讨论串原话：**「把 Telegram 那边停掉，雁信的项目搬到这里来」**。
+
+- 自 2026-12-09 起，雁信的沟通 / 验收 / 讨论 / 回执**全部在本讨论串**进行，不再回 Telegram。
+- Telegram 通道停用：`platforms.telegram.enabled=false`（改动前备份 `~/.hermes/config.yaml.bak-telegram-off-20261209`）。
+- Telegram Mail 群（`-5490110255`）挂的后台任务 `anser-r22-stats`（PID 63417/63439）已中止——跑 18 分钟零输出，prompt 保留在 `~/.hermes/cache/scratch/anser-r22-stats-prompt.md`，需要重跑时从卡 `t_be0316a7` 发起。
+- cron「48h双群推进」(`ee91a387dec2`) 已 pause（它按 Telegram 群做 OWED 播报，通道停后无意义）。
+- 看板卡不搬：`t_be0316a7`（在推·blocked）、`t_769123fe`（隔离验证·blocked）、`t_962778df`（知澜独立验收·todo）继续有效，只是讨论场所改为本讨论串。
+
 ## 1 · 事实基线（2026-12-07 18:1x 实读）
 
 | 项 | 值 |
@@ -16,7 +26,7 @@
 | 上游 | `https://github.com/ansermail/anser`（upstream，分叉点 `ed87ed2`） |
 | 版本 | `0.1.55`（package.json / tauri.conf.json / Cargo.toml / Cask 四处一致；12-07 三批修复未升版本） |
 | 已装 | `/Applications/雁信.app`，可执行文件 `Contents/MacOS/anser` mtime 12-04 15:36:52，签名时间 15:39:13，Info.plist 0.1.55，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**12-07 修复未装机，装机件早于本轮改动** |
-| 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`：330,707 封 / 364,838 条活动来源 / 5.5 GB / mtime 12-04 15:47（`immutable=1` 只读实读） |
+| 数据库 | `~/Library/Application Support/dev.maildesk.desktop/mail.sqlite3`：372,316 条活动来源（12-11 12:39 实读；12-11 同步补回 7,470 封，见 R08） |
 | 本地提交 | 12-07 分页 `b098e99`、同步 `69aad2b`、预览 `1dc3d9e`、证据/脚本 `77b0019`；均未 push |
 | 技术栈 | React 19 + TS + shadcn/ui + Tauri 2 + Rust + SQLite |
 
@@ -33,7 +43,7 @@
 | R05 | 邮件签名从 Mail 搬过来，**图片要显示图片不显示路径** | 11-30 15:37 | ❌ | 应用内签名支持富文本 + 内嵌图片渲染；但**没有任何从 Mail 读取/导入签名的代码**（全仓 grep 不到 `mailsignature` / `~/Library/Mail`），迁移这一步没做 |
 | R06 | 规则从 Mail 搬过来，**含生效顺序** | 11-30 15:37 | ❌ | 规则引擎有 priority / stop-on-match；同样**没有 Mail 规则导入器**（`SyncedRules.plist` 无读取代码），迁移没做 |
 | R07 | 字体设置从 Mail 搬过来 | 11-30 15:37 | ✅ | `050f286` 正文默认 Helvetica Neue 14（对齐 Mail） |
-| R08 | 全量同步：**所有文件夹，不是只有收件箱**，总数要对得上服务器 | 11-30 16:46 / 17:47 / 17:50 / 12-01 10:08 | 🔁 代码就绪待真机 | `ac28c5e` 已接全文件夹 sweep；爹地 12-01 10:08 仍报「邮件没收全」，`336f01b` 继续改。`b743456` 加 `folder_reconciliation` 命令 + 账号右键「查看同步对账」。12-07 修「不完整轮次仍 reconcile」「FETCH 传输错误复用失步连接」「EXISTS>0 + 空 SEARCH 被当空目录」三处，合成 UID 对账夹具 7/0、network 55/0。**真实服务端 UID 集合仍因 Keychain/连接争用未对账，待真机** |
+| R08 | 全量同步：**所有文件夹，不是只有收件箱**，总数要对得上服务器 | 11-30 16:46 / 17:47 / 17:50 / 12-01 10:08 | ⚠️ 12-11 真实对账差集归零，待知澜独立复核 | 12-11 首次真实服务端对账（单连接只读 `LIST→EXAMINE→UID SEARCH`，13 夹）：**缺 7,459 / 本地多 6**。随后用现有同步路径静默跑 5 轮（`ANSER_HIDDEN_UI=1`，屏上窗口 0，未写服务器），复测 **仍缺 0 / 补回 7,459 / 新增缺 1（采样时间差）/ local_only 6→0**。逐文件夹对比在 `~/.hermes/evidence/anser-r08-20261211/r08-compare.json`。**过程缺陷**：前 3 轮各在一个文件夹 `Connection Lost` 提前结束（Jevon → 已发送 → Reports），靠「下一轮重连继续」才收敛——中断根因 12-14 已定位（卡 t_4d75277f）：脱敏协议取证（`ANSER_IMAP_TRACE=1`，隔离副本库 + 规则关闭）两次复现（14:28:06 / 14:45:09）同一形态——实时收件连接在回读已读/星标的 `UID FETCH <500 UID> (UID FLAGS)` 读取响应时收到**服务端 EOF（无 BYE、无 tagged 响应）**，连接才活了 0.8–1.2 秒；53 条连接里 51 条 sweep 连接全部正常 client-drop，只有实时连接被掐 + 1 条未归因的即连即断。修复方案见卡。另：12-11「未写服务器」表述不准确——规则引擎（serverMove）在同步中会对命中邮件执行服务器侧移动，与日常使用行为一致但非零写入 |
 | R09 | 拉取失败自动重试：首次失败后 300ms 冷却，重试 10 次仍失败才通知 | 11-30 16:21 | ✅ | `8392a9d` |
 | R10 | 同步速度提到 Mail 插件水平（稳定 ~5MB/s、峰值 20MB/s），考虑把插件逻辑内置进 App | 12-01 14:41 / 14:44 | ❌ | 未做。插件基准 `mail_style.py` 实测一次取 5 万封 UID+FLAGS 的速度可复现 |
 | R11 | 同步进度条做成 Mail 式：**悬浮覆盖在雁信 logo 上**，显示总数，不许和新邮件按钮贴住 | 12-01 15:19 / 16:17 / 17:43 | ✅ | 0.1.54：`SyncProgress` 加 `round`，新一輪重建進度條並淡入、兩輪之間延遲 1.6s 才隱藏（不再閃跳）；下方新增「已收 X / 伺服器 Y」。待爹地解鎖後目視確認節奏 |

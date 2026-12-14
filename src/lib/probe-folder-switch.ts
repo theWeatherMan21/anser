@@ -105,6 +105,56 @@ export async function runFolderSwitchProbe(
   });
   if (bootToListMs === null) return;
 
+  // Direct-only evidence path: real list clicks, no reader-content injection.
+  if (tokens[0] === "__direct__") {
+    const runId = `direct-${Date.now()}`;
+    const trace = (stage: string, extra: Record<string, unknown> = {}) =>
+      void emit({ stage, runId, wall: Date.now(), mono: performance.now(), ...extra });
+    const state = () => ({ readerViewport: document.querySelectorAll("#mail-reader-content").length, conversationStream: document.querySelectorAll(".conversation-stream").length, turns: document.querySelectorAll("[data-mail-id]").length,
+      selected: document.querySelectorAll(".mail-row.selected, .mail-row.active, [aria-selected=true]").length });
+    const observer = new MutationObserver(() => trace("dom_change", state()));
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+      attributeFilter: ["class", "aria-selected"] });
+    document.addEventListener("click", (event) => {
+      if ((event.target as Element)?.closest(".mail-row-main")) trace("click_capture", state());
+    }, true);
+    let sampleCount = 0;
+    const positionTimer = window.setInterval(() => {
+      const viewport = document.querySelector<HTMLElement>("#mail-reader-content");
+      const stream = document.querySelector<HTMLElement>(".conversation-stream");
+      const heads = [...document.querySelectorAll<HTMLElement>("[data-mail-id]")];
+      const last = heads.at(-1);
+      trace("position_sample", { sample: sampleCount++, ...state(),
+        top: viewport?.scrollTop ?? null, height: viewport?.scrollHeight ?? null,
+        clientHeight: viewport?.clientHeight ?? null,
+        newestTop: last && viewport ? last.getBoundingClientRect().top - viewport.getBoundingClientRect().top : null,
+        opacity: stream ? getComputedStyle(stream).opacity : null,
+        locating: viewport?.closest(".locating") !== null });
+      if (sampleCount >= 1000) clearInterval(positionTimer);
+    }, 50);
+    const scheduled = performance.now();
+    trace("control_timer_scheduled", { delay: 1000 });
+    await new Promise<void>((resolve) => setTimeout(() => {
+      trace("control_timer_fired", { actualDelay: performance.now() - scheduled }); resolve();
+    }, 1000));
+
+    for (let repeat = 0; repeat < 3; repeat++) {
+      for (const index of [0, 1, 2]) {
+        const row = listRows()[index];
+        const button = row?.querySelector<HTMLElement>(".mail-row-main");
+        await emit({ stage: "direct_before_click", repeat, index,
+          target: hashText(row?.textContent ?? ""), wall: Date.now() });
+        if (!button) { await emit({ stage: "direct_missing", repeat, index }); continue; }
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        await wait(10000);
+        await emit({ stage: "direct_after_click", repeat, index, wall: Date.now(),
+          turns: document.querySelectorAll("[data-mail-id]").length });
+      }
+    }
+    await emit({ stage: "done", totalMs: Math.round(performance.now() - startedAt) });
+    return;
+  }
+
   // 2) 展开账号：文件夹行只在账号展开后挂载
   const account = document.querySelector<HTMLElement>(".nav-item.account-item");
   if (account) {

@@ -18,6 +18,7 @@ mod eml_input;
 mod file_associations;
 mod folder_health;
 mod idle;
+mod imap_trace;
 mod interface_language;
 mod local_folders;
 mod mail_formats;
@@ -2634,6 +2635,27 @@ fn queue_eml_arguments(app: &tauri::AppHandle, args: Vec<String>, cwd: &Path) ->
 
 pub fn run() {
     let builder = tauri::Builder::default();
+    // 诊断并行实例门控：ANSER_ALLOW_MULTI_INSTANCE=1 时跳过单实例插件，
+    // 允许同一 bundle 标识的隔离实例并行起（默认行为完全不变）。
+    // 背景：单实例锁以编译期 bundle 标识为准，与 Info.plist 无关，
+    // 两个诊断实例会互相静默退出；并行跑真实对账与 UI 取样时必须能共存。
+    let allow_multi_instance =
+        std::env::var("ANSER_ALLOW_MULTI_INSTANCE").as_deref() == Ok("1");
+    let builder = if allow_multi_instance {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            #[cfg(target_os = "windows")]
+            if notification_open::queue_arguments(app, &args) {
+                return;
+            }
+            let opening_link = mailto_entry::queue_arguments(app, &args);
+            let opening_mail = queue_eml_arguments(app, args, Path::new(&cwd));
+            if opening_link || !opening_mail {
+                show_main_window(app);
+            }
+        }))
+    };
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(tauri_plugin_deep_link::init());
     builder
@@ -2675,17 +2697,6 @@ pub fn run() {
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            #[cfg(target_os = "windows")]
-            if notification_open::queue_arguments(app, &args) {
-                return;
-            }
-            let opening_link = mailto_entry::queue_arguments(app, &args);
-            let opening_mail = queue_eml_arguments(app, args, Path::new(&cwd));
-            if opening_link || !opening_mail {
-                show_main_window(app);
-            }
-        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
