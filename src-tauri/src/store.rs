@@ -883,14 +883,43 @@ impl Store {
                 }
             }
         }
-        let count = self
-            .db()?
-            // 只算启用中的来源：停用的文件夹（已删/已隔离）不该进「已收」。
-            .query_row("SELECT count(*) FROM sources WHERE active=1", [], |row| {
+        let db = self.db()?;
+        // 进度条两侧必须同一口径：服务器侧的文件夹集合以 server-total:* 键为准
+        // （整箱扫描时逐文件夹写入），本地只数这些文件夹里的来源。
+        // 本地「已发送」（发送后落在本地 folder=Sent，服务器侧已发送往往叫
+        // Sent Messages 之类）不再算进「已收」，但邮件列表照常显示。
+        let folders: Vec<String> = {
+            let mut st = db
+                .prepare("SELECT substr(key, 14) FROM preferences WHERE key LIKE 'server-total:%'")
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            rows.filter_map(|r| r.ok()).filter(|f| !f.is_empty()).collect()
+        };
+        // 'server-total:' 前缀 13 字符，substr(key, 14) 取到的就是文件夹名本身。
+        debug_assert_eq!("server-total:".len(), 13);
+        let raw: i64 = if folders.is_empty() {
+            // 首次启动还没跑过整箱扫描时没有任何 server-total 记录；
+            // 退回全量本地计数，避免进度条两边一起归零。
+            db.query_row(
+                "SELECT count(*) FROM sources WHERE active=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(err)?
+        } else {
+            let sql = format!(
+                "SELECT count(*) FROM sources WHERE active=1 AND folder IN ({})",
+                vec!["?"; folders.len()].join(",")
+            );
+            let mut st = db.prepare(&sql).map_err(err)?;
+            st.query_row(rusqlite::params_from_iter(folders.iter()), |row| {
                 row.get::<_, i64>(0)
             })
-            .map(|count| count.max(0) as u32)
-            .map_err(err)?;
+            .map_err(err)?
+        };
+        let count = raw.max(0) as u32;
         *LOCAL_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, count));
         Ok(count)
     }
@@ -2332,4 +2361,111 @@ pub(crate) fn json_rows<T: serde::de::DeserializeOwned>(
         .map_err(err)?;
     rows.map(|r| serde_json::from_str(&r.map_err(err)?).map_err(err))
         .collect()
+}
+
+#[cfg(test)]
+mod progress_count_tests {
+    use super::*;
+
+    fn reset_count_cache() {
+        *LOCAL_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "anser-progress-count-{}-{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 7 封：INBOX 3、Sent 2、Reports 1、Trash 1。
+    fn seed(store: &Store) {
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a1','INBOX','1','m1'),('a1','INBOX','2','m2'),('a1','INBOX','3','m3'),
+                 ('a1','Sent','1','m4'),('a1','Sent','2','m5'),
+                 ('a1','Reports','1','m6'),('a1','Trash','1','m7')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn no_server_totals_falls_back_to_full_local_count() {
+        let root = temp_root("fallback");
+        let store = Store::new(root).unwrap();
+        seed(&store);
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 7);
+    }
+
+    #[test]
+    fn local_only_sent_folder_excluded_from_progress_count() {
+        // 用例：本地「已发送」(folder=Sent) 服务器侧没有同名文件夹。
+        // 服务器只有 INBOX/Reports/Trash → 已收只算这三夹，Sent 的 2 封不算。
+        let root = temp_root("sent-excluded");
+        let store = Store::new(root).unwrap();
+        seed(&store);
+        for (k, v) in [("server-total:INBOX", "3"), ("server-total:Reports", "1"), ("server-total:Trash", "1")] {
+            store.set_setting(k, v).unwrap();
+        }
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 5);
+        // 邮件列表口径不变：Sent 里的来源仍 active=1，能正常列出。
+        let n: i64 = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sources WHERE active=1 AND folder='Sent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn server_sent_folder_counts_on_both_sides() {
+        // 用例：本地和服务器各有一个已发送文件夹（同名 Sent）→ 两侧都算。
+        let root = temp_root("sent-both");
+        let store = Store::new(root).unwrap();
+        seed(&store);
+        for (k, v) in [
+            ("server-total:INBOX", "3"),
+            ("server-total:Reports", "1"),
+            ("server-total:Trash", "1"),
+            ("server-total:Sent", "2"),
+        ] {
+            store.set_setting(k, v).unwrap();
+        }
+        reset_count_cache();
+        assert_eq!(store.count_local_mail().unwrap(), 7);
+    }
+
+    #[test]
+    fn inactive_sources_never_counted() {
+        let root = temp_root("inactive");
+        let store = Store::new(root).unwrap();
+        seed(&store);
+        for (k, v) in [("server-total:INBOX", "3"), ("server-total:Trash", "1")] {
+            store.set_setting(k, v).unwrap();
+        }
+        store
+            .db()
+            .unwrap()
+            .execute("UPDATE sources SET active=0 WHERE folder='Reports'", [])
+            .unwrap();
+        reset_count_cache();
+        // Reports 已停用：服务器侧若它还挂着总数也不该靠本地凑数。
+        assert_eq!(store.count_local_mail().unwrap(), 4);
+    }
 }
