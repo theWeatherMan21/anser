@@ -40,6 +40,10 @@ struct FixtureFolder {
     drop_after_body: Option<u32>,
     /// Same as `drop_after_body` but on the header-only fetch path.
     drop_after_header: Option<u32>,
+    /// Deliver the FLAGS response for this UID and then drop the TCP connection
+    /// without a tagged response (used for a post-ingest disconnect whose
+    /// reconnect scan has no new mail).
+    drop_after_flags: Option<u32>,
     /// 断连故障持续存在（每次会话都断）：用于验证同轮重连额度用尽后
     /// 必须显式报「本轮收取未完成」。默认 false = 故障一次性（断一次后
     /// 自动清除，模拟服务器恢复，让同轮重连能成功收敛）。
@@ -57,6 +61,7 @@ impl FixtureFolder {
             search_empty: false,
             drop_after_body: None,
             drop_after_header: None,
+            drop_after_flags: None,
             persist_fault: false,
         }
     }
@@ -339,13 +344,31 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
                         format!("{tag} NO Fixture flags rejected\r\n").as_bytes(),
                     );
                 } else {
+                    let drop_uid = folder.drop_after_flags;
                     let mut seq = 0;
-                    for uid in parse_set(set) {
+                    let requested = parse_set(set);
+                    for uid in requested {
                         if folder.uids.contains(&uid) {
                             seq += 1;
                             out.extend_from_slice(
                                 format!("* {seq} FETCH (UID {uid} FLAGS ())\r\n").as_bytes(),
                             );
+                            if drop_uid == Some(uid) {
+                                if !folder.persist_fault {
+                                    if let Ok(mut guard) = folders.lock() {
+                                        if let Some(f) =
+                                            guard.iter_mut().find(|f| f.name == folder.name)
+                                        {
+                                            f.drop_after_flags = None;
+                                        }
+                                    }
+                                }
+                                // Deliver this UID's FLAGS response, then drop
+                                // before the tagged OK so the client sees EOF.
+                                let _ = peer.get_mut().write_all(&out);
+                                std::thread::sleep(Duration::from_millis(100));
+                                return;
+                            }
                         }
                     }
                     out.extend_from_slice(format!("{tag} OK Flags\r\n").as_bytes());
@@ -1044,6 +1067,82 @@ fn mid_header_fetch_connection_drop_recovers_within_the_same_round() {
     let folder = folders.lock().unwrap()[0].clone();
     let local = local_uids(&store, &account, "INBOX", 7);
     assert_folder_matches(&account, &folder, &local, "mid-drop-hdr-same-round");
+}
+
+/// 前一个文件夹已落库 N 封，后一个文件夹在断连后重连的末次扫描新增 0：
+/// 整轮返回值必须是 N（不得被末次尝试的 0 覆盖）；生产日志行也必须写出
+/// 「本轮新增 N、累计 N」，重试过程中不得再出现「本轮提前结束，下一轮重连继续」。
+#[test]
+fn same_round_reconnect_preserves_earlier_folder_new_count() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let account = fixture_account("uid-fixture-count");
+    store.save_account(&account).unwrap();
+    // INBOX 有 3 封：1 已本地存在；2、3 是前一个文件夹本轮真正新增并落库的 N=2。
+    store
+        .ingest(&account, "INBOX", "7:1", &raw_for("INBOX", 1), false)
+        .unwrap();
+    // Archive 的 10 本地已有；断连发生在重连前对它缓存的 FLAGS 回读上，
+    // 不是新邮件下载，所以重连末次扫描新增 0。
+    store
+        .ingest(&account, "Archive", "7:10", &raw_for("Archive", 10), false)
+        .unwrap();
+    let folders: FolderState = Arc::new(Mutex::new(vec![
+        FixtureFolder::new("INBOX", 7, &[1, 2, 3]),
+        FixtureFolder::new("Archive", 7, &[10]),
+    ]));
+    {
+        let mut guard = folders.lock().unwrap();
+        guard[1].drop_after_flags = Some(10);
+    }
+    let (result, written) = sync_account(&store, &account, &folders, &|| {}, None);
+    let added = result.expect("后夹断连应经同轮重连恢复，整轮不得报错");
+    let logins = written.iter().filter(|c| c.contains("LOGIN")).count();
+    assert!(
+        logins >= 2,
+        "必须在同一轮内重连（LOGIN ≥ 2）；logins={logins}"
+    );
+    assert_eq!(
+        added, 2,
+        "前一个文件夹已落库的 2 封不得被末次扫描的 0 覆盖；added={added}"
+    );
+    let local_inbox = local_uids(&store, &account, "INBOX", 7);
+    assert!(
+        local_inbox.contains(&2) && local_inbox.contains(&3),
+        "前夹新增的 UID 2、3 必须真实落库；local={local_inbox:?}"
+    );
+    let local_archive = local_uids(&store, &account, "Archive", 7);
+    assert!(
+        local_archive.contains(&10),
+        "后夹原有 UID 10 必须保留；local={local_archive:?}"
+    );
+    // 走生产同一日志函数：本轮新增 N、累计 N（同步轮次 1）。
+    let mut total = 0;
+    crate::log_sync_round(&store, 1, added, &mut total);
+    let db = store.db().unwrap();
+    let logged: String = db
+        .query_row(
+            "SELECT message FROM logs WHERE message LIKE '全部文件夹第 1 轮%' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        logged, "全部文件夹第 1 轮：新增 2 封，累计 2 封",
+        "日志必须同时写本轮新增 N、累计 N；logged={logged}"
+    );
+    let premature: String = db
+        .query_row(
+            "SELECT message FROM logs WHERE message LIKE '%本轮提前结束%' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    assert!(
+        premature.is_empty(),
+        "重试中不得再写「本轮提前结束，下一轮重连继续」；logged={premature}"
+    );
+    assert_read_only(&written, "同轮重连保留前夹新增计数");
 }
 
 /// 断连故障持续存在（persist_fault）：同轮重连额度（3 次）用尽后必须显式

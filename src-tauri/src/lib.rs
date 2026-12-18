@@ -1390,6 +1390,14 @@ fn sync_scope(
     let _ = app.emit("mail-updated", ());
     result
 }
+
+pub(crate) fn log_sync_round(store: &Store, round_no: u32, round: u32, count: &mut u32) {
+    *count += round;
+    let _ = store.log(&format!(
+        "全部文件夹第 {} 轮：新增 {} 封，累计 {} 封",
+        round_no, round, *count
+    ));
+}
 fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
     let mut count = 0;
     let mut errors = Vec::new();
@@ -1410,11 +1418,7 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
                 Err(e) => errors.push(format!("{}：{}", a.email, e)),
             }
         }
-        count += round;
-        let _ = store.log(&format!(
-            "全部文件夹第 {} 轮：新增 {} 封，累计 {} 封",
-            round_no, round, count
-        ));
+        log_sync_round(store, round_no, round, &mut count);
         if round == 0 || network::sync_cancelled() {
             break;
         }

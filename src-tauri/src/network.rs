@@ -1103,10 +1103,14 @@ pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
 ) -> Result<u32> {
     const SAME_ROUND_RECONNECTS: usize = 3;
     let mut reconnects = 0usize;
+    let mut count = 0u32;
     let cursor_key = format!("sync-cursor:{}", a.id);
     loop {
-        let attempt = sync_imap_scope_controlled(store, a, session, updated, only, control);
+        let attempt = sync_imap_scope_controlled_accumulated(
+            store, a, session, updated, only, control, &mut count,
+        );
         match attempt {
+            Ok(()) => return Ok(count),
             Err(reason)
                 if is_transport_failure(&reason)
                     && reconnects < SAME_ROUND_RECONNECTS
@@ -1140,7 +1144,7 @@ pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
                     a.email
                 ));
             }
-            other => return other,
+            other => return other.map(|()| count),
         }
     }
 }
@@ -1153,8 +1157,21 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     only: Option<&str>,
     control: Option<&Arc<ConnectionControl>>,
 ) -> Result<u32> {
+    let mut count = 0u32;
+    sync_imap_scope_controlled_accumulated(store, a, session, updated, only, control, &mut count)?;
+    Ok(count)
+}
+
+fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    control: Option<&Arc<ConnectionControl>>,
+    count: &mut u32,
+) -> Result<()> {
     let scope_started = std::time::Instant::now();
-    let mut count = 0;
     let mut selection_errors = Vec::new();
     let remote_folders = discover_remote_folders(&a.id, session)?;
     store.save_remote_folders(&a.id, &remote_folders)?;
@@ -1396,7 +1413,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                             &folder,
                             validity,
                             &header_batch,
-                            &mut count,
+                            count,
                             updated,
                             &mut remote_ids,
                             &mut cached_flags,
@@ -1598,7 +1615,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     .ingest_with_flags(&latest, &folder, &remote, raw, read, star)
                     .map_err(|e| format!("UID {uid}：{e}"))?;
                 if is_new {
-                    count += 1;
+                    *count += 1;
                     updated();
                 } else if flags.is_some()
                     && store.merge_remote_flags(
@@ -1638,7 +1655,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                 flush_header_batch!();
             }
             if only.is_some_and(|name| name.eq_ignore_ascii_case("INBOX")) {
-                let _ = store.log(&format!("{} 收件诊断：新邮件检查已完成，新增 {count} 封，目录阶段 {} 毫秒；继续回读旧邮件状态", a.email, scope_started.elapsed().as_millis()));
+                let _ = store.log(&format!("{} 收件诊断：新邮件检查已完成，新增 {} 封，目录阶段 {} 毫秒；继续回读旧邮件状态", a.email, *count, scope_started.elapsed().as_millis()));
             }
             if let Some(validity) = validity {
                 let cached = ids
@@ -1870,7 +1887,8 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
                     if auto_retry_uid(store, a, &folder, &failure_key, uid).is_ok() {
                         let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
                         updated();
-                        return Ok(1);
+                        *count += 1;
+                        return Ok(());
                     }
                     let envelope = fetch_uid_envelope(a, &folder, uid);
                     // 传输级失败（断连/超时）是连接问题，不是这一封邮件的问题。
@@ -1918,7 +1936,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
             // remaining folders on a dead connection.
             if is_transport_failure(&reason) {
                 let _ = store.log(&format!(
-                    "{} 文件夹「{folder}」{stage}失败：{reason}；本轮提前结束，下一轮重连继续",
+                    "{} 文件夹「{folder}」{stage}失败：{reason}；传输中断，中止本次扫描",
                     a.email
                 ));
                 // 如实冒泡，不得静默返回 Ok：断连轮没有完成，上层和用户都必须
@@ -1942,11 +1960,12 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     }
     if !selection_errors.is_empty() {
         return Err(format!(
-            "{}；其余文件夹已继续检查，本次新增 {count} 封邮件",
-            selection_errors.join("；")
+            "{}；其余文件夹已继续检查，本次新增 {} 封邮件",
+            selection_errors.join("；"),
+            *count
         ));
     }
-    Ok(count)
+    Ok(())
 }
 
 pub fn sync_with_updates(store: &Store, a: &Account, updated: impl Fn()) -> Result<u32> {
