@@ -1138,6 +1138,12 @@ pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
                     }
                 }
             }
+            Err(_) if account_stopped(store, a) => {
+                return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+            }
+            Err(_) if sync_cancelled() => {
+                return Ok(count);
+            }
             Err(reason) if is_transport_failure(&reason) => {
                 return Err(format!(
                     "{} 本轮收取未完成：同轮重连额度用尽（{SAME_ROUND_RECONNECTS} 次后仍中断：{reason}）；已收邮件已保留，缺项待下一轮补齐",
@@ -6353,7 +6359,7 @@ fn header_attachments(response: &[u8], uid: u32) -> Result<Option<bool>> {
 
 /// Transport failures kill the whole IMAP session: every later folder on that
 /// socket fails too, so the sweep stops and the next round reconnects.
-fn is_transport_failure(reason: &str) -> bool {
+pub(crate) fn is_transport_failure(reason: &str) -> bool {
     let lower = reason.to_lowercase();
     [
         "connection lost",

@@ -1319,3 +1319,189 @@ fn trace_scenario(drop_after_body: Option<u32>) -> (Vec<String>, Vec<crate::imap
     );
     (events, structured)
 }
+
+/// §3 最小可复现与全夹验收（R08 / R12）：
+/// - 账号 A：INBOX 预先对齐，Archive 远端比本地多 1 封（UID 11）；
+/// - 账号 B：同名夹 INBOX / Archive，独立 UID 空间，Archive 远端多 1 封（UID 202）；
+/// - 账号 C：已停用（enabled=false），不得被扫描或计入。
+/// 先证明仅扫 INBOX 路径（sync_mail/sync_inboxes 语义）不会补齐 Archive；
+/// 再经由统一全夹入口 run_sync_all_loop 验证：非 INBOX 缺件补齐、停用账号跳过、
+/// 再次触发幂等 0 新增、中途取消不报成功、重连耗尽明确报未完成并保留已收。
+#[test]
+fn topbar_full_folder_sync_recovers_non_inbox_and_handles_cancel_and_incomplete() {
+    crate::network::clear_sync_cancel();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+
+    let mut acc_a = fixture_account("sync-all-a");
+    acc_a.enabled = true;
+    let mut acc_b = fixture_account("sync-all-b");
+    acc_b.enabled = true;
+    let mut acc_c = fixture_account("sync-all-disabled");
+    acc_c.enabled = false;
+    store.save_account(&acc_a).unwrap();
+    store.save_account(&acc_b).unwrap();
+    store.save_account(&acc_c).unwrap();
+
+    // 预置本地：两启用账号 INBOX 已对齐，Archive 各缺 1 封。
+    store
+        .ingest(&acc_a, "INBOX", "7:1", &raw_for("INBOX", 1), false)
+        .unwrap();
+    store
+        .ingest(&acc_a, "Archive", "7:10", &raw_for("Archive", 10), false)
+        .unwrap();
+    store
+        .ingest(&acc_b, "INBOX", "9:101", &raw_for("INBOX", 101), false)
+        .unwrap();
+    store
+        .ingest(&acc_b, "Archive", "9:201", &raw_for("Archive", 201), false)
+        .unwrap();
+
+    let folders_a: FolderState = Arc::new(Mutex::new(vec![
+        FixtureFolder::new("INBOX", 7, &[1]),
+        FixtureFolder::new("Archive", 7, &[10, 11]),
+    ]));
+    let folders_b: FolderState = Arc::new(Mutex::new(vec![
+        FixtureFolder::new("INBOX", 9, &[101]),
+        FixtureFolder::new("Archive", 9, &[201, 202]),
+    ]));
+    let folders_c: FolderState = Arc::new(Mutex::new(vec![
+        FixtureFolder::new("INBOX", 11, &[301]),
+        FixtureFolder::new("Archive", 11, &[302]),
+    ]));
+
+    // 1) 对照：旧路径仅扫 INBOX（sync_mail 语义）→ Archive 完全不会被 EXAMINE，缺件仍在。
+    let (res_a_inbox, cmds_a_inbox) =
+        sync_account(&store, &acc_a, &folders_a, &|| {}, Some("INBOX"));
+    assert_eq!(res_a_inbox.unwrap(), 0);
+    assert!(
+        !cmds_a_inbox.iter().any(|c| c.contains("EXAMINE") && c.contains("Archive")),
+        "INBOX 路径不得扫描 Archive；cmds={cmds_a_inbox:?}"
+    );
+    assert_eq!(local_uids(&store, &acc_a, "Archive", 7), vec![10]);
+
+    // 2) 新路径：统一全夹入口 run_sync_all_loop（sync_all_folders / sync_all 共用核心）。
+    let visited_accounts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let visited_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let outcome = crate::run_sync_all_loop(&store, 10, |account| {
+        visited_accounts.lock().unwrap().push(account.id.clone());
+        let state = if account.id == acc_a.id {
+            &folders_a
+        } else if account.id == acc_b.id {
+            &folders_b
+        } else {
+            &folders_c
+        };
+        let (res, cmds) = sync_account(&store, &account, state, &|| {}, None);
+        assert_read_only(&cmds, "topbar-full-folder-sync");
+        visited_cmds.lock().unwrap().extend(cmds);
+        match res {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e)),
+        }
+    });
+
+    assert_eq!(outcome.status, "completed", "全夹补齐应收敛完成：{outcome:?}");
+    assert_eq!(outcome.added, 2, "账号 A/B 的 Archive 各补 1 封，共 2 封");
+    assert!(outcome.errors.is_empty());
+    assert!(
+        !outcome.totals_pending,
+        "全部启用账号的可选夹已扫齐，统计不应再待更新"
+    );
+    assert!(
+        !visited_accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == &acc_c.id),
+        "停用账号不得进入全夹扫描"
+    );
+    for (acc, fstate) in [(&acc_a, &folders_a), (&acc_b, &folders_b)] {
+        for folder in fstate.lock().unwrap().iter() {
+            let local = local_uids(&store, acc, &folder.name, folder.validity);
+            assert_folder_matches(acc, folder, &local, "full-folder-sync");
+        }
+    }
+
+    // 3) 同一批再点一次：幂等，不重复新增，稳定完成。
+    let second = crate::run_sync_all_loop(&store, 10, |account| {
+        let state = if account.id == acc_a.id {
+            &folders_a
+        } else {
+            &folders_b
+        };
+        let (res, cmds) = sync_account(&store, &account, state, &|| {}, None);
+        assert_read_only(&cmds, "topbar-full-folder-sync-repeat");
+        match res {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e)),
+        }
+    });
+    assert_eq!(second.status, "completed");
+    assert_eq!(second.added, 0);
+    assert_eq!(second.rounds, 1);
+
+    // 4) 中途取消：不得报 completed，已收邮件保留。
+    folders_a.lock().unwrap()[1].uids.push(12);
+    folders_b.lock().unwrap()[1].uids.push(203);
+    let cancelled = crate::run_sync_all_loop(&store, 10, |account| {
+        let state = if account.id == acc_a.id {
+            &folders_a
+        } else {
+            &folders_b
+        };
+        let (res, _) = sync_account(&store, &account, state, &|| {}, None);
+        // 账号 A 收完后立即触发用户取消，账号 B 不应继续且结果必须为 cancelled。
+        if account.id == acc_a.id {
+            crate::network::request_sync_cancel();
+        }
+        match res {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e)),
+        }
+    });
+    crate::network::clear_sync_cancel();
+    assert_eq!(
+        cancelled.status, "cancelled",
+        "中途取消绝不得报 completed：{cancelled:?}"
+    );
+    assert_eq!(cancelled.added, 1, "取消前已收的 1 封必须保留计入");
+    assert!(local_uids(&store, &acc_a, "Archive", 7).contains(&12));
+    assert!(!local_uids(&store, &acc_b, "Archive", 9).contains(&203));
+
+    // 5) 持续断连耗尽同轮重连额度：必须明确报 incomplete，已收来源不丢。
+    {
+        let mut guard = folders_b.lock().unwrap();
+        guard[1].drop_after_body = Some(203);
+        guard[1].persist_fault = true;
+    }
+    let incomplete = crate::run_sync_all_loop(&store, 10, |account| {
+        let state = if account.id == acc_a.id {
+            &folders_a
+        } else {
+            &folders_b
+        };
+        let (res, cmds) = sync_account(&store, &account, state, &|| {}, None);
+        assert_read_only(&cmds, "topbar-full-folder-sync-incomplete");
+        match res {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e)),
+        }
+    });
+    assert_eq!(
+        incomplete.status, "incomplete",
+        "重连额度用尽不得报 completed：{incomplete:?}"
+    );
+    assert!(
+        incomplete
+            .errors
+            .iter()
+            .any(|e| e.contains("本轮收取未完成")),
+        "错误摘要须说明本轮收取未完成：{:?}",
+        incomplete.errors
+    );
+    assert!(
+        local_uids(&store, &acc_b, "Archive", 9).contains(&202),
+        "此前已收来源必须保留"
+    );
+}

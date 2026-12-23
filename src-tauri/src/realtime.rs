@@ -3,6 +3,7 @@
 //! connection, matching how desktop clients keep a single inbox session. Inbox
 //! jobs for other accounts, historical folders and manual checks stay separate.
 use crate::{auth, idle::ConnectionControl, models::*, network, store::Store};
+use tauri::Emitter;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -215,8 +216,14 @@ fn spawn_worker(
                 // 知澜 924：连接挂上只说明监听在线，还不能证明能收信。
                 // 若侧栏还挂着断线告警，先改成「连接已恢复，正在补查」；
                 // 补查成功由 sync_scope 收尾清掉，再失败被新错误覆盖。
-                if let Err(error) = store.mark_reconnect_pending(&current) {
-                    let _ = store.log(&format!("{email} 重连提示更新失败：{error}"));
+                match store.mark_reconnect_pending(&current) {
+                    Ok(true) => {
+                        let _ = app.emit("mail-updated", ());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = store.log(&format!("{email} 重连提示更新失败：{error}"));
+                    }
                 }
             };
             let result = auth::credentials(&current).and_then(|secret| {

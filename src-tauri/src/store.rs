@@ -106,10 +106,77 @@ fn count_sources_for_pairs(
     })
 }
 
+fn read_account_enabled_map(c: &rusqlite::Connection) -> rusqlite::Result<(Vec<String>, HashSet<String>)> {
+    let mut st = c.prepare("SELECT id, coalesce(json_extract(data,'$.enabled'),1) FROM accounts")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?;
+    let mut all = Vec::new();
+    let mut enabled = HashSet::new();
+    for row in rows {
+        let (id, is_enabled) = row?;
+        if is_enabled {
+            enabled.insert(id.clone());
+        }
+        all.push(id);
+    }
+    Ok((all, enabled))
+}
+
+fn count_enabled_sources(
+    c: &rusqlite::Connection,
+    enabled_accounts: &HashSet<String>,
+) -> rusqlite::Result<i64> {
+    if enabled_accounts.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = vec!["?"; enabled_accounts.len()].join(",");
+    let sql = format!(
+        "SELECT count(*) FROM sources WHERE active=1 AND account_id IN ({placeholders})"
+    );
+    let mut st = c.prepare(&sql)?;
+    st.query_row(rusqlite::params_from_iter(enabled_accounts.iter()), |row| {
+        row.get::<_, i64>(0)
+    })
+}
+
+fn count_sources_for_pairs_scoped(
+    c: &rusqlite::Connection,
+    pairs: &[(Option<String>, String)],
+    enabled_accounts: &HashSet<String>,
+) -> rusqlite::Result<i64> {
+    if enabled_accounts.is_empty() {
+        return Ok(0);
+    }
+    if pairs.is_empty() {
+        return count_enabled_sources(c, enabled_accounts);
+    }
+    let mut conds: Vec<String> = Vec::with_capacity(pairs.len());
+    let mut args: Vec<String> = Vec::with_capacity(pairs.len() * 2 + enabled_accounts.len());
+    for (acc, folder) in pairs {
+        if let Some(a) = acc {
+            conds.push("(account_id = ? AND folder = ?)".to_string());
+            args.push(a.clone());
+            args.push(folder.clone());
+        } else {
+            let placeholders = vec!["?"; enabled_accounts.len()].join(",");
+            conds.push(format!("(folder = ? AND account_id IN ({placeholders}))"));
+            args.push(folder.clone());
+            args.extend(enabled_accounts.iter().cloned());
+        }
+    }
+    let sql = format!(
+        "SELECT count(*) FROM sources WHERE active=1 AND ({})",
+        conds.join(" OR ")
+    );
+    let mut st = c.prepare(&sql)?;
+    st.query_row(rusqlite::params_from_iter(args.iter()), |row| {
+        row.get::<_, i64>(0)
+    })
+}
+
 /// 进度条两个数的完整口径（知澜 912）：同一读快照里取两边，
-/// 并判断统计是否完整——有账号还没有任何 server-total 记录（未刷新/
-/// 失败待恢复）时 complete=false，前端显示「统计待更新」，不把部分合计
-/// 当全量。多账号下只剩旧键也判不完整（旧键归属不明，本就不可信）。
+/// 并判断统计是否完整——区分「尚未知（启用账号从未 LIST）」、
+/// 「成功列出但无可选目录」与「已取得全部可选目录统计」；停用账号与
+/// 已移出可选范围的旧键不计入总数，旧格式键一律判待更新。
 #[derive(Debug, Clone)]
 pub struct SyncTotals {
     pub server_total: u32,
@@ -123,63 +190,120 @@ impl Store {
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(err)?;
-        let accounts = read_account_ids(&tx).map_err(err)?;
-        let mut st = tx
-            .prepare("SELECT key, data FROM preferences WHERE key LIKE 'server-total:%'")
-            .map_err(err)?;
-        let rows = st
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(err)?;
-        let mut pairs: Vec<(Option<String>, String)> = Vec::new();
-        let mut server_total: u64 = 0;
-        for row in rows {
-            let (key, data) = row.map_err(err)?;
-            let (acc, folder) = parse_server_total_key(&key, &accounts);
-            if folder.is_empty() {
-                continue;
+        let (all_accounts, enabled_accounts) = read_account_enabled_map(&tx).map_err(err)?;
+        if enabled_accounts.is_empty() {
+            return Ok(SyncTotals {
+                server_total: 0,
+                local_count: 0,
+                complete: false,
+            });
+        }
+        // 已完成过 LIST 的账号集合：优先读显式标记，兼容历史直接写入 remote_folders 的库。
+        let mut listed_accounts: HashSet<String> = HashSet::new();
+        {
+            let mut st_listed = tx
+                .prepare("SELECT key FROM preferences WHERE key LIKE 'remote-folders-listed:%'")
+                .map_err(err)?;
+            let lrows = st_listed
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            for row in lrows {
+                let key = row.map_err(err)?;
+                if let Some(acc) = key.strip_prefix("remote-folders-listed:") {
+                    if !acc.is_empty() {
+                        listed_accounts.insert(acc.to_string());
+                    }
+                }
             }
-            server_total = server_total.saturating_add(data.parse::<u64>().unwrap_or(0));
-            pairs.push((acc, folder));
         }
-        drop(st);
-        let local_count = count_sources_for_pairs(&tx, &pairs)
-            .map(|n| n.max(0) as u32)
-            .map_err(err)?;
-        let has_legacy = pairs.iter().any(|(a, _)| a.is_none());
-        // 知澜 924：判据细化到「启用账号 × 其可选远端文件夹」全覆盖——
-        // 两账号都刷了收件箱、归档夹还挂着旧统计时（4/3），不得标完整。
-        // 归属不明的旧键一律待更新；某账号还没列出任何可选文件夹也算未知。
-        let mut expected: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut st2 = tx
-            .prepare(
-                "SELECT rf.account_id, rf.name FROM remote_folders rf
-                 JOIN accounts a ON a.id = rf.account_id
-                 WHERE json_extract(a.data,'$.enabled') != 0
-                   AND json_extract(rf.data,'$.selectable') != 0",
-            )
-            .map_err(err)?;
-        let frows = st2
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(err)?;
-        for row in frows {
-            let (acc, folder) = row.map_err(err)?;
-            expected.insert((acc, folder));
+        {
+            let mut st_rf_acc = tx
+                .prepare("SELECT DISTINCT account_id FROM remote_folders")
+                .map_err(err)?;
+            let arows = st_rf_acc
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            for row in arows {
+                listed_accounts.insert(row.map_err(err)?);
+            }
         }
-        drop(st2);
-        let covered_pairs: std::collections::HashSet<(String, String)> = pairs
+        let mut expected: HashSet<(String, String)> = HashSet::new();
+        {
+            let mut st2 = tx
+                .prepare(
+                    "SELECT rf.account_id, rf.name FROM remote_folders rf
+                     JOIN accounts a ON a.id = rf.account_id
+                     WHERE coalesce(json_extract(a.data,'$.enabled'),1) != 0
+                       AND json_extract(rf.data,'$.selectable') != 0",
+                )
+                .map_err(err)?;
+            let frows = st2
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            for row in frows {
+                let (acc, folder) = row.map_err(err)?;
+                expected.insert((acc, folder));
+            }
+        }
+        let any_account_unknown = enabled_accounts
             .iter()
-            .filter_map(|(a, f)| a.as_ref().map(|a| (a.clone(), f.clone())))
-            .collect();
-        // 账号表空且无键：冷启动，没有可统计的全量 → 不完整。
-        let complete = !accounts.is_empty()
-            && !has_legacy
-            && !expected.is_empty()
-            && expected.is_subset(&covered_pairs);
+            .any(|acc| !listed_accounts.contains(acc));
+
+        let mut pairs: Vec<(Option<String>, String)> = Vec::new();
+        let mut covered_pairs: HashSet<(String, String)> = HashSet::new();
+        let mut server_total: u64 = 0;
+        let mut has_legacy = false;
+        {
+            let mut st = tx
+                .prepare("SELECT key, data FROM preferences WHERE key LIKE 'server-total:%'")
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (key, data) = row.map_err(err)?;
+                let (acc, folder) = parse_server_total_key(&key, &all_accounts);
+                if folder.is_empty() {
+                    continue;
+                }
+                match acc {
+                    Some(a) => {
+                        // 停用账号不计入进度统计。
+                        if !enabled_accounts.contains(&a) {
+                            continue;
+                        }
+                        // 已列出目录的账号：只计当前可选目录，忽略已删除或变不可选的旧键。
+                        if listed_accounts.contains(&a)
+                            && !expected.contains(&(a.clone(), folder.clone()))
+                        {
+                            continue;
+                        }
+                        server_total = server_total.saturating_add(data.parse::<u64>().unwrap_or(0));
+                        covered_pairs.insert((a.clone(), folder.clone()));
+                        pairs.push((Some(a), folder));
+                    }
+                    None => {
+                        has_legacy = true;
+                        server_total = server_total.saturating_add(data.parse::<u64>().unwrap_or(0));
+                        pairs.push((None, folder));
+                    }
+                }
+            }
+        }
+
+        let local_count = if pairs.is_empty() && !any_account_unknown {
+            // 所有启用账号都已完成 LIST 且确实没有可选目录：两侧均为 0，不把本地独有夹算进来。
+            0
+        } else {
+            count_sources_for_pairs_scoped(&tx, &pairs, &enabled_accounts)
+                .map(|n| n.max(0) as u32)
+                .map_err(err)?
+        };
+        let complete = !any_account_unknown && !has_legacy && expected.is_subset(&covered_pairs);
         Ok(SyncTotals {
             server_total: server_total.min(u32::MAX as u64) as u32,
             local_count,
@@ -684,13 +808,17 @@ impl Store {
         tx.commit().map_err(err)?;
         Ok(enabled)
     }
-    /// 实时连接挂上时的侧栏提示（知澜 924）：连接已恢复但还没证明能收信，
-    /// 显示「连接已恢复，正在补查」；补查成功由 sync_scope 的正常收尾清掉，
-    /// 补查再失败则被新错误覆盖。告警干净（error 为空）时不打扰。
-    pub fn mark_reconnect_pending(&self, account: &Account) -> Result<()> {
+    /// 实时连接挂上时的侧栏提示（知澜 924）：在 Immediate 事务内条件更新——
+    /// 仅当账号仍启用、连接配置未变，且当前告警属于断线/传输错误时，才改为
+    /// 「连接已恢复，正在补查」；绝不覆盖认证/配额等非断线错误或并发修改的设置。
+    /// 返回是否实际写入变更，便于调用方按需推送 mail-updated。
+    pub fn mark_reconnect_pending(&self, account: &Account) -> Result<bool> {
         const RECONNECT_PENDING: &str = "连接已恢复，正在补查";
-        let db = self.db()?;
-        let data: Option<String> = db
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let data: Option<String> = tx
             .query_row(
                 "SELECT data FROM accounts WHERE id=?1",
                 [&account.id],
@@ -698,19 +826,27 @@ impl Store {
             )
             .optional()
             .map_err(err)?;
+        let mut changed = false;
         if let Some(data) = data {
             let mut current: Account = serde_json::from_str(&data).map_err(err)?;
-            if current.error.is_none() || current.error.as_deref() == Some(RECONNECT_PENDING) {
-                return Ok(());
+            if current.enabled && current.same_connection(account) {
+                if let Some(existing) = current.error.as_deref() {
+                    if existing != RECONNECT_PENDING
+                        && crate::network::is_transport_failure(existing)
+                    {
+                        current.error = Some(RECONNECT_PENDING.to_string());
+                        tx.execute(
+                            "UPDATE accounts SET data=?2 WHERE id=?1",
+                            params![account.id, serde_json::to_string(&current).map_err(err)?],
+                        )
+                        .map_err(err)?;
+                        changed = true;
+                    }
+                }
             }
-            current.error = Some(RECONNECT_PENDING.to_string());
-            db.execute(
-                "UPDATE accounts SET data=?2 WHERE id=?1",
-                params![account.id, serde_json::to_string(&current).map_err(err)?],
-            )
-            .map_err(err)?;
         }
-        Ok(())
+        tx.commit().map_err(err)?;
+        Ok(changed)
     }
 
     // A completed sync may have begun before local preferences were edited.
@@ -801,6 +937,14 @@ impl Store {
                 .map_err(err)?;
             tx.execute("DELETE FROM remote_folders WHERE account_id=?1", [&a.id])
                 .map_err(err)?;
+            tx.execute(
+                "DELETE FROM preferences WHERE key=?1 OR key LIKE ?2",
+                params![
+                    format!("remote-folders-listed:{}", a.id),
+                    format!("server-total:{}:%", a.id)
+                ],
+            )
+            .map_err(err)?;
             tx.execute("DELETE FROM folder_mappings WHERE account_id=?1", [&a.id])
                 .map_err(err)?;
             tx.execute("DELETE FROM folder_retention WHERE account_id=?1", [&a.id])
@@ -840,6 +984,14 @@ impl Store {
             .map_err(err)?;
         db.execute("DELETE FROM remote_folders WHERE account_id=?1", [id])
             .map_err(err)?;
+        db.execute(
+            "DELETE FROM preferences WHERE key=?1 OR key LIKE ?2",
+            params![
+                format!("remote-folders-listed:{id}"),
+                format!("server-total:{id}:%")
+            ],
+        )
+        .map_err(err)?;
         db.execute("DELETE FROM folder_retention WHERE account_id=?1", [id])
             .map_err(err)?;
         db.execute("DELETE FROM sync_failures WHERE account_id=?1", [id])
@@ -2972,5 +3124,217 @@ mod progress_count_tests {
             parse_server_total_key("server-total:INBOX", &accounts),
             (None, "INBOX".into())
         );
+    }
+
+    /// §4.3 反例 1：账号 A 已列出并统计，账号 B 已启用但从未 LIST（目录表无行）→ 必须判待更新。
+    #[test]
+    fn enabled_account_without_list_blocks_complete() {
+        let root = temp_root("unlisted-account");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        add_account(&store, "b@y");
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO remote_folders(account_id,name,data) VALUES('a@x','INBOX','{\"selectable\":true}')",
+                [],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES('a@x','INBOX','1','m1')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(
+            !t.complete,
+            "已启用账号 b@y 从未列出目录，不得误报统计完整"
+        );
+        assert_eq!(t.server_total, 1);
+        assert_eq!(t.local_count, 1);
+    }
+
+    fn test_remote_folder(account_id: &str, name: &str, selectable: bool) -> RemoteFolder {
+        RemoteFolder {
+            account_id: account_id.into(),
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: Some("/".into()),
+            selectable,
+            sync_error: None,
+            roles: if name.eq_ignore_ascii_case("INBOX") {
+                vec![FolderRole::Inbox]
+            } else {
+                vec![]
+            },
+            detected_roles: None,
+        }
+    }
+
+    /// §4.3 反例 2：账号 B 成功 LIST 但确实无可选目录 → 区分「成功列出但为空」与「尚未知」。
+    #[test]
+    fn listed_empty_account_does_not_block_complete() {
+        let root = temp_root("listed-empty");
+        let store = Store::new(root).unwrap();
+        let mut a = crate::tests::account();
+        a.id = "a@x".into();
+        a.email = "a@x".into();
+        let mut b = crate::tests::account();
+        b.id = "b@y".into();
+        b.email = "b@y".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        store
+            .save_remote_folders(&a.id, &[test_remote_folder(&a.id, "INBOX", true)])
+            .unwrap();
+        // 账号 B 成功 LIST 但为空（无可选目录）。
+        store.save_remote_folders(&b.id, &[]).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES('a@x','INBOX','1','m1')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(
+            t.complete,
+            "b@y 已明确列出且无可选目录，不应阻塞整体统计完整"
+        );
+        assert_eq!(t.server_total, 1);
+        assert_eq!(t.local_count, 1);
+    }
+
+    /// §4.3 反例 3：停用账号的旧 server-total 键与本地来源不得计入进度总数，也不阻塞完整。
+    #[test]
+    fn disabled_account_excluded_from_progress_totals() {
+        let root = temp_root("disabled-excluded");
+        let store = Store::new(root).unwrap();
+        add_account(&store, "a@x");
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO accounts(id,data) VALUES('b@y','{\"enabled\":false}')",
+                [],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO remote_folders(account_id,name,data) VALUES
+                 ('a@x','INBOX','{\"selectable\":true}'),
+                 ('b@y','INBOX','{\"selectable\":true}')",
+                [],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1'),('b@y','INBOX','1','m2'),('b@y','INBOX','2','m3')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        store.set_setting("server-total:b@y:INBOX", "5").unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete, "停用账号不应影响统计完整性");
+        assert_eq!(t.server_total, 1, "停用账号的服务器计数不得计入");
+        assert_eq!(t.local_count, 1, "停用账号的本地来源不得计入");
+    }
+
+    /// §4.3 反例 4：移出范围（删除或变不可选）的文件夹旧键不得污染总数；恢复后回到完整。
+    #[test]
+    fn removed_and_non_selectable_folder_stale_totals_excluded() {
+        let root = temp_root("removed-folder");
+        let store = Store::new(root).unwrap();
+        let mut a = crate::tests::account();
+        a.id = "a@x".into();
+        a.email = "a@x".into();
+        store.save_account(&a).unwrap();
+        store
+            .save_remote_folders(
+                &a.id,
+                &[
+                    test_remote_folder(&a.id, "INBOX", true),
+                    test_remote_folder(&a.id, "OldArchive", true),
+                ],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id) VALUES
+                 ('a@x','INBOX','1','m1'),('a@x','OldArchive','1','m2')",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:a@x:INBOX", "1").unwrap();
+        store.set_setting("server-total:a@x:OldArchive", "9").unwrap();
+
+        // 服务端移除了 OldArchive，并新增不可选容器 Container。
+        store
+            .save_remote_folders(
+                &a.id,
+                &[
+                    test_remote_folder(&a.id, "INBOX", true),
+                    test_remote_folder(&a.id, "Container", false),
+                ],
+            )
+            .unwrap();
+        let t = store.sync_progress_totals().unwrap();
+        assert!(t.complete);
+        assert_eq!(t.server_total, 1, "已移出范围的 OldArchive 旧键不得继续计入");
+        assert_eq!(t.local_count, 1, "已移出范围的 OldArchive 本地来源不得继续计入");
+    }
+
+    /// §4.3 反例 5：mark_reconnect_pending 不得覆盖非断线错误，且不得覆盖并发修改的账号配置。
+    #[test]
+    fn mark_reconnect_pending_preserves_non_disconnect_error_and_config() {
+        let root = temp_root("reconnect-guard");
+        let store = Store::new(root).unwrap();
+        let mut account = crate::tests::account();
+        account.id = "a1".into();
+        account.email = "a@x".into();
+        account.name = "Initial".into();
+        account.error = Some("认证失败：用户名或密码错误".into());
+        store.save_account(&account).unwrap();
+
+        let _ = store.mark_reconnect_pending(&account).unwrap();
+        let current = store.account("a1").unwrap();
+        assert_eq!(
+            current.error.as_deref(),
+            Some("认证失败：用户名或密码错误"),
+            "非断线错误不得被重连回调覆盖为「连接已恢复，正在补查」"
+        );
+
+        // 模拟并发修改了账号名与连接错误：必须保留最新账号名，仅条件替换断线错误。
+        let mut updated = current.clone();
+        updated.name = "Renamed".into();
+        updated.error = Some("文件夹「INBOX」：Connection Lost".into());
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE accounts SET data=?2 WHERE id=?1",
+                params![updated.id, serde_json::to_string(&updated).unwrap()],
+            )
+            .unwrap();
+        // 用旧快照 account 调用（旧 name = "Initial"），不得回写旧 name！
+        let _ = store.mark_reconnect_pending(&account).unwrap();
+        let after = store.account("a1").unwrap();
+        assert_eq!(after.name, "Renamed", "不得覆盖并发更新的账号属性");
+        assert_eq!(after.error.as_deref(), Some("连接已恢复，正在补查"));
     }
 }

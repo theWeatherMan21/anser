@@ -66,6 +66,7 @@ impl Store {
         let owner = account_in(&tx, account)?;
         let mappings = read_mappings(&tx, account)?;
         let mut normalized = std::collections::BTreeMap::new();
+        let mut selectable_names = std::collections::HashSet::new();
         for folder in folders {
             let mut folder = folder.clone();
             normalize_folder(&mut folder);
@@ -77,7 +78,11 @@ impl Store {
                     .unwrap_or_else(|| folder.roles.clone()),
             );
             apply_mappings(&mut folder, &mappings);
+            let is_selectable = folder.selectable;
             let data = serde_json::to_string(&folder).map_err(err)?;
+            if is_selectable {
+                selectable_names.insert(folder.name.clone());
+            }
             if normalized.insert(folder.name, data).is_some() {
                 return Err("服务器返回了同名文件夹".into());
             }
@@ -112,6 +117,32 @@ impl Store {
                     params![account, name, data],
                 )
                 .map_err(err)?;
+            }
+        }
+        // 记录该账号已完成一次完整 LIST：区分「从未列出（尚未知）」与「成功列出但无可选目录」。
+        tx.execute(
+            "INSERT INTO preferences(key,data) VALUES(?1,'1')
+             ON CONFLICT(key) DO UPDATE SET data='1'",
+            params![format!("remote-folders-listed:{account}")],
+        )
+        .map_err(err)?;
+        // 清理已移出可选范围（已删除或变不可选）的文件夹旧 server-total 键，避免污染统计。
+        let total_prefix = format!("server-total:{account}:");
+        let stale_keys = {
+            let mut q = tx
+                .prepare("SELECT key FROM preferences WHERE key LIKE ?1")
+                .map_err(err)?;
+            let rows = q
+                .query_map([format!("{total_prefix}%")], |row| row.get::<_, String>(0))
+                .map_err(err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
+        };
+        for key in stale_keys {
+            if let Some(folder) = key.strip_prefix(&total_prefix) {
+                if !selectable_names.contains(folder) {
+                    tx.execute("DELETE FROM preferences WHERE key=?1", [&key])
+                        .map_err(err)?;
+                }
             }
         }
         tx.commit().map_err(err)

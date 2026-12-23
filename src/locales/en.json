@@ -2183,6 +2183,9 @@
   "account.reconcileUnreachable": "unavailable",
   "mail.sync.stopAll": "Stop syncing",
   "mail.sync.allDone": "All caught up, {value0} new messages",
+  "mail.sync.allDonePending": "{value0} new messages saved; some folder totals are still pending",
+  "mail.sync.allCancelled": "Sync stopped, {value0} new messages saved",
+  "mail.sync.allIncomplete": "Full folder sync did not complete, {value0} new messages saved; {value1}",
   "mail.sync.folderOnly": "Sync only this folder",
   "compose.translateNotConfigured": "AI translation is off. Turn it on in Settings → AI assistant and save a model configuration."
 }

@@ -1335,6 +1335,18 @@ fn sync_scope(
         return Ok(0);
     }
     match &result {
+        Ok(count) if network::sync_cancelled() => {
+            let _ = store.log(&format!(
+                "{} {}已按用户要求停止，本次已保存 {} 封邮件，用时 {} 秒",
+                account.email,
+                scope,
+                count,
+                started_at.elapsed().as_secs()
+            ));
+            notifications::received(store, app, &prior, checkpoint.get());
+            let _ = app.emit("mail-updated", ());
+            return result;
+        }
         Ok(count) => {
             account.last_sync = Some(chrono::Utc::now().to_rfc3339());
             account.error = None;
@@ -1391,40 +1403,168 @@ fn sync_scope(
     result
 }
 
+const MAX_SYNC_ALL_ROUNDS: u32 = 500;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAllOutcome {
+    pub added: u32,
+    pub rounds: u32,
+    pub status: String,
+    pub errors: Vec<String>,
+    pub totals_pending: bool,
+}
+
+struct SweepActiveGuard;
+impl SweepActiveGuard {
+    fn enter() -> Self {
+        // 补历史期间把收件箱轮询退到 10 分钟一次，整轮补历史期间只顺序追加 WAL，
+        // 离开作用域无论正常结束、取消还是异常都恢复原状。
+        network::set_sweep_active(true);
+        Store::set_no_auto_checkpoint(true);
+        Self
+    }
+}
+impl Drop for SweepActiveGuard {
+    fn drop(&mut self) {
+        network::set_sweep_active(false);
+        Store::set_no_auto_checkpoint(false);
+    }
+}
+
 pub(crate) fn log_sync_round(store: &Store, round_no: u32, round: u32, count: &mut u32) {
-    *count += round;
+    *count = count.saturating_add(round);
     let _ = store.log(&format!(
         "全部文件夹第 {} 轮：新增 {} 封，累计 {} 封",
         round_no, round, *count
     ));
 }
-fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
-    let mut count = 0;
+
+fn sync_totals_pending(store: &Store) -> bool {
+    store
+        .sync_progress_totals()
+        .map(|totals| !totals.complete)
+        .unwrap_or(true)
+}
+
+/// 全夹收取的核心多轮循环：统一由这里管理轮次上限、取消、新增累计与最终状态，
+/// 避免前端再包一层 500 次循环，也避免取消或部分失败被误报成「已收到对齐」。
+pub(crate) fn run_sync_all_loop<F>(
+    store: &Store,
+    max_rounds: u32,
+    mut sync_account: F,
+) -> SyncAllOutcome
+where
+    F: FnMut(Account) -> (u32, Option<String>),
+{
+    let mut added = 0u32;
+    let mut rounds = 0u32;
     let mut errors = Vec::new();
-    // 「收到对齐」：一轮下来一封新的都没有，才算追平；否则接着跑下一轮。
-    // 以前只跑一轮（每文件夹 300 秒上限），14 万封要手动点上百次刷新。
-    // 现在点一次刷新就一直收，中途再点一次就是停止（sync_cancelled）。
-    let mut round_no = 0u32;
-    // 补历史期间把收件箱轮询退到 10 分钟一次，补完恢复。
-    network::set_sweep_active(true);
-    // 整轮补历史期间只顺序追加 WAL，不往 4.5GB 主库里随机写。
-    Store::set_no_auto_checkpoint(true);
+    let mut cancelled = network::sync_cancelled();
+    let mut budget_exhausted = false;
+
+    if cancelled {
+        return SyncAllOutcome {
+            added,
+            rounds,
+            status: "cancelled".into(),
+            errors,
+            totals_pending: sync_totals_pending(store),
+        };
+    }
+
     loop {
-        round_no += 1;
-        let mut round = 0u32;
-        for a in store.accounts()?.into_iter().filter(|a| a.enabled) {
-            match sync_one(store, app, a.clone()) {
-                Ok(n) => round += n,
-                Err(e) => errors.push(format!("{}：{}", a.email, e)),
+        if rounds >= max_rounds {
+            budget_exhausted = true;
+            break;
+        }
+        let accounts = match store.accounts() {
+            Ok(list) => list.into_iter().filter(|a| a.enabled).collect::<Vec<_>>(),
+            Err(error) => {
+                errors.push(error);
+                break;
+            }
+        };
+        rounds += 1;
+        errors.clear();
+        let mut round_added = 0u32;
+        for account in accounts {
+            if network::sync_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let email = account.email.clone();
+            let (saved, error) = sync_account(account);
+            round_added = round_added.saturating_add(saved);
+            if let Some(err_msg) = error {
+                errors.push(format!("{email}：{err_msg}"));
             }
         }
-        log_sync_round(store, round_no, round, &mut count);
-        if round == 0 || network::sync_cancelled() {
+        log_sync_round(store, rounds, round_added, &mut added);
+        if network::sync_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let has_backlog = store
+            .setting("sync-backlog")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if round_added == 0 && (!has_backlog || !errors.is_empty()) {
             break;
         }
     }
-    network::set_sweep_active(false);
-    Store::set_no_auto_checkpoint(false);
+
+    let totals_pending = sync_totals_pending(store);
+    let status = if cancelled {
+        "cancelled"
+    } else if !errors.is_empty() || budget_exhausted {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    SyncAllOutcome {
+        added,
+        rounds,
+        status: status.into(),
+        errors,
+        totals_pending,
+    }
+}
+
+fn sync_all_with_options(
+    store: &Store,
+    app: &tauri::AppHandle,
+    include_watched_inbox: bool,
+) -> SyncAllOutcome {
+    let outcome = {
+        let _sweep_guard = SweepActiveGuard::enter();
+        run_sync_all_loop(store, MAX_SYNC_ALL_ROUNDS, |account| {
+            let watched_inbox = include_watched_inbox
+                && account.protocol == "imap"
+                && realtime::inbox_watched(&account.id);
+            let mut saved = 0u32;
+            let mut account_errors = Vec::new();
+            match sync_one(store, app, account.clone()) {
+                Ok(n) => saved = saved.saturating_add(n),
+                Err(error) => account_errors.push(error),
+            }
+            // 手动「全部文件夹同步」时，若 INBOX 归 IDLE 监听独占而被全夹扫跳过，
+            // 仍须显式补查一次 INBOX 并在结束后重启该账号监听，避免漏掉收件箱。
+            if watched_inbox && !network::sync_cancelled() {
+                match sync_inbox(store, app, account) {
+                    Ok(n) => saved = saved.saturating_add(n),
+                    Err(error) => account_errors.push(error),
+                }
+            }
+            let error = if account_errors.is_empty() {
+                None
+            } else {
+                Some(account_errors.join("；"))
+            };
+            (saved, error)
+        })
+    };
     // 收完一次性写回并截断 WAL：唯一一次大的随机写，放在用户不等的时刻。
     if let Err(e) = store.checkpoint_wal() {
         let _ = store.log(&format!("收完写回 WAL 失败：{e}"));
@@ -1438,23 +1578,26 @@ fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
         }
     }
     let _ = app.emit("mail-updated", ());
-    if errors.is_empty() {
-        Ok(count)
+    outcome
+}
+
+fn sync_all(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
+    let outcome = sync_all_with_options(store, app, false);
+    if outcome.errors.is_empty() {
+        Ok(outcome.added)
     } else {
-        Err(format!("已保存 {count} 封；{}", errors.join("；")))
+        Err(format!(
+            "已保存 {} 封；{}",
+            outcome.added,
+            outcome.errors.join("；")
+        ))
     }
 }
-fn sync_inboxes(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
-    // Explicit refresh checks inboxes first. Historical folders continue
-    // through the background sweep and their individual refresh action.
-    let accounts = store
-        .accounts()?
-        .into_iter()
-        .filter(|a| a.enabled)
-        .collect::<Vec<_>>();
+
+fn flush_pending_keychain_writes(store: &Store, accounts: &[Account]) {
     // This path only runs from a user action (toolbar, tray menu or finishing
     // account setup), so a deferred Keychain write may prompt once here.
-    for account in &accounts {
+    for account in accounts {
         if !auth::pending_write(&account.id) {
             continue;
         }
@@ -1471,6 +1614,17 @@ fn sync_inboxes(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
             }
         }
     }
+}
+
+fn sync_inboxes(store: &Store, app: &tauri::AppHandle) -> Result<u32> {
+    // Explicit refresh checks inboxes first. Historical folders continue
+    // through the background sweep and their individual refresh action.
+    let accounts = store
+        .accounts()?
+        .into_iter()
+        .filter(|a| a.enabled)
+        .collect::<Vec<_>>();
+    flush_pending_keychain_writes(store, &accounts);
     std::thread::scope(|scope| {
         let jobs = accounts
             .into_iter()
@@ -1515,6 +1669,36 @@ async fn sync_mail(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> 
     tauri::async_runtime::spawn_blocking(move || sync_inboxes(&store, &app))
         .await
         .map_err(err)?
+}
+#[tauri::command]
+async fn sync_all_folders(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<SyncAllOutcome> {
+    let store = state.store.clone();
+    let gate = state.gate.clone();
+    network::clear_sync_cancel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let accounts = store
+            .accounts()?
+            .into_iter()
+            .filter(|a| a.enabled)
+            .collect::<Vec<_>>();
+        flush_pending_keychain_writes(&store, &accounts);
+        let _guard = gate.lock().map_err(err)?;
+        if network::sync_cancelled() {
+            return Ok(SyncAllOutcome {
+                added: 0,
+                rounds: 0,
+                status: "cancelled".into(),
+                errors: Vec::new(),
+                totals_pending: sync_totals_pending(&store),
+            });
+        }
+        Ok(sync_all_with_options(&store, &app, true))
+    })
+    .await
+    .map_err(err)?
 }
 #[tauri::command]
 async fn save_draft(state: tauri::State<'_, AppState>, draft: Compose) -> Result<()> {
@@ -3197,6 +3381,7 @@ pub fn run() {
             open_archive_tier,
             account_action,
             sync_mail,
+            sync_all_folders,
             save_draft,
             list_drafts,
             delete_draft,

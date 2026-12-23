@@ -27,7 +27,7 @@ import {
   TaskPanelExpansionContext,
 } from "./components/task-panel-header";
 import { SettingsLayout } from "./components/settings-layout";
-import type { FolderRecon } from "./lib/types";
+import type { FolderRecon, SyncAllOutcome } from "./lib/types";
 import { EmlViewer } from "./components/eml-viewer";
 import { MailStorageStatus } from "./components/mail-storage-status";
 import {
@@ -1920,24 +1920,44 @@ export default function App({
     }
   }
 
-  // 顶栏唯一那个刷新：收全部、一直收到各文件夹都追平服务器为止。
-  // sync_mail 只跑「一轮」（每个文件夹最多 300 秒预算），一轮结束就返回，
-  // 所以这里循环调它，直到某一轮一分新邮件都没进。点按钮再点一次即停止。
+  // 顶栏「全部文件夹同步」：由后端 sync_all_folders 统一负责全夹扫描、
+  // 多轮收敛、互斥与取消，不再由前端循环调用只查 INBOX 的 sync_mail。
   async function syncAll() {
     if (syncingAll || demo || publicPreview) return;
     stopAllRequested.current = false;
     setSyncingAll(true);
-    void call("resume_sync").catch(() => {});
-    let total = 0;
     try {
-      for (let round = 0; round < 500; round += 1) {
-        if (stopAllRequested.current) break;
-        const count = await call<number>("sync_mail");
-        total += count;
-        await refresh();
-        if (count === 0) break;
+      const outcome = await call<SyncAllOutcome>("sync_all_folders");
+      await refresh();
+      if (stopAllRequested.current || outcome.status === "cancelled") {
+        toast.info(
+          t("mail.sync.allCancelled", {
+            value0: outcome.added.toLocaleString(),
+          }),
+        );
+      } else if (outcome.status === "incomplete") {
+        const detail =
+          outcome.errors.join("；") || t("mail.sync.mailNotComplete");
+        toast.error(
+          t("mail.sync.allIncomplete", {
+            value0: outcome.added.toLocaleString(),
+            value1: detail,
+          }),
+          { duration: 8000 },
+        );
+      } else if (outcome.totalsPending) {
+        toast.info(
+          t("mail.sync.allDonePending", {
+            value0: outcome.added.toLocaleString(),
+          }),
+        );
+      } else {
+        toast.success(
+          t("mail.sync.allDone", {
+            value0: outcome.added.toLocaleString(),
+          }),
+        );
       }
-      toast.success(t("mail.sync.allDone", { value0: total.toLocaleString() }));
     } catch (error) {
       toast.error(String(error), { duration: 8000 });
     } finally {

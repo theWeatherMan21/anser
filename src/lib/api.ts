@@ -388,6 +388,15 @@ export async function call<T = void>(
       case "sync_remote_folder":
         result = 0;
         break;
+      case "sync_all_folders":
+        result = {
+          added: 0,
+          rounds: 1,
+          status: "completed",
+          errors: [],
+          totalsPending: false,
+        };
+        break;
 
       case "mail_conversation": {
         const selected = demo.messages.find((m) => m.id === args.id);
@@ -1681,6 +1690,7 @@ export async function call<T = void>(
         "mail_metadata",
         "account_folders",
         "sync_remote_folder",
+        "sync_all_folders",
         "list_drafts",
         "list_contacts",
         "get_preferences",

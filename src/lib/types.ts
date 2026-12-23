@@ -452,3 +452,11 @@ export interface RetentionBudget {
     error: string | null;
   }[];
 }
+
+export interface SyncAllOutcome {
+  added: number;
+  rounds: number;
+  status: "completed" | "cancelled" | "incomplete";
+  errors: string[];
+  totalsPending: boolean;
+}
