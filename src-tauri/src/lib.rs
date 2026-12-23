@@ -2842,7 +2842,7 @@ async fn open_external_mail_window(
             label.clone(),
             tauri::WebviewUrl::App("index.html".into()),
         )
-        .title("雁信")
+        .title("Weather Observatory")
         .inner_size(1100.0, 820.0)
         .min_inner_size(700.0, 560.0);
         #[cfg(target_os = "macos")]
@@ -3146,7 +3146,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .app_name("雁信")
+                .app_name("Weather Observatory")
                 .args(["--autostart"])
                 .build(),
         )
@@ -3189,7 +3189,7 @@ pub fn run() {
                 "INFO",
                 "startup",
                 &format!(
-                    "Anser {} starting on {}/{}",
+                    "Weather Observatory {} starting on {}/{}",
                     env!("CARGO_PKG_VERSION"),
                     std::env::consts::OS,
                     std::env::consts::ARCH
@@ -3696,7 +3696,7 @@ pub fn run() {
             check_pgp_compose
         ])
         .build(tauri::generate_context!())
-        .expect("failed to build Anser")
+        .expect("failed to build Weather Observatory")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Ready) {
                 let opening_mail = app
@@ -3714,7 +3714,7 @@ pub fn run() {
                         .and_then(|window| window.is_visible().ok())
                         .unwrap_or(false);
                     let _ = state.store.log(&format!(
-                        "雁信 {} 启动完成，主窗口{}",
+                        "Weather Observatory {} 启动完成，主窗口{}",
                         app.package_info().version,
                         if visible { "已显示" } else { "尚未显示" }
                     ));

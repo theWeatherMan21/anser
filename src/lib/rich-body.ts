@@ -2,6 +2,11 @@ import { t } from "./i18n";
 export const BODY_FONTS = [
   {
     group: "compose.font.chineseFonts",
+    label: "compose.font.pingfangSc",
+    value: "'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif",
+  },
+  {
+    group: "compose.font.chineseFonts",
     label: "compose.font.simsun",
     value: "SimSun, 'Songti SC', serif",
   },
@@ -24,6 +29,11 @@ export const BODY_FONTS = [
     group: "compose.font.chineseFonts",
     label: "compose.font.microsoftYahei",
     value: "'Microsoft YaHei', 'PingFang SC', sans-serif",
+  },
+  {
+    group: "compose.font.latinFonts",
+    label: "compose.font.helveticaNeue",
+    value: "'Helvetica Neue', Helvetica, Arial, sans-serif",
   },
   {
     group: "compose.font.latinFonts",
@@ -69,6 +79,22 @@ export const BODY_FONTS = [
 export const BODY_SIZES = [
   8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
 ];
+
+export function stepFontSize(current: string, delta: 1 | -1): string {
+  const match = /([\d.]+)/.exec(current || "");
+  const numeric = match ? Number(match[1]) : 14;
+  let nearest = 0;
+  let bestDistance = Infinity;
+  for (let i = 0; i < BODY_SIZES.length; i++) {
+    const distance = Math.abs(BODY_SIZES[i] - numeric);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      nearest = i;
+    }
+  }
+  const nextIndex = Math.max(0, Math.min(BODY_SIZES.length - 1, nearest + delta));
+  return `${BODY_SIZES[nextIndex]}pt`;
+}
 export const MAX_INLINE_IMAGE = 10 * 1024 * 1024;
 export type BodyImage = { src: string; name: string };
 export const isImagePath = (path: string) =>

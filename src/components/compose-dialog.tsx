@@ -54,7 +54,9 @@ import {
   FileUp,
   Languages,
   ArrowRight,
+  Type,
 } from "lucide-react";
+import { composeShortcut, mailShortcutKeys } from "@/lib/mail-shortcuts";
 import {
   Dialog,
   DialogContent,
@@ -183,7 +185,8 @@ export function ComposeDialog({
   );
   const [expanded, setExpanded] = useState(false),
     [planning, setPlanning] = useState(false),
-    [planTime, setPlanTime] = useState(localDateTime);
+    [planTime, setPlanTime] = useState(localDateTime),
+    [showFormatBar, setShowFormatBar] = useState(true);
   const persistence = useRef<Promise<void>>(Promise.resolve());
   const closingNow = useRef(false);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -945,6 +948,71 @@ export function ComposeDialog({
       </Tooltip>
     </div>
   );
+  useEffect(() => {
+    if (!draft || !value) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (interactionLocked.current) return;
+      if (
+        document.querySelector(
+          '[role="alertdialog"], [role="menu"], [role="listbox"]',
+        )
+      )
+        return;
+      const action = composeShortcut(event);
+      if (!action) return;
+      if (action === "send") {
+        const current = latest.current;
+        if (
+          !current ||
+          !native ||
+          isDemo() ||
+          forwardLoading ||
+          imageBusy.current ||
+          current.forwardSource ||
+          current.externalForwardToken
+        )
+          return;
+        event.preventDefault();
+        void queue();
+      } else if (action === "saveDraft") {
+        const current = latest.current;
+        if (!current) return;
+        event.preventDefault();
+        if (autosaveTimer.current) {
+          clearTimeout(autosaveTimer.current);
+          autosaveTimer.current = null;
+        }
+        if (!hasDraftContent(current)) return;
+        void persist(async () => {
+          if (closingNow.current || latest.current?.id !== current.id) return;
+          await call("save_draft", { draft: current });
+          if (latest.current?.id === current.id && !closingNow.current) {
+            setSaved(true);
+            toast.success(t("compose.shortcut.savedDraft"));
+          }
+        }).catch((e) => toast.error(String(e)));
+      } else if (action === "attach") {
+        event.preventDefault();
+        void attach();
+      } else if (action === "toggleFormat") {
+        const current = latest.current;
+        if (!current || imageBusy.current) return;
+        event.preventDefault();
+        const nextFormat = composeFormat(current) === "plain" ? "rich" : "plain";
+        changeFormat(nextFormat);
+      } else if (action === "toggleBcc") {
+        event.preventDefault();
+        setExtra((prev) => {
+          const next = !prev;
+          if (next) requestAnimationFrame(() => document.getElementById("cc")?.focus());
+          return next;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
   async function attach() {
     if (!native || isDemo()) {
       toast.info(t("compose.addRealAttachmentsDesktop"));
@@ -1016,7 +1084,20 @@ export function ComposeDialog({
                     ? t("compose.forwardMessage")
                     : t("compose.compose")}
               </DialogTitle>
-              <div>
+              <div className="compose-heading-actions">
+                {richMode && (
+                  <Toggle
+                    size="sm"
+                    className="compose-format-toggle"
+                    pressed={showFormatBar}
+                    aria-label={t("compose.toolbar.toggleFormatBar")}
+                    title={t("compose.toolbar.toggleFormatBar")}
+                    onPressedChange={setShowFormatBar}
+                  >
+                    <Type className="size-3.5" />
+                    <span>{t("compose.toolbar.formatBarAa")}</span>
+                  </Toggle>
+                )}
                 <Button
                   type="button"
                   variant="ghost"
@@ -1221,6 +1302,7 @@ export function ComposeDialog({
                               <RichEditor
                                 ref={richEditor}
                                 dark={dark}
+                                showToolbar={showFormatBar}
                                 key={`${value.id}-${format}`}
                                 body={value.body}
                                 html={
@@ -1525,6 +1607,7 @@ export function ComposeDialog({
               <div className="compose-footer">
                 <Button
                   aria-busy={sending}
+                  title={`${t("compose.sendMessage")} · ${mailShortcutKeys.send}`}
                   disabled={
                     sending ||
                     closing ||
@@ -1613,6 +1696,7 @@ export function ComposeDialog({
                   )}
                 <Button
                   variant="outline"
+                  title={`${t("compose.addAttachment")} · ${mailShortcutKeys.attach}`}
                   onClick={() => void attach()}
                   disabled={sending || closing}
                 >

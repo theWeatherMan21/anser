@@ -2721,7 +2721,7 @@ describe("reading unread mail within its current category", () => {
     await click(settingsButton);
     const aboutTab =
       [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) =>
-        tab.textContent?.includes("关于雁信"),
+        tab.textContent?.includes("关于 Weather Observatory"),
       ) ?? null;
     expect(aboutTab).toBeTruthy();
     await click(aboutTab);
@@ -3580,7 +3580,7 @@ it("switches interface language without remounting settings or altering unsaved 
     expect(
       host.querySelector(".settings-section:not([hidden])")?.textContent,
     ).toContain("Interface language");
-    await click(tab("About Anser"));
+    await click(tab("About Weather Observatory"));
     await click(tab("Reading & composing"));
     expect(
       host.querySelector(".settings-section:not([hidden])")?.contains(input),

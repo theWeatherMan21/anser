@@ -32,14 +32,14 @@ const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "macos")]
-const LOCKED: &str = "无法解锁雁信凭据库；已停止重复授权，请解锁系统钥匙串后退出并重新打开雁信";
+const LOCKED: &str = "无法解锁 Weather Observatory 凭据库；已停止重复授权，请解锁系统钥匙串后退出并重新打开 Weather Observatory";
 #[cfg(not(target_os = "macos"))]
-const LOCKED: &str = "无法访问系统凭据存储；已停止重复请求，请登录系统后重新打开雁信";
+const LOCKED: &str = "无法访问系统凭据存储；已停止重复请求，请登录系统后重新打开 Weather Observatory";
 const KEYCHAIN_UNAVAILABLE: &str =
-    "无法访问系统登录钥匙串；未读取或改动雁信凭据库，请解锁后退出并重新打开雁信";
+    "无法访问系统登录钥匙串；未读取或改动 Weather Observatory 凭据库，请解锁后退出并重新打开 Weather Observatory";
 const LEGACY: &str = "旧版凭据未获当前应用授权；原记录已保留，请重新连接该账号或重新填写对应密钥，不会逐项弹出钥匙串授权";
 const CREATE_FAILED: &str =
-    "无法创建本地凭据库；请确认登录钥匙串已解锁且数据目录可写后重新打开雁信，原有凭据未被改动";
+    "无法创建本地凭据库；请确认登录钥匙串已解锁且数据目录可写后重新打开 Weather Observatory，原有凭据未被改动";
 const WRITE_FAILED: &str = "凭据库保存失败；原有凭据未被替换。请确认登录钥匙串已解锁且数据目录可写";
 const KEY_FAILED: &str = "无法读取本地凭据库密钥；请确认登录钥匙串已解锁。原有凭据未被改动";
 const CORRUPT: &str =
@@ -67,7 +67,7 @@ fn parse_document(raw: &str) -> Result<Document> {
     let document: Document = serde_json::from_str(raw)
         .map_err(|_| "凭据库格式损坏，原记录已保留，请勿重新创建或覆盖")?;
     if document.version != 1 {
-        return Err("凭据库版本不受支持，请更新雁信".into());
+        return Err("凭据库版本不受支持，请更新 Weather Observatory".into());
     }
     Ok(document)
 }

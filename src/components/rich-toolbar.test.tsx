@@ -124,3 +124,70 @@ it("inserts the table selected from the toolbar grid and edits its row", async (
     toolbar.remove();
   }
 });
+
+it("exposes font family, font size steppers, style marks, colors, and alignment directly on the toolbar", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const body = document.createElement("div");
+  const toolbar = document.createElement("div");
+  document.body.append(body, toolbar);
+  const editor = new Editor({
+    element: body,
+    extensions: richExtensions(),
+    content: "<p>Hello Mail</p>",
+  });
+  const root = createRoot(toolbar);
+  try {
+    editor.commands.setTextSelection({ from: 1, to: 11 });
+    await act(async () =>
+      root.render(
+        <TooltipProvider>
+          <RichToolbar
+            editor={editor}
+            disabled={false}
+            imageBusy={false}
+            onImage={() => {}}
+            onLink={() => {}}
+            searchOpen={false}
+            onSearchOpen={() => {}}
+          />
+        </TooltipProvider>,
+      ),
+    );
+    expect(toolbar.querySelector('[aria-label="正文字体"]')?.textContent).toContain("默认字体");
+    expect(toolbar.querySelector('[aria-label="正文字号"]')?.textContent).toContain("14 pt");
+    expect(toolbar.querySelector('[aria-label="加粗"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="斜体"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="下划线"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="删除线"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="字体颜色"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="高亮颜色"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="居中对齐"]')).toBeTruthy();
+
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="放大字号"]')!.click(),
+    );
+    expect(editor.getHTML()).toContain("font-size: 16pt");
+
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="缩小字号"]')!.click(),
+    );
+    expect(editor.getHTML()).toContain("font-size: 14pt");
+
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="加粗"]')!.click(),
+    );
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="斜体"]')!.click(),
+    );
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="居中对齐"]')!.click(),
+    );
+    expect(editor.getHTML()).toContain("<strong><em>Hello Mail</em></strong>");
+    expect(editor.getHTML()).toContain("text-align: center");
+  } finally {
+    await act(async () => root.unmount());
+    editor.destroy();
+    body.remove();
+    toolbar.remove();
+  }
+});

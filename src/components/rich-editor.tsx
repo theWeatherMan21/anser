@@ -52,6 +52,7 @@ import {
   readBodyImage,
   inlineImageBytes,
   isImagePath,
+  stepFontSize,
   type BodyImage,
 } from "@/lib/rich-body";
 
@@ -79,6 +80,7 @@ export function RichEditor({
   readImages,
   ref,
   dark = false,
+  showToolbar = true,
 }: {
   body: string;
   html: string;
@@ -92,6 +94,7 @@ export function RichEditor({
   readImages: (paths: string[]) => Promise<BodyImage[]>;
   ref?: Ref<RichEditorHandle>;
   dark?: boolean;
+  showToolbar?: boolean;
 }) {
   const aiEnabled = useAiEnabled();
   const [repairOpen, setRepairOpen] = useState(false);
@@ -129,16 +132,132 @@ export function RichEditor({
         "aria-placeholder": t("compose.editor.writeEmailUnableypeMarkdown"),
       },
       handleKeyDown: (_view, event) => {
-        if (
-          (event.metaKey || event.ctrlKey) &&
-          event.key.toLowerCase() === "f" &&
-          !event.altKey &&
-          !event.shiftKey &&
-          !event.isComposing &&
-          !latest.current.disabled
-        ) {
+        if (event.isComposing || latest.current.disabled) return false;
+        const mod = event.metaKey || event.ctrlKey;
+        if (!mod) return false;
+        const key = event.key.toLowerCase();
+        const code = event.code;
+        const current = instance.current;
+
+        if (key === "f" && !event.altKey && !event.shiftKey) {
           event.preventDefault();
           setSearchOpen(true);
+          return true;
+        }
+        if (!current) return false;
+
+        // Apple Mail formatting shortcuts
+        if (
+          !event.altKey &&
+          (key === "=" || key === "+" || code === "Equal")
+        ) {
+          event.preventDefault();
+          const size = current.getAttributes("textStyle").fontSize || "14pt";
+          current.chain().focus().setFontSize(stepFontSize(size, 1)).run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === "-" || code === "Minus")
+        ) {
+          event.preventDefault();
+          const size = current.getAttributes("textStyle").fontSize || "14pt";
+          current.chain().focus().setFontSize(stepFontSize(size, -1)).run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === "k" || code === "KeyK")
+        ) {
+          event.preventDefault();
+          setHref(current.getAttributes("link").href || "https://");
+          setLinkError("");
+          setLinkDialog({
+            from: current.state.selection.from,
+            to: current.state.selection.to,
+          });
+          return true;
+        }
+        if (
+          !event.altKey &&
+          event.shiftKey &&
+          (key === "x" || code === "KeyX")
+        ) {
+          event.preventDefault();
+          current.chain().focus().toggleStrike().run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          event.shiftKey &&
+          (key === "{" || code === "BracketLeft")
+        ) {
+          event.preventDefault();
+          current.chain().focus().setTextAlign("left").run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          event.shiftKey &&
+          (key === "|" || code === "Backslash")
+        ) {
+          event.preventDefault();
+          current.chain().focus().setTextAlign("center").run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          event.shiftKey &&
+          (key === "}" || code === "BracketRight")
+        ) {
+          event.preventDefault();
+          current.chain().focus().setTextAlign("right").run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === "'" || code === "Quote")
+        ) {
+          event.preventDefault();
+          current.chain().focus().setBlockquote().run();
+          return true;
+        }
+        if (
+          event.altKey &&
+          !event.shiftKey &&
+          (key === "'" || code === "Quote")
+        ) {
+          event.preventDefault();
+          current.chain().focus().unsetBlockquote().run();
+          return true;
+        }
+        if (
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === "]" || code === "BracketRight")
+        ) {
+          event.preventDefault();
+          if (current.can().sinkListItem("listItem")) {
+            current.chain().focus().sinkListItem("listItem").run();
+          } else {
+            current.chain().focus().setBlockquote().run();
+          }
+          return true;
+        }
+        if (
+          !event.altKey &&
+          !event.shiftKey &&
+          (key === "[" || code === "BracketLeft")
+        ) {
+          event.preventDefault();
+          if (current.can().liftListItem("listItem")) {
+            current.chain().focus().liftListItem("listItem").run();
+          } else {
+            current.chain().focus().unsetBlockquote().run();
+          }
           return true;
         }
         return false;
@@ -315,78 +434,82 @@ export function RichEditor({
     <TooltipProvider>
       <div className="rich-editor">
         <style>{composeEditorCss(dark)}</style>
-        <RichToolbar
-          bodyActions={bodyActions}
-          tableAction={
-            <RichTableMenu
-              editor={editor}
-              disabled={disabled || imageBusy}
-              dialog={tableDialog}
-              onDialog={openTableDialog}
-            />
-          }
-          assistantAction={
-            aiEnabled &&
-            assistantHost && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    ref={repairToggle}
-                    type="button"
-                    variant={repairOpen ? "secondary" : "ghost"}
-                    size="icon-sm"
-                    aria-label={t("compose.editor.aiAssistant")}
-                    aria-expanded={repairOpen}
-                    disabled={disabled || imageBusy || repairDisabled}
-                    onClick={() => {
-                      if (repairOpen) closeAssistant();
-                      else {
-                        onOpenAssistant?.();
-                        setRepairOpen(true);
-                      }
-                    }}
-                  >
-                    <Sparkles />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {t("compose.editor.aiAssistant")}
-                </TooltipContent>
-              </Tooltip>
-            )
-          }
-          editor={editor}
-          disabled={disabled}
-          imageBusy={imageBusy}
-          searchOpen={searchOpen}
-          onSearchOpen={setSearchOpen}
-          onLink={() => {
-            setHref(editor.getAttributes("link").href || "https://");
-            setLinkError("");
-            setLinkDialog({
-              from: editor.state.selection.from,
-              to: editor.state.selection.to,
-            });
-          }}
-          onImage={() =>
-            void insertImages(async () => {
-              const { open } = await import("@tauri-apps/plugin-dialog");
-              const selected = await open({
-                multiple: true,
-                filters: [
-                  {
-                    name: t("compose.editor.bodyImages"),
-                    extensions: ["png", "jpg", "jpeg", "gif", "webp"],
-                  },
-                ],
+        {showToolbar ? (
+          <RichToolbar
+            bodyActions={bodyActions}
+            tableAction={
+              <RichTableMenu
+                editor={editor}
+                disabled={disabled || imageBusy}
+                dialog={tableDialog}
+                onDialog={openTableDialog}
+              />
+            }
+            assistantAction={
+              aiEnabled &&
+              assistantHost && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      ref={repairToggle}
+                      type="button"
+                      variant={repairOpen ? "secondary" : "ghost"}
+                      size="icon-sm"
+                      aria-label={t("compose.editor.aiAssistant")}
+                      aria-expanded={repairOpen}
+                      disabled={disabled || imageBusy || repairDisabled}
+                      onClick={() => {
+                        if (repairOpen) closeAssistant();
+                        else {
+                          onOpenAssistant?.();
+                          setRepairOpen(true);
+                        }
+                      }}
+                    >
+                      <Sparkles />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {t("compose.editor.aiAssistant")}
+                  </TooltipContent>
+                </Tooltip>
+              )
+            }
+            editor={editor}
+            disabled={disabled}
+            imageBusy={imageBusy}
+            searchOpen={searchOpen}
+            onSearchOpen={setSearchOpen}
+            onLink={() => {
+              setHref(editor.getAttributes("link").href || "https://");
+              setLinkError("");
+              setLinkDialog({
+                from: editor.state.selection.from,
+                to: editor.state.selection.to,
               });
-              if (!selected) return [];
-              return latest.current.readImages(
-                Array.isArray(selected) ? selected : [selected],
-              );
-            })
-          }
-        />
+            }}
+            onImage={() =>
+              void insertImages(async () => {
+                const { open } = await import("@tauri-apps/plugin-dialog");
+                const selected = await open({
+                  multiple: true,
+                  filters: [
+                    {
+                      name: t("compose.editor.bodyImages"),
+                      extensions: ["png", "jpg", "jpeg", "gif", "webp"],
+                    },
+                  ],
+                });
+                if (!selected) return [];
+                return latest.current.readImages(
+                  Array.isArray(selected) ? selected : [selected],
+                );
+              })
+            }
+          />
+        ) : (
+          <div className="format-toolbar format-toolbar-slim">{bodyActions}</div>
+        )}
         <div className="rich-editor-content">
           <RichImageControls
             editor={editor}
@@ -438,7 +561,7 @@ export function RichEditor({
           <DialogContent
             onCloseAutoFocus={(e) => {
               e.preventDefault();
-              editor.commands.focus();
+              if (!editor.isDestroyed) editor.commands.focus();
             }}
           >
             <DialogHeader>

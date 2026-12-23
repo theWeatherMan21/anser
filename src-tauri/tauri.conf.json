@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "雁信",
+  "productName": "Weather Observatory",
   "version": "0.1.55",
   "identifier": "dev.maildesk.desktop",
   "build": {
@@ -15,7 +15,7 @@
         "label": "main",
         "visible": false,
         "devtools": true,
-        "title": "雁信",
+        "title": "Weather Observatory",
         "width": 1380,
         "height": 900,
         "minWidth": 1000,

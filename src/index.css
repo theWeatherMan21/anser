@@ -48,34 +48,35 @@
   --duration-normal: 200ms;
   --default-transition-duration: var(--duration-fast);
   --default-transition-timing-function: var(--ease-out);
-  --background: oklch(1 0 0);
-  --foreground: #19241e;
-  --card: #fff;
+  --background: #ffffff;
+  --foreground: #1d1d1f;
+  --card: #ffffff;
   --popover: var(--card);
   --field: var(--background);
-  --primary: #315f50;
-  --primary-foreground: #fff;
-  --destructive: #a63430;
-  --destructive-foreground: #fff;
-  --success: #256f49;
-  --warning: #8a5a12;
-  --info: #2d5f8a;
-  --star: #946608;
-  --secondary: #eef2ef;
-  --muted: #53635a;
+  --primary: #007aff;
+  --primary-foreground: #ffffff;
+  --destructive: #ff3b30;
+  --destructive-foreground: #ffffff;
+  --success: #34c759;
+  --warning: #ff9500;
+  --info: #007aff;
+  --star: #ff9500;
+  --secondary: #e5e5ea;
+  --muted: #6e6e73;
   --muted-foreground: var(--muted);
   --ring: var(--item-selected-indicator);
-  --border: #dce4df;
-  --control-border: #79857e;
-  --scrim: rgb(14 27 21 / 38%);
-  --panel-shadow: 0 2px 6px rgb(16 34 25 / 9%), 0 14px 36px rgb(16 34 25 / 15%);
+  --border: #d8d8dc;
+  --control-border: #b8b8be;
+  --scrim: rgb(0 0 0 / 32%);
+  --panel-shadow: 0 2px 8px rgb(0 0 0 / 8%), 0 18px 40px rgb(0 0 0 / 16%);
   --floating-pill-shadow:
-    0 2px 6px rgb(16 34 25 / 8%), 0 8px 20px rgb(16 34 25 / 12%);
-  --item-selected-background: #edf4ef;
-  --item-selected-foreground: #234c3e;
-  --item-selected-indicator: #315f50;
-  --navigation-selected-background: #e5eee8;
-  --sidebar: #f5f7f6;
+    0 2px 6px rgb(0 0 0 / 8%), 0 8px 20px rgb(0 0 0 / 12%);
+  --item-selected-background: #007aff;
+  --item-selected-foreground: #ffffff;
+  --item-selected-indicator: #007aff;
+  --navigation-selected-background: rgb(0 0 0 / 8%);
+  --navigation-selected-foreground: #1d1d1f;
+  --sidebar: #ececef;
   --sidebar-foreground: var(--foreground);
   --sidebar-primary: var(--primary);
   --sidebar-primary-foreground: var(--primary-foreground);
@@ -262,32 +263,33 @@ kbd {
   }
 }
 .dark {
-  --background: #121714;
-  --foreground: #edf2ee;
-  --sidebar: #1a201d;
-  --card: #202723;
-  --popover: #27312b;
-  --field: #171e1a;
-  --primary: #a9d0b9;
-  --primary-foreground: #16241c;
-  --secondary: #2b3530;
-  --muted: #aab8af;
-  --destructive: #f8b3ab;
-  --destructive-foreground: #2e120f;
-  --success: #7bd3a4;
-  --warning: #eab668;
-  --info: #8ec3ee;
-  --star: #e5b84b;
-  --border: rgb(255 255 255 / 12%);
-  --control-border: #8ca093;
-  --scrim: rgb(0 0 0 / 58%);
-  --panel-shadow: 0 2px 6px rgb(0 0 0 / 27%), 0 14px 36px rgb(0 0 0 / 42%);
+  --background: #1e1e1e;
+  --foreground: #f5f5f7;
+  --sidebar: #252527;
+  --card: #242426;
+  --popover: #2c2c2e;
+  --field: #1a1a1c;
+  --primary: #0a84ff;
+  --primary-foreground: #ffffff;
+  --secondary: #323236;
+  --muted: #98989d;
+  --destructive: #ff453a;
+  --destructive-foreground: #ffffff;
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --info: #0a84ff;
+  --star: #ff9f0a;
+  --border: rgb(255 255 255 / 11%);
+  --control-border: #636366;
+  --scrim: rgb(0 0 0 / 56%);
+  --panel-shadow: 0 2px 8px rgb(0 0 0 / 32%), 0 18px 42px rgb(0 0 0 / 48%);
   --floating-pill-shadow:
-    0 2px 6px rgb(0 0 0 / 26%), 0 10px 24px rgb(0 0 0 / 38%);
-  --item-selected-background: #25382d;
-  --item-selected-foreground: #d9eddf;
-  --item-selected-indicator: #b7d7c2;
-  --navigation-selected-background: #273c30;
+    0 2px 6px rgb(0 0 0 / 28%), 0 10px 24px rgb(0 0 0 / 40%);
+  --item-selected-background: #0a60ff;
+  --item-selected-foreground: #ffffff;
+  --item-selected-indicator: #0a84ff;
+  --navigation-selected-background: rgb(255 255 255 / 11%);
+  --navigation-selected-foreground: #ffffff;
 }
 :root[data-theme-changing] :where(*, *::before, *::after) {
   transition-duration: 0s !important;
@@ -10977,4 +10979,690 @@ body.site-body #root {
 }
 .conversation-scroll.locating .conversation-stream {
   opacity: 0;
+}
+
+/* ==========================================================================
+   Weather Observatory · Apple Mail 3-Pane Desktop Redesign
+   ========================================================================== */
+
+/* Edge-to-edge macOS split view with crisp hairline dividers */
+:root {
+  --window-titlebar-height: 0px;
+  --apple-toolbar-height: 52px;
+}
+
+:root[data-platform="windows"][data-desktop="true"] {
+  --window-titlebar-height: 32px;
+}
+
+.app-shell {
+  background: var(--sidebar);
+  height: 100dvh;
+  min-height: 580px;
+  padding: 0;
+}
+
+.navigation-layout {
+  height: 100%;
+  padding: 0;
+}
+
+.navigation-panel > .mail-sidebar,
+.mail-sidebar[data-slot="sidebar-container"] {
+  top: 0;
+  height: 100dvh;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  padding: 0;
+}
+
+/* Clear macOS overlay traffic lights cleanly inside sidebar header */
+.mail-sidebar-header {
+  padding: 38px 10px 8px;
+  gap: 8px;
+}
+
+.mail-sidebar-header .brand {
+  padding: 2px 6px 4px;
+  gap: 8px;
+  align-items: center;
+}
+
+.mail-sidebar-header .brand img {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.mail-sidebar-header .brand strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--foreground);
+  line-height: 1.2;
+}
+
+.mail-sidebar-header .compose-button {
+  margin: 0 2px;
+  height: 30px;
+  padding-inline: 10px;
+  border-radius: 7px;
+  font-size: 12.5px !important;
+  font-weight: 500;
+  gap: 6px;
+}
+
+.mail-sidebar-header .compose-button kbd {
+  margin-left: auto;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.mail-sidebar .sidebar {
+  padding: 4px 8px 14px;
+}
+
+/* Apple Mail Source List density */
+.mail-sidebar .nav-item {
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  border-radius: 6px;
+  color: var(--foreground);
+}
+
+.mail-sidebar .nav-item:hover {
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+}
+
+.mail-sidebar .nav-item.active,
+.dark .mail-sidebar .nav-item.active {
+  background: var(--navigation-selected-background);
+  color: var(--navigation-selected-foreground, var(--foreground));
+  font-weight: 600;
+}
+
+.mail-sidebar .nav-item em {
+  margin-left: auto;
+  padding: 0 4px;
+  min-width: auto;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.mail-sidebar .nav-item em.nav-unread-count {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.mail-sidebar .nav-item.active em {
+  color: var(--navigation-selected-foreground, var(--foreground));
+}
+
+.nav-icon-all {
+  color: #007aff;
+}
+.nav-icon-starred {
+  color: #ff9500;
+}
+.nav-icon-sent {
+  color: #007aff;
+}
+.nav-icon-local {
+  color: #8e8e93;
+}
+.nav-icon-trash {
+  color: #8e8e93;
+}
+.dark .nav-icon-all,
+.dark .nav-icon-sent {
+  color: #0a84ff;
+}
+.dark .nav-icon-starred {
+  color: #ff9f0a;
+}
+
+.mail-sidebar .nav-section-heading {
+  padding: 14px 6px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.mail-sidebar .folder-item {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 12.5px;
+}
+
+.mail-sidebar-footer {
+  padding: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.sidebar-activity {
+  position: static;
+  margin: 0 2px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--background) 80%, transparent);
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+/* Edge-to-edge main area */
+.main-area {
+  height: 100dvh;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--background);
+}
+
+.workspace-resizable-panel {
+  padding: 0;
+}
+
+.navigation-handle,
+.mail-pane-handle {
+  width: 1px !important;
+  background: var(--border) !important;
+}
+
+.navigation-handle > div,
+.mail-pane-handle > div {
+  opacity: 0;
+}
+
+/* Unified top-right window actions aligned with 52px Apple Mail toolbar */
+.app-actions {
+  top: 11px;
+  right: 12px;
+  height: 30px;
+  gap: 6px;
+  z-index: 45;
+}
+
+.app-actions button {
+  height: 26px;
+  border-radius: 6px;
+}
+
+.app-actions .connection {
+  padding-inline: 8px;
+  font-size: 11.5px;
+  max-width: 180px;
+}
+
+/* Message List Pane */
+.message-list {
+  background: var(--background);
+  border-right: 0;
+}
+
+.list-heading {
+  height: var(--apple-toolbar-height);
+  min-height: var(--apple-toolbar-height);
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--sidebar) 35%, var(--background));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  -webkit-app-region: drag;
+}
+
+.list-heading button,
+.list-heading a,
+.list-heading input {
+  -webkit-app-region: no-drag;
+}
+
+.list-heading > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.list-heading h1 {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.list-heading span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.list-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.unread-filter-pill {
+  border-radius: 999px !important;
+}
+
+.unread-filter-pill.is-active {
+  background: var(--primary) !important;
+  color: var(--primary-foreground) !important;
+}
+
+.mail-search-row {
+  margin: 8px 10px 4px;
+  gap: 6px;
+}
+
+.mail-search-row .search-box {
+  height: 30px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--secondary) 65%, transparent);
+  border-color: transparent;
+}
+
+.mail-search-row .search-box:focus-within {
+  border-color: var(--primary);
+  background: var(--background);
+}
+
+.search-scope {
+  padding-inline: 12px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.list-filters {
+  height: 34px;
+  padding-inline: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mail-rows {
+  padding: 4px 6px;
+}
+
+/* Apple Mail message list rows with solid blue selection & inset hairline dividers */
+.mail-row {
+  border-radius: 8px;
+  margin-bottom: 1px;
+  background: transparent;
+  position: relative;
+}
+
+.mail-row::after {
+  content: "";
+  position: absolute;
+  left: 26px;
+  right: 12px;
+  bottom: 0;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 65%, transparent);
+  pointer-events: none;
+}
+
+.mail-row:hover::after,
+.mail-row.selected::after,
+.mail-row:has(+ .mail-row.selected)::after,
+.mail-row:has(+ .mail-row:hover)::after {
+  opacity: 0;
+}
+
+.mail-row:hover {
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+}
+
+.mail-row.selected,
+.dark .mail-row.selected {
+  background: var(--item-selected-background);
+  color: var(--item-selected-foreground);
+}
+
+.mail-row.selected:before {
+  display: none;
+}
+
+.mail-row.selected .mail-row-main {
+  color: var(--item-selected-foreground);
+}
+
+.mail-row.selected .sender-name,
+.mail-row.selected.unread .sender-name,
+.mail-row.selected .row-subject,
+.mail-row.selected.unread .row-subject,
+.mail-row.selected .row-top time,
+.mail-row.selected .row-top svg {
+  color: var(--item-selected-foreground) !important;
+}
+
+.mail-row.selected .row-preview {
+  color: color-mix(in srgb, var(--item-selected-foreground) 85%, transparent) !important;
+}
+
+.mail-row.selected .row-unread-dot {
+  background: var(--item-selected-foreground);
+}
+
+.mail-row.selected .conversation-count {
+  background: color-mix(in srgb, var(--item-selected-foreground) 22%, transparent);
+  border-color: transparent;
+  color: var(--item-selected-foreground);
+}
+
+.mail-row.selected .star-on {
+  color: #ffd60a !important;
+  fill: #ffd60a;
+}
+
+.mail-row.selected [data-slot="checkbox"] {
+  border-color: color-mix(in srgb, var(--item-selected-foreground) 75%, transparent);
+}
+
+.row-check {
+  flex: 0 0 22px;
+  padding-left: 5px;
+}
+
+.mail-row-main {
+  padding: 8px 10px 8px 2px;
+  gap: 1px;
+}
+
+.row-unread-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  background: var(--primary);
+}
+
+.sender-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.unread .sender-name {
+  font-weight: 700;
+}
+
+.row-subject {
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.mail-row-main > p,
+.mail-row-main > .row-preview {
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-line-clamp: 2;
+  margin-top: 1px;
+}
+
+.conversation-count {
+  height: 17px;
+  padding: 0 5px;
+  gap: 1px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  border-color: transparent;
+  color: var(--muted);
+}
+
+/* Reader Unified Apple Mail Toolbar */
+.reader-topbar {
+  height: var(--apple-toolbar-height);
+  min-height: var(--apple-toolbar-height);
+  padding: 0 220px 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--sidebar) 35%, var(--background));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  overflow-x: auto;
+  -webkit-app-region: drag;
+}
+
+.reader-topbar button,
+.reader-topbar a {
+  -webkit-app-region: no-drag;
+}
+
+.reader-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.reader-topbar .reader-actions {
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  gap: 2px;
+}
+
+.reader-topbar .reader-primary-action {
+  height: 28px;
+  padding-inline: 8px;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.reader-topbar .toolbar-divider {
+  height: 16px;
+  margin-inline: 4px;
+}
+
+@media (max-width: 1180px) {
+  .reader-topbar {
+    padding-right: 170px;
+  }
+}
+
+.message-heading {
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+
+.sender-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 12%, var(--secondary));
+  color: var(--primary);
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.message-heading h1 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+
+/* Apple Mail Rich Compose Formatting Bar */
+.compose-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.compose-format-toggle {
+  height: 28px;
+  padding-inline: 8px;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+}
+
+.apple-mail-format-bar {
+  padding: 5px 8px;
+  min-height: 40px;
+  background: color-mix(in srgb, var(--sidebar) 65%, var(--background));
+  border-bottom: 1px solid var(--border);
+}
+
+.format-select-trigger {
+  height: 26px !important;
+  padding-inline: 7px !important;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  background: var(--background);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.format-font-trigger {
+  min-width: 110px;
+  max-width: 150px;
+  justify-content: space-between;
+}
+
+.format-size-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.format-size-trigger {
+  min-width: 58px;
+  justify-content: space-between;
+}
+
+.format-segmented-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.format-toggle-btn {
+  width: 26px !important;
+  min-width: 26px !important;
+  height: 26px !important;
+  padding: 0 !important;
+  border-radius: 5px;
+}
+
+.format-toggle-btn[data-state="on"] {
+  background: color-mix(in srgb, var(--primary) 16%, transparent) !important;
+  color: var(--primary) !important;
+}
+
+.format-color-trigger {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  width: 28px !important;
+  height: 26px !important;
+}
+
+.format-color-bar {
+  width: 13px;
+  height: 2.5px;
+  border-radius: 2px;
+}
+
+.format-toolbar-slim {
+  min-height: 36px;
+  padding: 4px 8px;
+  justify-content: flex-end;
+}
+
+.compose-row label {
+  width: 52px;
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Shortcuts Help Dialog */
+.shortcuts-dialog {
+  max-height: min(82dvh, 720px);
+  overflow-y: auto;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 24px;
+  margin-top: 4px;
+}
+
+@media (max-width: 640px) {
+  .shortcuts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.shortcuts-group h3 {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.shortcuts-group dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.shortcut-row dt {
+  color: var(--foreground);
+}
+
+.shortcut-row dd {
+  margin: 0;
+}
+
+.shortcut-row kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--foreground);
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  white-space: nowrap;
 }

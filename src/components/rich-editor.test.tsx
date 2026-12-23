@@ -705,3 +705,49 @@ it("updates the existing editor canvas when the theme changes", async () => {
   expect(canvas?.getAttribute("style")).toBe(composeCanvasCss(true));
   expect(canvas?.textContent).toBe("Keep this draft");
 });
+
+it("supports Apple Mail formatting keyboard shortcuts for size, strike, alignment, and link", async () => {
+  await act(async () =>
+    root.render(
+      <RichEditor
+        body=""
+        html="<p>Format me</p>"
+        disabled={false}
+        onChange={() => {}}
+        onBusy={() => {}}
+        readImages={vi.fn()}
+      />,
+    ),
+  );
+  const body = host.querySelector<HTMLElement>(".rich-body")!;
+  const press = async (init: KeyboardEventInit) => {
+    await act(async () => {
+      body.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        }),
+      );
+    });
+  };
+  await act(async () => {
+    body.focus();
+    const textNode = body.querySelector("p")!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, textNode.textContent!.length);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+  await press({ key: "|", code: "Backslash", shiftKey: true });
+  expect(body.innerHTML).toContain("text-align: center");
+  await press({ key: "X", code: "KeyX", shiftKey: true });
+  await press({ key: "=", code: "Equal" });
+  expect(body.querySelector("p")).toBeTruthy();
+  await press({ key: "k", code: "KeyK" });
+  expect(document.querySelector("#rich-link-url")).toBeTruthy();
+});

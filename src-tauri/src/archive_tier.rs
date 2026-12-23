@@ -624,7 +624,7 @@ pub fn configure(store: &Store, path: &str, days: u32) -> Result<TierStatus> {
         .as_ref()
         .is_some_and(|config| fs::canonicalize(&config.path).ok() == Some(destination.clone()));
     if marker_token.is_some() && marker_token.as_deref() != Some(token.as_str()) {
-        return Err("该目录属于另一台雁信存档，请选择空文件夹或原附加存档目录".into());
+        return Err("该目录属于另一台 Weather Observatory 存档，请选择空文件夹或原附加存档目录".into());
     }
     let marker_matches = marker_token.as_deref() == Some(token.as_str());
     if !same_path {
@@ -636,7 +636,7 @@ pub fn configure(store: &Store, path: &str, days: u32) -> Result<TierStatus> {
                 );
             }
         } else if !marker_matches && directory_has_entries(&destination)? {
-            return Err("请选择空文件夹，或已有雁信附加存档的目录".into());
+            return Err("请选择空文件夹，或已有 Weather Observatory 附加存档的目录".into());
         }
     } else if !marker_matches && !sample_matches(&store.root, &sample)? {
         return Err("附加存档目录中的原件不完整，请连接原磁盘并重新规范目录".into());
@@ -1098,7 +1098,7 @@ fn write_index(store: &Store, config: &Config) -> Result<()> {
     let mut html = String::from(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>雁信附加存档</title><style>\
+         <title>Weather Observatory 附加存档</title><style>\
          :root{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif}\
          body{margin:0;padding:28px;background:#f6f7f9;color:#17191c}\
          main{max-width:1180px;margin:auto}h1{font-size:24px;margin:0 0 8px}\
@@ -1111,7 +1111,7 @@ fn write_index(store: &Store, config: &Config) -> Result<()> {
          @media(prefers-color-scheme:dark){body{background:#16181c;color:#e9eaec}table{background:#202329}\
          th{background:#282c33}td{border-color:#34383f}p,td.num{color:#a9aeb6}input{background:#202329;color:#e9eaec;border-color:#444a53}\
          td a{color:#7bb3ff}}</style></head><body><main>\
-         <h1>雁信附加存档</h1><p>按邮件日期保存的完整原始邮件。用浏览器打开此文件即可检索；共 ",
+         <h1>Weather Observatory 附加存档</h1><p>按邮件日期保存的完整原始邮件。用浏览器打开此文件即可检索；共 ",
     );
     html.push_str(&rows.len().to_string());
     html.push_str(

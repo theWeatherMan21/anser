@@ -232,19 +232,19 @@ describe("compose formats and scheduling", () => {
     const badge = preview.querySelector<HTMLElement>("p code")!;
     expect(badge.style.borderRadius).toBe("4px");
     expect(badge.style.padding).toBe("2px 4px");
-    expect(badge.style.backgroundColor).toBe("rgb(38, 38, 38)");
+    expect(badge.style.backgroundColor).toBe("rgb(44, 44, 46)");
     const quoteRail = preview.querySelector<HTMLElement>(
       "blockquote > [data-anser-quote-rail]",
     );
     expect(quoteRail?.style.borderRadius).toBe("999px");
-    expect(quoteRail?.style.backgroundColor).toBe("rgb(168, 203, 189)");
+    expect(quoteRail?.style.backgroundColor).toBe("rgb(10, 132, 255)");
     expect(preview.querySelector("th")?.style.backgroundColor).toBe(
-      "rgb(37, 37, 37)",
+      "rgb(44, 44, 46)",
     );
     expect(
       preview.querySelector<HTMLElement>("[data-anser-authored]")?.style
         .backgroundColor,
-    ).toBe("rgb(24, 24, 24)");
+    ).toBe("rgb(30, 30, 30)");
     expect(preview.querySelector("strong")?.textContent).toBe("bold");
     expect(
       [...preview.querySelectorAll("li")].map((item) => item.textContent),
@@ -607,5 +607,44 @@ describe("empty drafts", () => {
     expect(error).toHaveBeenCalledWith(
       "空白邮件舍弃失败：Error: database unavailable",
     );
+  });
+});
+
+describe("Apple Mail compose shortcuts and format bar toggle", () => {
+  it("toggles Cc/Bcc via Option+Command+B and toggles plain/rich via Shift+Command+T", async () => {
+    expect(document.querySelector("#cc")).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "∫",
+          code: "KeyB",
+          metaKey: true,
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(document.querySelector("#cc")).toBeTruthy();
+    expect(document.querySelector("#bcc")).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "T",
+          code: "KeyT",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(document.querySelector(".format-toolbar")).toBeTruthy(),
+    );
+    expect(
+      document.querySelector('button[aria-label="显示/隐藏格式栏"]'),
+    ).toBeTruthy();
   });
 });

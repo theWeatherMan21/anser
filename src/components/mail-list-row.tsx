@@ -2,6 +2,7 @@ import { memo, type RefObject } from "react";
 import {
   ArrowDownToLine,
   ArrowRight,
+  ChevronRight,
   Folder,
   HardDriveDownload,
   MailOpen,
@@ -142,6 +143,7 @@ export const MailListRow = memo(function MailListRow({
                   })}
                 >
                   {m.conversationCount}
+                  <ChevronRight className="size-2.5 opacity-70" aria-hidden="true" />
                 </Badge>
               )}
             </div>

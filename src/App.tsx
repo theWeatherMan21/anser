@@ -136,6 +136,8 @@ import {
   HardDrive,
   Inbox,
   Info,
+  Keyboard,
+  ListFilter,
   Mail as MailIcon,
   MailOpen,
   Maximize2,
@@ -229,8 +231,12 @@ import {
 import { MailProviderIcon } from "./components/mail-provider-icon";
 import { RulesPanel } from "./components/rules-panel";
 import { ComposeDialog } from "./components/compose-dialog";
-import { mailShortcut } from "./lib/mail-shortcuts";
-import { mailShortcutKeys } from "./lib/mail-shortcuts";
+import {
+  globalMailShortcut,
+  mailShortcut,
+  mailShortcutKeys,
+} from "./lib/mail-shortcuts";
+import { ShortcutsDialog } from "./components/shortcuts-dialog";
 import { MailActionTooltip } from "./components/mail-action-tooltip";
 import { ContactsPanel } from "./components/contacts-panel";
 import { OutboxPanel } from "./components/outbox-panel";
@@ -581,6 +587,7 @@ export default function App({
   const shortcutMutationPending = useRef(false);
   const dataScope = useRef("");
   const [navigationLoading, setNavigationLoading] = useState(false);
+  const [shortcutsDialogOpen, setShortcutsDialogOpen] = useState(false);
   selectionRef.current = selected;
   const localChanges = useRef(new Map<string, Partial<Mail>>());
   const refreshedReaderMetadata = useRef<Mail | null>(null);
@@ -1411,12 +1418,18 @@ export default function App({
       )
         return;
       if (
-        e.altKey &&
         !e.metaKey &&
         !e.ctrlKey &&
         !e.shiftKey &&
         ["ArrowUp", "ArrowDown"].includes(e.key)
       ) {
+        if (
+          !e.altKey &&
+          target?.closest(
+            'button[aria-haspopup], [role="tab"], [role="tablist"], [role="radiogroup"], [role="slider"]',
+          )
+        )
+          return;
         if (page !== "mail" || !selected) return;
         const direction = e.key === "ArrowUp" ? "previous" : "next";
         if (canNavigate(direction)) {
@@ -1427,6 +1440,43 @@ export default function App({
       }
       const action = mailShortcut(e);
       if (action) {
+        if (action === "delete") {
+          if (page !== "mail" || loading || shortcutMutationPending.current)
+            return;
+          if (checked.length > 0) {
+            e.preventDefault();
+            shortcutMutationPending.current = true;
+            void mutate(
+              checked,
+              "trash",
+              query.view === "trash" ? "false" : "true",
+              grouped,
+            ).finally(() => {
+              shortcutMutationPending.current = false;
+            });
+            return;
+          }
+          if (
+            !detail ||
+            detail.mail.id !== selected ||
+            navigationPending.current ||
+            !canSeek()
+          )
+            return;
+          e.preventDefault();
+          const mail = detail.mail;
+          shortcutMutationPending.current = true;
+          void mutate(
+            [mail.id],
+            "trash",
+            String(!mail.trashed),
+            false,
+            [mail],
+          ).finally(() => {
+            shortcutMutationPending.current = false;
+          });
+          return;
+        }
         if (
           page !== "mail" ||
           loading ||
@@ -1446,6 +1496,18 @@ export default function App({
           action === "forward"
         ) {
           compose(mail, action === "forward", action === "replyAll", detail);
+        } else if (action === "archive") {
+          void queueArchives([mail.id], grouped);
+        } else if (action === "move") {
+          setMoveIds([mail.id]);
+          setMoveThreads(false);
+          setMoveFolder(mail.localFolder);
+        } else if (action === "print") {
+          void printMail(detail).catch((error) =>
+            toast.error(
+              t("common.printingFailed", { value0: String(error) }),
+            ),
+          );
         } else if (!shortcutMutationPending.current) {
           shortcutMutationPending.current = true;
           void mutate(
@@ -1460,18 +1522,50 @@ export default function App({
         }
         return;
       }
-      if (e.altKey || e.shiftKey) return;
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        e.key.toLowerCase() === "k" &&
-        searchRef.current
-      ) {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
+      const globalAction = globalMailShortcut(e);
+      if (!globalAction) return;
+      if (globalAction === "compose") {
         e.preventDefault();
         compose();
+      } else if (globalAction === "syncAll") {
+        if (!data.accounts.length || syncingAll) return;
+        e.preventDefault();
+        void syncAll();
+      } else if (globalAction === "toggleUnreadFilter") {
+        e.preventDefault();
+        if (page !== "mail") setPage("mail");
+        setQuery((q) => ({ ...q, unreadOnly: !q.unreadOnly }));
+      } else if (globalAction === "searchMailbox") {
+        e.preventDefault();
+        if (page !== "mail") setPage("mail");
+        requestAnimationFrame(() => searchRef.current?.focus());
+      } else if (globalAction === "toggleSidebar") {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (globalAction === "settings") {
+        e.preventDefault();
+        setPage("settings");
+      } else if (globalAction === "shortcutsHelp") {
+        e.preventDefault();
+        setShortcutsDialogOpen((v) => !v);
+      } else if (globalAction === "mailbox1") {
+        e.preventDefault();
+        navigate("all");
+      } else if (globalAction === "mailbox2") {
+        e.preventDefault();
+        navigate("starred");
+      } else if (globalAction === "mailbox3") {
+        e.preventDefault();
+        navigate("sent");
+      } else if (globalAction === "mailbox4") {
+        e.preventDefault();
+        void showDrafts();
+      } else if (globalAction === "mailbox5") {
+        e.preventDefault();
+        navigate("local");
+      } else if (globalAction === "mailbox6") {
+        e.preventDefault();
+        navigate("trash");
       }
     };
     window.addEventListener("keydown", handler);
@@ -3046,7 +3140,7 @@ export default function App({
       onClick={() => navigate(view)}
       key={view}
     >
-      <Icon size={17} />
+      <Icon size={16} className={`nav-icon nav-icon-${view}`} />
       <span>{viewNames[view]}</span>
       {!!count && (
         <em className={view === "all" ? "nav-unread-count" : "nav-total-count"}>
@@ -3210,6 +3304,15 @@ export default function App({
         <Button
           variant="ghost"
           size="icon-sm"
+          title={`${t("app.keyboardShortcuts")} · ${mailShortcutKeys.shortcutsHelp}`}
+          aria-label={t("app.keyboardShortcuts")}
+          onClick={() => setShortcutsDialogOpen(true)}
+        >
+          <Keyboard size={15} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
           title={
             theme.mode === "light"
               ? t("app.lightModeSwitchDark")
@@ -3246,141 +3349,16 @@ export default function App({
                   src={`${import.meta.env.BASE_URL}app-icon.png`}
                   alt={t("app.anserAppIcon")}
                 />
-                <div>
-                  <strong>
-                    {t("app.name")}
-                    <span>{t("app.mailThoughtfullyOrganized")}</span>
-                  </strong>
-                </div>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span
-                      className="brand-version"
-                      tabIndex={0}
-                      aria-label={t("app.alphaPreview")}
-                    >
-                      α
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>{t("app.alphaPreview")}</TooltipContent>
-                </Tooltip>
-                {syncVisible &&
-                  (syncProgress.active || syncProgress.folders > 0) && (
-                  <div
-                    key={syncProgress.round}
-                    className="sync-overlay"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <div className="sync-overlay-track">
-                      <div
-                        className="sync-overlay-fill"
-                        style={{
-                          width: `${
-                            !syncProgress.totals_pending &&
-                            syncProgress.all_server_total > 0
-                              ? Math.min(
-                                  100,
-                                  Math.max(
-                                    4,
-                                    Math.round(
-                                      (syncProgress.all_local_total /
-                                        syncProgress.all_server_total) *
-                                        100,
-                                    ),
-                                  ),
-                                )
-                              : syncProgress.folders > 0
-                                ? Math.min(
-                                    100,
-                                    Math.max(
-                                      5,
-                                      Math.round(
-                                        ((Math.max(0, syncProgress.index - 1) +
-                                          (syncProgress.server_total > 0
-                                            ? Math.min(
-                                                1,
-                                                syncProgress.local_total /
-                                                  syncProgress.server_total,
-                                              )
-                                            : 0)) /
-                                          Math.max(1, syncProgress.folders)) *
-                                          100,
-                                      ),
-                                    ),
-                                  )
-                                : 12
-                          }%`,
-                        }}
-                      />
-                    </div>
-                    <div className="sync-overlay-text">
-                      <span
-                        className="sync-overlay-title"
-                        title={syncProgress.folder}
-                      >
-                        {t("app.syncingMessages")}
-                        {syncProgress.folder ? ` · ${syncProgress.folder}` : ""}
-                      </span>
-                      {syncProgress.folders > 0 && (
-                        <span>
-                          {syncProgress.index} / {syncProgress.folders}
-                        </span>
-                      )}
-                    </div>
-                    {(syncProgress.server_total > 0 ||
-                      syncProgress.all_server_total > 0 ||
-                      syncProgress.totals_pending) && (
-                      <div
-                        className="sync-overlay-totals"
-                        title={
-                          !syncProgress.totals_pending &&
-                          syncProgress.all_server_total > 0
-                            ? t("app.syncTotals", {
-                                value0:
-                                  syncProgress.all_local_total.toLocaleString(),
-                                value1:
-                                  syncProgress.all_server_total.toLocaleString(),
-                              })
-                            : syncProgress.server_total > 0
-                              ? t("app.syncTotals", {
-                                  value0:
-                                    syncProgress.local_total.toLocaleString(),
-                                  value1:
-                                    syncProgress.server_total.toLocaleString(),
-                                })
-                              : t("app.syncTotalsPending")
-                        }
-                      >
-                        {!syncProgress.totals_pending &&
-                        syncProgress.all_server_total > 0
-                          ? t("app.syncTotals", {
-                              value0:
-                                syncProgress.all_local_total.toLocaleString(),
-                              value1:
-                                syncProgress.all_server_total.toLocaleString(),
-                            })
-                          : syncProgress.server_total > 0
-                            ? t("app.syncTotals", {
-                                value0:
-                                  syncProgress.local_total.toLocaleString(),
-                                value1:
-                                  syncProgress.server_total.toLocaleString(),
-                              })
-                            : t("app.syncTotalsPending")}
-                      </div>
-                    )}
-                  </div>
-                )}
+                <strong>{t("app.name")}</strong>
               </div>
               <Button
                 className="compose-button"
                 disabled={clearingDrafts}
                 onClick={() => compose()}
               >
-                <SquarePen size={17} />
+                <SquarePen size={15} />
                 {t("compose.compose")}
-                <kbd>{shortcut("⌘ N")}</kbd>
+                <kbd>{shortcut("⌘N")}</kbd>
               </Button>
             </SidebarHeader>
             <SidebarContent className="sidebar" ref={sidebarScrollFade}>
@@ -3996,6 +3974,114 @@ export default function App({
               </Collapsible>
             </SidebarContent>
             <SidebarFooter className="mail-sidebar-footer">
+              {syncVisible &&
+                (syncProgress.active || syncProgress.folders > 0) && (
+                <div
+                  key={syncProgress.round}
+                  className="sync-overlay sidebar-activity"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="sync-overlay-track">
+                    <div
+                      className="sync-overlay-fill"
+                      style={{
+                        width: `${
+                          !syncProgress.totals_pending &&
+                          syncProgress.all_server_total > 0
+                            ? Math.min(
+                                100,
+                                Math.max(
+                                  4,
+                                  Math.round(
+                                    (syncProgress.all_local_total /
+                                      syncProgress.all_server_total) *
+                                      100,
+                                  ),
+                                ),
+                              )
+                            : syncProgress.folders > 0
+                              ? Math.min(
+                                  100,
+                                  Math.max(
+                                    5,
+                                    Math.round(
+                                      ((Math.max(0, syncProgress.index - 1) +
+                                        (syncProgress.server_total > 0
+                                          ? Math.min(
+                                              1,
+                                              syncProgress.local_total /
+                                                syncProgress.server_total,
+                                            )
+                                          : 0)) /
+                                        Math.max(1, syncProgress.folders)) *
+                                        100,
+                                    ),
+                                  ),
+                                )
+                              : 12
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <div className="sync-overlay-text">
+                    <span
+                      className="sync-overlay-title"
+                      title={syncProgress.folder}
+                    >
+                      {t("app.syncingMessages")}
+                      {syncProgress.folder ? ` · ${syncProgress.folder}` : ""}
+                    </span>
+                    {syncProgress.folders > 0 && (
+                      <span>
+                        {syncProgress.index} / {syncProgress.folders}
+                      </span>
+                    )}
+                  </div>
+                  {(syncProgress.server_total > 0 ||
+                    syncProgress.all_server_total > 0 ||
+                    syncProgress.totals_pending) && (
+                    <div
+                      className="sync-overlay-totals"
+                      title={
+                        !syncProgress.totals_pending &&
+                        syncProgress.all_server_total > 0
+                          ? t("app.syncTotals", {
+                              value0:
+                                syncProgress.all_local_total.toLocaleString(),
+                              value1:
+                                syncProgress.all_server_total.toLocaleString(),
+                            })
+                          : syncProgress.server_total > 0
+                            ? t("app.syncTotals", {
+                                value0:
+                                  syncProgress.local_total.toLocaleString(),
+                                value1:
+                                  syncProgress.server_total.toLocaleString(),
+                              })
+                            : t("app.syncTotalsPending")
+                      }
+                    >
+                      {!syncProgress.totals_pending &&
+                      syncProgress.all_server_total > 0
+                        ? t("app.syncTotals", {
+                            value0:
+                              syncProgress.all_local_total.toLocaleString(),
+                            value1:
+                              syncProgress.all_server_total.toLocaleString(),
+                          })
+                        : syncProgress.server_total > 0
+                          ? t("app.syncTotals", {
+                              value0:
+                                syncProgress.local_total.toLocaleString(),
+                              value1:
+                                syncProgress.server_total.toLocaleString(),
+                            })
+                          : t("app.syncTotalsPending")}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="sidebar-bottom">
                 {showWorkbench && (
                   <Button
@@ -4701,26 +4787,77 @@ export default function App({
                         </span>
                       </span>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-busy={syncingAll || undefined}
-                      disabled={!data.accounts.length}
-                      title={
-                        syncingAll
-                          ? t("mail.sync.stopAll")
-                          : t("mail.sync.allFolders")
-                      }
-                      onClick={() =>
-                        syncingAll ? stopSyncAll() : void syncAll()
-                      }
-                    >
-                      {syncingAll ? (
-                        <Square size={15} />
-                      ) : (
-                        <RefreshCw size={16} />
-                      )}
-                    </Button>
+                    <div className="list-heading-actions">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant={query.unreadOnly ? "default" : "ghost"}
+                            size="icon-sm"
+                            className={`unread-filter-pill ${query.unreadOnly ? "is-active" : ""}`}
+                            aria-pressed={Boolean(query.unreadOnly)}
+                            aria-label={
+                              query.unreadOnly
+                                ? t("app.showAllMessages")
+                                : t("app.filterUnread")
+                            }
+                            onClick={() =>
+                              setQuery((q) => ({
+                                ...q,
+                                unreadOnly: !q.unreadOnly,
+                              }))
+                            }
+                          >
+                            <ListFilter size={15} />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {query.unreadOnly
+                            ? t("app.showAllMessages")
+                            : t("app.filterUnread")}{" "}
+                          · {mailShortcutKeys.toggleUnreadFilter}
+                        </TooltipContent>
+                      </Tooltip>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-busy={syncingAll || undefined}
+                            aria-keyshortcuts="Meta+Shift+N Control+Shift+N"
+                            disabled={!data.accounts.length}
+                            title={
+                              syncingAll
+                                ? t("mail.sync.stopAll")
+                                : t("mail.sync.allFolders")
+                            }
+                            onClick={() =>
+                              syncingAll ? stopSyncAll() : void syncAll()
+                            }
+                          >
+                            {syncingAll ? (
+                              <Square size={14} />
+                            ) : (
+                              <RefreshCw size={15} />
+                            )}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {syncingAll
+                            ? t("mail.sync.stopAll")
+                            : `${t("mail.sync.allFolders")} · ${mailShortcutKeys.syncAll}`}
+                        </TooltipContent>
+                      </Tooltip>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={clearingDrafts}
+                        title={`${t("compose.compose")} · ${mailShortcutKeys.compose}`}
+                        aria-label={t("compose.compose")}
+                        onClick={() => compose()}
+                      >
+                        <SquarePen size={15} />
+                      </Button>
+                    </div>
                   </div>
                   {!query.remoteFolderTree &&
                     remoteFolder(query.accountId, query.remoteFolder || "")
@@ -4764,7 +4901,7 @@ export default function App({
                             <X />
                           </InputGroupButton>
                         ) : (
-                          <kbd>{shortcut("⌘ K")}</kbd>
+                          <kbd>{mailShortcutKeys.searchMailbox}</kbd>
                         )}
                       </InputGroupAddon>
                     </InputGroup>
@@ -5132,6 +5269,431 @@ export default function App({
                           </AlertDescription>
                         </Alert>
                       )}
+                    <div className="reader-topbar reader-toolbar">
+                      <div className="reader-toolbar-group">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t("reader.previousMessage")}
+                              aria-busy={navigationLoading}
+                              disabled={
+                                navigationLoading || !canNavigate("previous")
+                              }
+                              onClick={() => void navigateReading("previous")}
+                            >
+                              <ArrowLeft size={15} />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {navigationLoading
+                              ? t("reader.findingNeighboringMessages")
+                              : t("reader.value", {
+                                  value0: t("reader.previousMessage"),
+                                  value1: "↑",
+                                })}
+                          </TooltipContent>
+                        </Tooltip>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t("reader.nextMessage")}
+                              aria-busy={navigationLoading}
+                              disabled={
+                                navigationLoading || !canNavigate("next")
+                              }
+                              onClick={() => void navigateReading("next")}
+                            >
+                              <ArrowRight size={15} />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {navigationLoading
+                              ? t("reader.findingNeighboringMessages")
+                              : t("reader.value", {
+                                  value0: t("reader.nextMessage"),
+                                  value1: "↓",
+                                })}
+                          </TooltipContent>
+                          {navigationLoading && (
+                            <span className="sr-only" role="status">
+                              {t("reader.findingNeighboringMessages")}
+                            </span>
+                          )}
+                        </Tooltip>
+                        <span className="toolbar-divider" />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className={
+                            activeMail.trashed ? "" : "hover:text-destructive"
+                          }
+                          title={
+                            activeMail.trashed
+                              ? t("archive.restoreLocalMessage")
+                              : `${t("mail.folder.moveLocalTrash")} · ${mailShortcutKeys.delete}`
+                          }
+                          aria-label={
+                            activeMail.trashed
+                              ? t("archive.restoreLocalMessage")
+                              : t("mail.folder.moveLocalTrash")
+                          }
+                          onClick={() =>
+                            void mutate(
+                              [activeMail.id],
+                              "trash",
+                              String(!activeMail.trashed),
+                            )
+                          }
+                        >
+                          {activeMail.trashed ? (
+                            <Undo2 size={15} />
+                          ) : (
+                            <Trash2 size={15} />
+                          )}
+                        </Button>
+                        {!isNonUnreadMail(activeMail) && (
+                          <MailActionTooltip
+                            action="read"
+                            label={
+                              activeMail.isRead
+                                ? t("reader.action.markUnread")
+                                : t("reader.markRead")
+                            }
+                          >
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={
+                                activeMail.isRead
+                                  ? t("reader.action.markUnread")
+                                  : t("reader.markRead")
+                              }
+                              aria-keyshortcuts="Meta+Shift+U Control+Shift+U"
+                              onClick={() =>
+                                void mutate(
+                                  [activeMail.id],
+                                  "read",
+                                  String(!activeMail.isRead),
+                                )
+                              }
+                            >
+                              <MailOpen size={15} />
+                            </Button>
+                          </MailActionTooltip>
+                        )}
+                        <MailActionTooltip
+                          action="star"
+                          label={
+                            activeMail.starred
+                              ? t("reader.unstar")
+                              : t("reader.star")
+                          }
+                        >
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={
+                              activeMail.starred
+                                ? t("reader.unstar")
+                                : t("reader.star")
+                            }
+                            aria-keyshortcuts="Meta+Shift+L Control+Shift+L"
+                            onClick={() =>
+                              void mutate(
+                                [activeMail.id],
+                                "star",
+                                String(!activeMail.starred),
+                              )
+                            }
+                          >
+                            <Star
+                              size={15}
+                              className={activeMail.starred ? "star-on" : ""}
+                            />
+                          </Button>
+                        </MailActionTooltip>
+                      </div>
+                      <div className="reader-toolbar-group reader-actions">
+                        <MailActionTooltip
+                          action="reply"
+                          label={t("reader.reply")}
+                        >
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="reader-primary-action"
+                            aria-label={t("reader.reply")}
+                            aria-keyshortcuts="Meta+R Control+R"
+                            disabled={!bodyReady}
+                            onClick={() =>
+                              compose(
+                                activeMail,
+                                false,
+                                false,
+                                detail || undefined,
+                              )
+                            }
+                          >
+                            <Reply size={15} />
+                            <span className="action-label">
+                              {t("reader.reply")}
+                            </span>
+                          </Button>
+                        </MailActionTooltip>
+                        <MailActionTooltip
+                          action="replyAll"
+                          label={t("common.reply")}
+                        >
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={t("common.reply")}
+                            aria-keyshortcuts="Meta+Shift+R Control+Shift+R"
+                            disabled={!bodyReady}
+                            onClick={() =>
+                              detail &&
+                              compose(detail.mail, false, true, detail)
+                            }
+                          >
+                            <ReplyAll size={15} />
+                          </Button>
+                        </MailActionTooltip>
+                        <MailActionTooltip
+                          action="forward"
+                          label={t("reader.forward")}
+                        >
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={t("reader.forward")}
+                            aria-keyshortcuts="Meta+Shift+F Control+Shift+F"
+                            disabled={!bodyReady}
+                            onClick={() =>
+                              compose(
+                                activeMail,
+                                true,
+                                false,
+                                detail || undefined,
+                              )
+                            }
+                          >
+                            <ArrowRight size={15} />
+                          </Button>
+                        </MailActionTooltip>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              className="reader-reply-options"
+                              title={t("reader.moreReplyActions")}
+                              aria-label={t("reader.moreReplyActions")}
+                            >
+                              <ChevronDown size={12} />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuGroup>
+                              <DropdownMenuItem
+                                aria-keyshortcuts="Meta+Shift+R Control+Shift+R"
+                                disabled={!bodyReady}
+                                onClick={() =>
+                                  detail &&
+                                  compose(detail.mail, false, true, detail)
+                                }
+                              >
+                                <ReplyAll size={15} />
+                                {t("common.reply")}
+                                <DropdownMenuShortcut>
+                                  {mailShortcutKeys.replyAll}
+                                </DropdownMenuShortcut>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  const address = parseAddresses(
+                                    activeMail.sender,
+                                  )[0];
+                                  if (!address) {
+                                    toast.error(
+                                      t("reader.identifySenderEmailAddress"),
+                                    );
+                                    return;
+                                  }
+                                  setContactSeed(address);
+                                  setPage("contacts");
+                                }}
+                              >
+                                <UsersRound size={15} />
+                                {t("reader.addSenderContacts")}
+                              </DropdownMenuItem>
+                            </DropdownMenuGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                        {query.view === "sent" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={!bodyReady}
+                            onClick={() => detail && reeditSent(detail)}
+                          >
+                            <SquarePen size={14} />
+                            {t("reader.editNew")}
+                          </Button>
+                        )}
+                        <span className="toolbar-divider" />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          title={`${t("archive.moveLocalFolder")} · ${mailShortcutKeys.move}`}
+                          aria-label={t("archive.moveLocalFolder")}
+                          onClick={() => {
+                            setMoveIds([activeMail.id]);
+                            setMoveThreads(false);
+                            setMoveFolder(activeMail.localFolder);
+                          }}
+                        >
+                          <Folder size={15} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={!bodyReady}
+                          title={`${t("reader.printMessage")} · ${mailShortcutKeys.print}`}
+                          aria-label={t("reader.printMessage")}
+                          onClick={() =>
+                            detail &&
+                            void printMail(detail).catch((error) =>
+                              toast.error(
+                                t("common.printingFailed", {
+                                  value0: String(error),
+                                }),
+                              ),
+                            )
+                          }
+                        >
+                          <Printer size={15} />
+                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t("reader.moreMessageActions")}
+                              title={t("reader.moreMessageActions")}
+                            >
+                              <MoreHorizontal size={15} />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuGroup>
+                              <DropdownMenuLabel>
+                                {t("archive.localMessageActions")}
+                              </DropdownMenuLabel>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  openTagManager([activeMail.id], grouped, [
+                                    activeMail,
+                                  ])
+                                }
+                              >
+                                <Tag />
+                                {t("reader.manageTags")}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  setMoveIds([activeMail.id]);
+                                  setMoveThreads(false);
+                                  setMoveFolder(activeMail.localFolder);
+                                }}
+                              >
+                                <Folder />
+                                {t("archive.moveLocalFolder")}
+                                <DropdownMenuShortcut>
+                                  {mailShortcutKeys.move}
+                                </DropdownMenuShortcut>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() => void exportMail(activeMail)}
+                              >
+                                <ArrowDownToLine />
+                                {t("archive.export.original")}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={!bodyReady}
+                                onSelect={() =>
+                                  detail &&
+                                  void printMail(detail).catch((error) =>
+                                    toast.error(
+                                      t("common.printingFailed", {
+                                        value0: String(error),
+                                      }),
+                                    ),
+                                  )
+                                }
+                              >
+                                <Printer />
+                                {t("reader.printMessage")}
+                                <DropdownMenuShortcut>
+                                  {mailShortcutKeys.print}
+                                </DropdownMenuShortcut>
+                              </DropdownMenuItem>
+                            </DropdownMenuGroup>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuGroup>
+                              <DropdownMenuLabel>
+                                {t("mail.folder.serverFolderActions")}
+                              </DropdownMenuLabel>
+                              {(["copy", "move"] as const).map((kind) => (
+                                <ServerDirectoryMenu
+                                  key={kind}
+                                  submenu
+                                  mail={activeMail}
+                                  kind={kind}
+                                  view={query.view}
+                                  remoteFolder={query.remoteFolder}
+                                  disabled={
+                                    !data.accounts.some(
+                                      (a) =>
+                                        a.id === activeMail.accountId &&
+                                        a.enabled &&
+                                        a.protocol === "imap",
+                                    )
+                                  }
+                                />
+                              ))}
+                            </DropdownMenuGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="reader-expand-button"
+                          aria-label={
+                            readerExpanded
+                              ? t("reader.restoreReadingPane")
+                              : t("reader.pane.expand")
+                          }
+                          title={
+                            readerExpanded
+                              ? t("reader.pane.restore")
+                              : t("reader.pane.expand")
+                          }
+                          aria-pressed={readerExpanded}
+                          aria-controls="mail-reader-content"
+                          onClick={() => setReaderExpanded((value) => !value)}
+                        >
+                          {readerExpanded ? (
+                            <Minimize2 size={15} />
+                          ) : (
+                            <Maximize2 size={15} />
+                          )}
+                        </Button>
+                      </div>
+                    </div>
                     <div className="message-heading">
                       <div className="sender-line">
                         <div className="sender-block">
@@ -5155,393 +5717,6 @@ export default function App({
                               </span>
                             )}
                           </div>
-                        </div>
-                        <div className="reader-toolbar">
-                          <div>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t("reader.previousMessage")}
-                                  aria-busy={navigationLoading}
-                                  disabled={
-                                    navigationLoading ||
-                                    !canNavigate("previous")
-                                  }
-                                  onClick={() =>
-                                    void navigateReading("previous")
-                                  }
-                                >
-                                  <ArrowLeft size={17} />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                {navigationLoading
-                                  ? t("reader.findingNeighboringMessages")
-                                  : t("reader.value", {
-                                      value0: t("reader.previousMessage"),
-                                      value1: shortcut("⌥↑"),
-                                    })}
-                              </TooltipContent>
-                            </Tooltip>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t("reader.nextMessage")}
-                                  aria-busy={navigationLoading}
-                                  disabled={
-                                    navigationLoading || !canNavigate("next")
-                                  }
-                                  onClick={() => void navigateReading("next")}
-                                >
-                                  <ArrowRight size={17} />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                {navigationLoading
-                                  ? t("reader.findingNeighboringMessages")
-                                  : t("reader.value", {
-                                      value0: t("reader.nextMessage"),
-                                      value1: shortcut("⌥↓"),
-                                    })}
-                              </TooltipContent>
-                              {navigationLoading && (
-                                <span className="sr-only" role="status">
-                                  {t("reader.findingNeighboringMessages")}
-                                </span>
-                              )}
-                            </Tooltip>
-                            <span className="toolbar-divider" />
-                            {!isNonUnreadMail(activeMail) && (
-                              <MailActionTooltip
-                                action="read"
-                                label={
-                                  activeMail.isRead
-                                    ? t("reader.action.markUnread")
-                                    : t("reader.markRead")
-                                }
-                              >
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={
-                                    activeMail.isRead
-                                      ? t("reader.action.markUnread")
-                                      : t("reader.markRead")
-                                  }
-                                  aria-keyshortcuts="Meta+Shift+U Control+Shift+U"
-                                  onClick={() =>
-                                    void mutate(
-                                      [activeMail.id],
-                                      "read",
-                                      String(!activeMail.isRead),
-                                    )
-                                  }
-                                >
-                                  <MailOpen size={17} />
-                                </Button>
-                              </MailActionTooltip>
-                            )}
-                            <MailActionTooltip
-                              action="star"
-                              label={
-                                activeMail.starred
-                                  ? t("reader.unstar")
-                                  : t("reader.star")
-                              }
-                            >
-                              <Button
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label={
-                                  activeMail.starred
-                                    ? t("reader.unstar")
-                                    : t("reader.star")
-                                }
-                                aria-keyshortcuts="Meta+Shift+L Control+Shift+L"
-                                onClick={() =>
-                                  void mutate(
-                                    [activeMail.id],
-                                    "star",
-                                    String(!activeMail.starred),
-                                  )
-                                }
-                              >
-                                <Star
-                                  size={17}
-                                  className={
-                                    activeMail.starred ? "star-on" : ""
-                                  }
-                                />
-                              </Button>
-                            </MailActionTooltip>
-                            <Separator
-                              orientation="vertical"
-                              className="mx-1 !h-4 self-center"
-                            />
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              className={
-                                activeMail.trashed
-                                  ? ""
-                                  : "hover:text-destructive"
-                              }
-                              title={
-                                activeMail.trashed
-                                  ? t("archive.restoreLocalMessage")
-                                  : t("mail.folder.moveLocalTrash")
-                              }
-                              onClick={() =>
-                                void mutate(
-                                  [activeMail.id],
-                                  "trash",
-                                  String(!activeMail.trashed),
-                                )
-                              }
-                            >
-                              {activeMail.trashed ? (
-                                <Undo2 size={17} />
-                              ) : (
-                                <Trash2 size={17} />
-                              )}
-                            </Button>
-                          </div>
-                          <div className="reader-actions">
-                            <div className="reader-reply-group">
-                              <MailActionTooltip
-                                action="reply"
-                                label={t("reader.reply")}
-                              >
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  className="reader-primary-action"
-                                  aria-label={t("reader.reply")}
-                                  aria-keyshortcuts="Meta+R Control+R"
-                                  disabled={!bodyReady}
-                                  onClick={() =>
-                                    compose(
-                                      activeMail,
-                                      false,
-                                      false,
-                                      detail || undefined,
-                                    )
-                                  }
-                                >
-                                  <Reply size={15} />
-                                  <span className="action-label">
-                                    {t("reader.reply")}
-                                  </span>
-                                </Button>
-                              </MailActionTooltip>
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    variant="secondary"
-                                    size="icon-sm"
-                                    className="reader-reply-options"
-                                    title={t("reader.moreReplyActions")}
-                                    aria-label={t("reader.moreReplyActions")}
-                                  >
-                                    <ChevronDown size={12} />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
-                                  <DropdownMenuGroup>
-                                    <DropdownMenuItem
-                                      aria-keyshortcuts="Meta+Shift+R Control+Shift+R"
-                                      disabled={!bodyReady}
-                                      onClick={() =>
-                                        detail &&
-                                        compose(
-                                          detail.mail,
-                                          false,
-                                          true,
-                                          detail,
-                                        )
-                                      }
-                                    >
-                                      <ReplyAll size={15} />
-                                      {t("common.reply")}
-                                      <DropdownMenuShortcut>
-                                        {mailShortcutKeys.replyAll}
-                                      </DropdownMenuShortcut>
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      onClick={() => {
-                                        const address = parseAddresses(
-                                          activeMail.sender,
-                                        )[0];
-                                        if (!address) {
-                                          toast.error(
-                                            t(
-                                              "reader.identifySenderEmailAddress",
-                                            ),
-                                          );
-                                          return;
-                                        }
-                                        setContactSeed(address);
-                                        setPage("contacts");
-                                      }}
-                                    >
-                                      <UsersRound size={15} />
-                                      {t("reader.addSenderContacts")}
-                                    </DropdownMenuItem>
-                                  </DropdownMenuGroup>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                            <MailActionTooltip
-                              action="forward"
-                              label={t("reader.forward")}
-                            >
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                aria-label={t("reader.forward")}
-                                aria-keyshortcuts="Meta+Shift+F Control+Shift+F"
-                                disabled={!bodyReady}
-                                onClick={() =>
-                                  compose(
-                                    activeMail,
-                                    true,
-                                    false,
-                                    detail || undefined,
-                                  )
-                                }
-                              >
-                                <ArrowRight size={15} />
-                                <span className="action-label">
-                                  {t("reader.forward")}
-                                </span>
-                              </Button>
-                            </MailActionTooltip>
-                            {query.view === "sent" && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={!bodyReady}
-                                onClick={() => detail && reeditSent(detail)}
-                              >
-                                <SquarePen size={15} />
-                                {t("reader.editNew")}
-                              </Button>
-                            )}
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t("reader.moreMessageActions")}
-                                  title={t("reader.moreMessageActions")}
-                                >
-                                  <MoreHorizontal />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent align="end">
-                                <DropdownMenuGroup>
-                                  <DropdownMenuLabel>
-                                    {t("archive.localMessageActions")}
-                                  </DropdownMenuLabel>
-                                  <DropdownMenuItem
-                                    onSelect={() =>
-                                      openTagManager([activeMail.id], grouped, [
-                                        activeMail,
-                                      ])
-                                    }
-                                  >
-                                    <Tag />
-                                    {t("reader.manageTags")}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onSelect={() => {
-                                      setMoveIds([activeMail.id]);
-                                      setMoveThreads(false);
-                                      setMoveFolder(activeMail.localFolder);
-                                    }}
-                                  >
-                                    <Folder />
-                                    {t("archive.moveLocalFolder")}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onSelect={() => void exportMail(activeMail)}
-                                  >
-                                    <ArrowDownToLine />
-                                    {t("archive.export.original")}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    disabled={!bodyReady}
-                                    onSelect={() =>
-                                      detail &&
-                                      void printMail(detail).catch((error) =>
-                                        toast.error(
-                                          t("common.printingFailed", {
-                                            value0: String(error),
-                                          }),
-                                        ),
-                                      )
-                                    }
-                                  >
-                                    <Printer />
-                                    {t("reader.printMessage")}
-                                  </DropdownMenuItem>
-                                </DropdownMenuGroup>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuGroup>
-                                  <DropdownMenuLabel>
-                                    {t("mail.folder.serverFolderActions")}
-                                  </DropdownMenuLabel>
-                                  {(["copy", "move"] as const).map((kind) => (
-                                    <ServerDirectoryMenu
-                                      key={kind}
-                                      submenu
-                                      mail={activeMail}
-                                      kind={kind}
-                                      view={query.view}
-                                      remoteFolder={query.remoteFolder}
-                                      disabled={
-                                        !data.accounts.some(
-                                          (a) =>
-                                            a.id === activeMail.accountId &&
-                                            a.enabled &&
-                                            a.protocol === "imap",
-                                        )
-                                      }
-                                    />
-                                  ))}
-                                </DropdownMenuGroup>
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                          </div>
-                          <span className="toolbar-divider" />
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            className="reader-expand-button"
-                            aria-label={
-                              readerExpanded
-                                ? t("reader.restoreReadingPane")
-                                : t("reader.pane.expand")
-                            }
-                            title={
-                              readerExpanded
-                                ? t("reader.pane.restore")
-                                : t("reader.pane.expand")
-                            }
-                            aria-pressed={readerExpanded}
-                            aria-controls="mail-reader-content"
-                            onClick={() => setReaderExpanded((value) => !value)}
-                          >
-                            {readerExpanded ? (
-                              <Minimize2 size={16} />
-                            ) : (
-                              <Maximize2 size={16} />
-                            )}
-                          </Button>
                         </div>
                       </div>
                       <div className="recipient-line">
@@ -6222,6 +6397,10 @@ export default function App({
         </DialogContent>
       </Dialog>
       {confirmationDialog}
+      <ShortcutsDialog
+        open={shortcutsDialogOpen}
+        onOpenChange={setShortcutsDialogOpen}
+      />
       <RemoveAccountDialog
         account={removingAccount}
         onRemoved={() => {
