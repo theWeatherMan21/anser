@@ -18,6 +18,7 @@ import {
   ArrowUp,
   ArrowRight,
   CalendarDays,
+  Download,
   LoaderCircle,
   SlidersHorizontal,
   Trash2,
@@ -47,13 +48,14 @@ import {
   DialogDescription,
 } from "./ui/dialog";
 import type {
+  AppleMailRuleCandidate,
   Condition,
   Rule,
   RuleAction,
   Snapshot,
   FolderSettings,
 } from "@/lib/types";
-import { call } from "@/lib/api";
+import { call, publicPreview } from "@/lib/api";
 import { toast } from "sonner";
 import {
   Select,
@@ -397,6 +399,62 @@ export function RulesPanel({
     [rs[i], rs[i + d]] = [rs[i + d], rs[i]];
     void save(rs);
   }
+  const [appleImportOpen, setAppleImportOpen] = useState(false);
+  const [appleImportLoading, setAppleImportLoading] = useState(false);
+  const [appleImportSaving, setAppleImportSaving] = useState(false);
+  const [appleImportItems, setAppleImportItems] = useState<
+    AppleMailRuleCandidate[]
+  >([]);
+  const [appleSelected, setAppleSelected] = useState<Record<string, boolean>>(
+    {},
+  );
+  async function openAppleRuleImport() {
+    if (publicPreview) return;
+    setAppleImportOpen(true);
+    setAppleImportLoading(true);
+    try {
+      const items = await call<AppleMailRuleCandidate[]>(
+        "preview_apple_mail_rules",
+      );
+      const list = items ?? [];
+      setAppleImportItems(list);
+      setAppleSelected(
+        Object.fromEntries(
+          list.map((item) => [
+            item.sourceId,
+            item.importable && !item.alreadyExists,
+          ]),
+        ),
+      );
+    } catch (e) {
+      toast.error(String(e));
+      setAppleImportItems([]);
+    } finally {
+      setAppleImportLoading(false);
+    }
+  }
+  async function confirmAppleRuleImport() {
+    const chosen = appleImportItems
+      .filter((item) => item.importable && appleSelected[item.sourceId])
+      .map((item) => item.rule);
+    if (!chosen.length) return;
+    setAppleImportSaving(true);
+    try {
+      const count = await call<number>("import_apple_mail_rules", {
+        rules: chosen,
+      });
+      toast.success(t("rules.appleMailImported", { value0: count }));
+      setAppleImportOpen(false);
+      onChange();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setAppleImportSaving(false);
+    }
+  }
+  const selectedAppleCount = appleImportItems.filter(
+    (item) => item.importable && appleSelected[item.sourceId],
+  ).length;
   function createRule() {
     setPreview(null);
     setEditing({
@@ -422,12 +480,23 @@ export function RulesPanel({
           />
           <h1>{t("rules.editor.mailRules")}</h1>
         </div>
-        {data.rules.length > 0 && (
-          <Button onClick={createRule}>
-            <Plus size={16} />
-            {t("rules.editor.newRule")}
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          {!publicPreview && (
+            <Button
+              variant="outline"
+              onClick={() => void openAppleRuleImport()}
+            >
+              <Download size={16} />
+              {t("rules.importAppleMail")}
+            </Button>
+          )}
+          {data.rules.length > 0 && (
+            <Button onClick={createRule}>
+              <Plus size={16} />
+              {t("rules.editor.newRule")}
+            </Button>
+          )}
+        </div>
       </div>
       <div className="info-strip">
         <SlidersHorizontal size={16} />
@@ -1368,6 +1437,97 @@ export function RulesPanel({
               </DialogFooter>
             </form>
           )}
+        </DialogContent>
+      </Dialog>
+      <Dialog open={appleImportOpen} onOpenChange={setAppleImportOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("rules.appleMailTitle")}</DialogTitle>
+            <DialogDescription>{t("rules.appleMailDesc")}</DialogDescription>
+          </DialogHeader>
+          {appleImportLoading ? (
+            <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+              <LoaderCircle className="size-4 animate-spin" />
+              <span>{t("common.loading")}</span>
+            </div>
+          ) : appleImportItems.length === 0 ? (
+            <p className="py-4 text-sm text-muted-foreground">
+              {t("rules.appleMailEmpty")}
+            </p>
+          ) : (
+            <ScrollArea className="max-h-96 pr-3">
+              <div className="flex flex-col gap-2">
+                {appleImportItems.map((item) => (
+                  <div
+                    key={item.sourceId}
+                    className="rounded-md border border-border/70 p-3 flex items-start gap-3"
+                  >
+                    <Checkbox
+                      id={`apple-rule-${item.sourceId}`}
+                      checked={Boolean(appleSelected[item.sourceId])}
+                      disabled={!item.importable || item.alreadyExists}
+                      onCheckedChange={(checked) =>
+                        setAppleSelected((prev) => ({
+                          ...prev,
+                          [item.sourceId]: checked === true,
+                        }))
+                      }
+                    />
+                    <div className="min-w-0 flex-1 flex flex-col gap-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-mono text-muted-foreground">
+                          #{String(item.order).padStart(2, "0")}
+                        </span>
+                        <Label
+                          htmlFor={`apple-rule-${item.sourceId}`}
+                          className="text-sm font-medium"
+                        >
+                          {item.rule.name}
+                        </Label>
+                        {item.rule.stop && (
+                          <Badge variant="secondary">
+                            {t("rules.editor.stopMatch")}
+                          </Badge>
+                        )}
+                        {item.alreadyExists && (
+                          <Badge variant="outline">
+                            {t("rules.appleMailExists")}
+                          </Badge>
+                        )}
+                        {!item.importable && (
+                          <Badge variant="destructive">
+                            {t("rules.appleMailUnsupported")}
+                          </Badge>
+                        )}
+                      </div>
+                      {item.warnings.length > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          {item.warnings.join("；")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={appleImportSaving}
+              onClick={() => setAppleImportOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              disabled={selectedAppleCount === 0 || appleImportSaving}
+              onClick={() => void confirmAppleRuleImport()}
+            >
+              {t("rules.appleMailConfirm", { value0: selectedAppleCount })}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
       {confirmationDialog}

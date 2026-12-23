@@ -2187,5 +2187,20 @@
   "mail.sync.allCancelled": "已停止收取，本次已保存 {value0} 封",
   "mail.sync.allIncomplete": "全部文件夹同步未完成，本次已保存 {value0} 封；{value1}",
   "mail.sync.folderOnly": "只同步这个文件夹",
-  "compose.translateNotConfigured": "大模型翻译还没启用，去「设置与账号 → AI 智能助手」打开并保存模型配置"
+  "compose.translateNotConfigured": "大模型翻译还没启用，去「设置与账号 → AI 智能助手」打开并保存模型配置",
+  "settings.signature.importAppleMail": "从 Apple Mail 导入",
+  "settings.signature.appleMailTitle": "从 Apple Mail 导入签名",
+  "settings.signature.appleMailDesc": "只读扫描本机 Apple Mail 签名，内嵌图片会自动转为内联图片显示。选定后加载到编辑区，确认无误再保存。",
+  "settings.signature.appleMailEmpty": "未在 Apple Mail 目录中找到可导入的签名。",
+  "settings.signature.appleMailUse": "载入此签名",
+  "settings.signature.appleMailLoaded": "已载入 Apple Mail 签名「{value0}」，请确认预览后点击保存",
+  "settings.signature.appleMailHasImages": "含内嵌图片",
+  "rules.importAppleMail": "从 Apple Mail 导入",
+  "rules.appleMailTitle": "从 Apple Mail 导入规则",
+  "rules.appleMailDesc": "只读解析本机 Apple Mail 规则并保留原优先级与「命中后停止」设置；移动动作默认安全映射为本地归类，不触发服务器移动。",
+  "rules.appleMailEmpty": "未在 Apple Mail 目录中找到可导入的规则。",
+  "rules.appleMailExists": "已存在",
+  "rules.appleMailUnsupported": "不可直接导入",
+  "rules.appleMailConfirm": "导入所选（{value0}）",
+  "rules.appleMailImported": "已从 Apple Mail 导入 {value0} 条规则"
 }

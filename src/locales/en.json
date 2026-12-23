@@ -2187,5 +2187,20 @@
   "mail.sync.allCancelled": "Sync stopped, {value0} new messages saved",
   "mail.sync.allIncomplete": "Full folder sync did not complete, {value0} new messages saved; {value1}",
   "mail.sync.folderOnly": "Sync only this folder",
-  "compose.translateNotConfigured": "AI translation is off. Turn it on in Settings → AI assistant and save a model configuration."
+  "compose.translateNotConfigured": "AI translation is off. Turn it on in Settings → AI assistant and save a model configuration.",
+  "settings.signature.importAppleMail": "Import from Apple Mail",
+  "settings.signature.appleMailTitle": "Import Signature from Apple Mail",
+  "settings.signature.appleMailDesc": "Read-only scan of local Apple Mail signatures. Embedded images are converted to inline images; review the preview before saving.",
+  "settings.signature.appleMailEmpty": "No importable signatures were found in Apple Mail.",
+  "settings.signature.appleMailUse": "Load signature",
+  "settings.signature.appleMailLoaded": "Loaded Apple Mail signature \"{value0}\". Review the preview and click Save.",
+  "settings.signature.appleMailHasImages": "Embedded images",
+  "rules.importAppleMail": "Import from Apple Mail",
+  "rules.appleMailTitle": "Import Rules from Apple Mail",
+  "rules.appleMailDesc": "Read-only import preserving Apple Mail priority order and stop-on-match. Move actions safely map to local folders without moving server mail.",
+  "rules.appleMailEmpty": "No importable rules were found in Apple Mail.",
+  "rules.appleMailExists": "Already exists",
+  "rules.appleMailUnsupported": "Not importable",
+  "rules.appleMailConfirm": "Import selected ({value0})",
+  "rules.appleMailImported": "Imported {value0} rules from Apple Mail"
 }

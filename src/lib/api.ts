@@ -403,6 +403,13 @@ export async function call<T = void>(
           status: "no_pending",
         };
         break;
+      case "preview_apple_mail_signatures":
+      case "preview_apple_mail_rules":
+        result = [];
+        break;
+      case "import_apple_mail_rules":
+        result = 0;
+        break;
 
       case "mail_conversation": {
         const selected = demo.messages.find((m) => m.id === args.id);
@@ -1698,6 +1705,9 @@ export async function call<T = void>(
         "sync_remote_folder",
         "sync_all_folders",
         "backfill_folder_previews",
+        "preview_apple_mail_signatures",
+        "preview_apple_mail_rules",
+        "import_apple_mail_rules",
         "list_drafts",
         "list_contacts",
         "get_preferences",

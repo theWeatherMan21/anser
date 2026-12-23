@@ -1,10 +1,14 @@
 import { MiddleTruncateFilename } from "./middle-truncate-filename";
 import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, FileUp, X } from "lucide-react";
+import { AlertCircle, Download, FileUp, LoaderCircle, X } from "lucide-react";
 import { toast } from "sonner";
 import { call, publicPreview } from "@/lib/api";
-import type { Account, MailSignature } from "@/lib/types";
+import type {
+  Account,
+  AppleMailSignaturePreview,
+  MailSignature,
+} from "@/lib/types";
 import {
   emptySignature,
   importSignature,
@@ -32,6 +36,15 @@ import { Switch } from "./ui/switch";
 import { Separator } from "./ui/separator";
 import { Alert, AlertTitle, AlertDescription } from "./ui/alert";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "./ui/dialog";
+import { ScrollArea } from "./ui/scroll-area";
 import { SelectField, SelectOption } from "./ui/select-field";
 export function MailSignatures({ accounts }: { accounts: Account[] }) {
   const [accountId, setAccountId] = useState(accounts[0]?.id || "");
@@ -44,6 +57,12 @@ export function MailSignatures({ accounts }: { accounts: Account[] }) {
     revision = useRef(0),
     fileRevision = useRef(0);
   const [loadedAccountId, setLoadedAccountId] = useState("");
+  const [appleMailOpen, setAppleMailOpen] = useState(false);
+  const [appleMailLoading, setAppleMailLoading] = useState(false);
+  const [appleMailItems, setAppleMailItems] = useState<
+    AppleMailSignaturePreview[]
+  >([]);
+  const [appleMailError, setAppleMailError] = useState("");
   const savedSignature = useRef(emptySignature());
   const formatDrafts = useRef<{ plain?: string; html?: string }>({});
   const selected = useRef(accountId);
@@ -124,6 +143,41 @@ export function MailSignatures({ accounts }: { accounts: Account[] }) {
       setBusy(false);
     }
   }
+  async function openAppleMailImport() {
+    if (publicPreview || !accountId) return;
+    setAppleMailOpen(true);
+    setAppleMailLoading(true);
+    setAppleMailError("");
+    try {
+      const items = await call<AppleMailSignaturePreview[]>(
+        "preview_apple_mail_signatures",
+      );
+      setAppleMailItems(items ?? []);
+    } catch (e) {
+      setAppleMailError(String(e));
+      setAppleMailItems([]);
+    } finally {
+      setAppleMailLoading(false);
+    }
+  }
+  function applyAppleMailSignature(item: AppleMailSignaturePreview) {
+    const useHtml = Boolean(item.html.trim());
+    const nextText = useHtml ? item.html : item.text;
+    formatDrafts.current[useHtml ? "html" : "plain"] = nextText;
+    setSignature((current) => ({
+      ...current,
+      enabled: true,
+      useHtml,
+      text: nextText,
+      fileName: "",
+      fileText: "",
+      fileHtml: "",
+    }));
+    setAppleMailOpen(false);
+    toast.success(
+      t("settings.signature.appleMailLoaded", { value0: item.name }),
+    );
+  }
   const content = signatureContent(accountId, signature);
   function changeFormat(useHtml: boolean) {
     if (signature.useHtml === useHtml) return;
@@ -141,7 +195,8 @@ export function MailSignatures({ accounts }: { accounts: Account[] }) {
     signature.fileText !== saved.fileText ||
     signature.fileHtml !== saved.fileHtml;
   return (
-    <Collapsible open={signature.enabled} asChild>
+    <>
+      <Collapsible open={signature.enabled} asChild>
       <Card className="signature-settings-card">
         <CardHeader>
           <CardTitle>{t("settings.signature.emailSignature")}</CardTitle>
@@ -226,6 +281,17 @@ export function MailSignatures({ accounts }: { accounts: Account[] }) {
                     <FileUp data-icon="inline-start" />
                     {t("settings.signature.chooseFile")}
                   </Button>
+                  {!publicPreview && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!accountId || busy || loading}
+                      onClick={() => void openAppleMailImport()}
+                    >
+                      <Download data-icon="inline-start" />
+                      {t("settings.signature.importAppleMail")}
+                    </Button>
+                  )}
                   {signature.fileName && (
                     <>
                       <Badge variant="secondary" className="max-w-52">
@@ -377,6 +443,80 @@ export function MailSignatures({ accounts }: { accounts: Account[] }) {
           </CardContent>
         </CollapsibleContent>
       </Card>
-    </Collapsible>
+      </Collapsible>
+      <Dialog open={appleMailOpen} onOpenChange={setAppleMailOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t("settings.signature.appleMailTitle")}</DialogTitle>
+            <DialogDescription>
+              {t("settings.signature.appleMailDesc")}
+            </DialogDescription>
+          </DialogHeader>
+          {appleMailError && (
+            <Alert variant="destructive">
+              <AlertCircle />
+              <AlertDescription>{appleMailError}</AlertDescription>
+            </Alert>
+          )}
+          {appleMailLoading ? (
+            <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+              <LoaderCircle className="size-4 animate-spin" />
+              <span>{t("common.loading")}</span>
+            </div>
+          ) : appleMailItems.length === 0 ? (
+            <p className="py-4 text-sm text-muted-foreground">
+              {t("settings.signature.appleMailEmpty")}
+            </p>
+          ) : (
+            <ScrollArea className="max-h-96 pr-3">
+              <div className="flex flex-col gap-3">
+                {appleMailItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-md border border-border/70 p-3 flex flex-col gap-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-medium text-sm truncate">
+                          {item.name}
+                        </span>
+                        {item.hasImages && (
+                          <Badge variant="secondary">
+                            {t("settings.signature.appleMailHasImages")}
+                          </Badge>
+                        )}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => applyAppleMailSignature(item)}
+                      >
+                        {t("settings.signature.appleMailUse")}
+                      </Button>
+                    </div>
+                    <div className="rounded border border-border/50 bg-secondary/25 px-3 py-2 max-h-40 overflow-auto">
+                      <MailContent
+                        html={item.html || textToHtml(item.text)}
+                        title={item.name}
+                        onOpenLink={() => {}}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setAppleMailOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

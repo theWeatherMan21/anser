@@ -471,3 +471,21 @@ export interface PreviewBackfillResult {
     | "busy_skipped"
     | "disabled";
 }
+
+export interface AppleMailSignaturePreview {
+  id: string;
+  name: string;
+  html: string;
+  text: string;
+  hasImages: boolean;
+  fileName: string;
+}
+
+export interface AppleMailRuleCandidate {
+  sourceId: string;
+  order: number;
+  rule: Rule;
+  alreadyExists: boolean;
+  warnings: string[];
+  importable: boolean;
+}

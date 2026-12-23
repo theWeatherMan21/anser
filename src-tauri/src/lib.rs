@@ -1,3 +1,4 @@
+mod apple_mail_import;
 mod archive;
 mod archive_deletion;
 mod archive_jobs;
@@ -158,6 +159,32 @@ async fn restart_for_update(
     })
     .await
     .map_err(err)?
+}
+#[tauri::command]
+async fn preview_apple_mail_signatures(
+) -> Result<Vec<apple_mail_import::AppleMailSignaturePreview>> {
+    tauri::async_runtime::spawn_blocking(apple_mail_import::preview_signatures)
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn preview_apple_mail_rules(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<apple_mail_import::AppleMailRuleCandidate>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || apple_mail_import::preview_rules(&store))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn import_apple_mail_rules(
+    state: tauri::State<'_, AppState>,
+    rules: Vec<Rule>,
+) -> Result<u32> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || apple_mail_import::import_rules(&store, rules))
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 fn mail_signature(
@@ -3283,6 +3310,9 @@ pub fn run() {
             mail_neighbor,
             mail_signature,
             save_mail_signature,
+            preview_apple_mail_signatures,
+            preview_apple_mail_rules,
+            import_apple_mail_rules,
             account_folders,
             create_remote_folder,
             rename_remote_folder,
