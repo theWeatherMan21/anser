@@ -176,7 +176,7 @@ impl Store {
         tx.commit().map_err(err)
     }
     pub fn sent_upload(&self, id: &str) -> Result<Option<SentUpload>> {
-        Self::sent_upload_in(&self.db()?, id)
+        Self::sent_upload_in(&*self.db()?, id)
     }
     pub(crate) fn sent_upload_in(
         db: &rusqlite::Connection,

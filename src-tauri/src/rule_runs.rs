@@ -353,7 +353,7 @@ impl Store {
     }
     #[cfg(test)]
     pub(crate) fn rule_run(&self, id: &str) -> Result<RuleRun> {
-        load(&self.db()?, id)
+        load(&*self.db()?, id)
     }
     pub(crate) fn claim_rule_run(&self, job: &RuleRun) -> Result<bool> {
         Ok(self.db()?.execute("UPDATE rule_runs SET status='running',error='' WHERE id=?1 AND revision=?2 AND status='queued'",params![job.id,job.revision]).map_err(err)?==1)
@@ -421,7 +421,7 @@ impl Store {
         tx.commit().map_err(err)
     }
     pub(crate) fn process_rule_run(&self, expected: &RuleRun, raw: &[u8]) -> Result<()> {
-        let (a, _) = archive_jobs::proof(&self.db()?, &expected.source)?;
+        let (a, _) = archive_jobs::proof(&*self.db()?, &expected.source)?;
         let parsed = archive::parse(raw, &a, &expected.source.folder)?.0;
         let hash = archive::digest(raw);
         let end = raw
@@ -432,7 +432,7 @@ impl Store {
         let header_hash = archive::digest(&raw[..end]);
         loop {
             let _archive = self.archive_gate.read().map_err(err)?;
-            let (before, a, m) = guard(&self.db()?, expected, &hash, &header_hash)?;
+            let (before, a, m) = guard(&*self.db()?, expected, &hash, &header_hash)?;
             let prepared = if let Some(rule) = before.rules.get(before.cursor) {
                 let mut evaluation = m.clone();
                 evaluation.body = parsed.body.clone();
@@ -663,7 +663,7 @@ pub fn start(store: Store, app: tauri::AppHandle) {
                 if !store.claim_rule_run(&job)? {
                     return Ok(());
                 }
-                let (a, m) = archive_jobs::proof(&store.db()?, &job.source)?;
+                let (a, m) = archive_jobs::proof(&*store.db()?, &job.source)?;
                 let raw = if m.saved_locally {
                     archive::read_raw(&store.root, &m.hash)?
                 } else {

@@ -60,6 +60,12 @@ function fontDisplaySwap(value: string) {
   );
 }
 
+const SAFE_HTML_CACHE_MAX = 64;
+const SAFE_HTML_CACHE_BYTES = 16 * 1024 * 1024;
+const SAFE_HTML_DOC_PLACEHOLDER = "__ANSER_MAIL_DOC_ID__";
+const safeHtmlCache = new Map<string, string>();
+let safeHtmlCacheBytes = 0;
+
 export function safeMailHtml(
   html: string,
   documentId = "anser-mail",
@@ -68,6 +74,13 @@ export function safeMailHtml(
   colorScheme: MailColorScheme = "light",
   background?: string,
 ) {
+  const cacheKey = `${nativeNavigation ? 1 : 0}:${nativeImages ? 1 : 0}:${colorScheme}:${background ?? ""}:${html.length}:${html}`;
+  const cached = safeHtmlCache.get(cacheKey);
+  if (cached !== undefined) {
+    safeHtmlCache.delete(cacheKey);
+    safeHtmlCache.set(cacheKey, cached);
+    return cached.replace(SAFE_HTML_DOC_PLACEHOLDER, documentId);
+  }
   const content = DOMPurify.sanitize(html, {
     WHOLE_DOCUMENT: true,
     ADD_TAGS: ["link"],
@@ -180,7 +193,7 @@ export function safeMailHtml(
   }
   const marker = doc.createElement("meta");
   marker.name = "anser-mail-document";
-  marker.content = documentId;
+  marker.content = SAFE_HTML_DOC_PLACEHOLDER;
   doc.head.prepend(marker);
   const colorSchemeMarker = doc.createElement("meta");
   colorSchemeMarker.name = "color-scheme";
@@ -194,7 +207,22 @@ export function safeMailHtml(
     "afterbegin",
     `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: https:${nativeImages ? ` ${nativeResourceSource("anser-image")}` : ""}; style-src 'unsafe-inline' ${nativeImages ? nativeResourceSource("anser-style") : "https:"}; font-src data: ${nativeImages ? nativeResourceSource("anser-font") : "https:"}; upgrade-insecure-requests; base-uri 'none'; form-action 'none'"><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.6;color:#242424;margin:0;padding:0;overflow-wrap:break-word}img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap}[data-anser-image-run],[data-anser-image-run] :is(a,span,font,b,strong,i,em){line-height:0}[data-anser-image-run] img{vertical-align:bottom}${unavailableImageCss}</style><style id="anser-mail-theme">${mailThemeCss(colorScheme, background)}</style>`,
   );
-  return `<!doctype html>${doc.documentElement.outerHTML}`;
+  const template = `<!doctype html>${doc.documentElement.outerHTML}`;
+  if (template.length <= SAFE_HTML_CACHE_BYTES / 2) {
+    safeHtmlCache.set(cacheKey, template);
+    safeHtmlCacheBytes += template.length;
+    while (
+      safeHtmlCache.size > SAFE_HTML_CACHE_MAX ||
+      safeHtmlCacheBytes > SAFE_HTML_CACHE_BYTES
+    ) {
+      const oldestKey = safeHtmlCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestVal = safeHtmlCache.get(oldestKey);
+      safeHtmlCache.delete(oldestKey);
+      if (oldestVal) safeHtmlCacheBytes -= oldestVal.length;
+    }
+  }
+  return template.replace(SAFE_HTML_DOC_PLACEHOLDER, documentId);
 }
 
 type RgbColor = {

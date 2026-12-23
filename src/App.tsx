@@ -69,9 +69,12 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
-  ContextMenuShortcut,
   ContextMenuTrigger,
 } from "./components/ui/context-menu";
+import {
+  MailListRow,
+  type MailListRowActions,
+} from "./components/mail-list-row";
 import { Separator } from "./components/ui/separator";
 import { FolderHealthPanel } from "./components/folder-health";
 import { SyncFailuresPanel } from "./components/sync-failures";
@@ -323,7 +326,7 @@ export default function App({
   initialMailId?: string;
   initialDraft?: Compose | null;
 } = {}) {
-  useLanguage();
+  const language = useLanguage();
   const updates = useAppUpdate();
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const [removingAccount, setRemovingAccount] = useState<Account | null>(null);
@@ -3033,7 +3036,62 @@ export default function App({
         tagManager.initial.includes(tag) !== tagManager.selection.includes(tag),
     );
   const bodyReady = detail?.mail.id === selected;
-  const formatListTime = createMailListTimeFormatter();
+  const formatListTime = useMemo(
+    () => createMailListTimeFormatter(),
+    // data.messages 刷新或切换语言时重建（兼顾跨天时间显示），点击/输入时复用同一组 Intl.DateTimeFormat
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [language, data.messages],
+  );
+  const accountColorById = useMemo(() => {
+    const map = new Map<string, number>();
+    data.accounts.forEach((account, index) => {
+      map.set(account.id, index % 4);
+    });
+    return map;
+  }, [data.accounts]);
+  const checkedSet = useMemo(() => new Set(checked), [checked]);
+  const remoteFolderByKey = useMemo(() => {
+    const map = new Map<string, RemoteFolder>();
+    for (const folder of serverFolders) {
+      map.set(`${folder.accountId}\0${folder.name}`, folder);
+    }
+    for (const [accountId, folders] of Object.entries(loadedFolders)) {
+      for (const folder of folders) {
+        map.set(`${accountId}\0${folder.name}`, folder);
+      }
+    }
+    return map;
+  }, [loadedFolders, serverFolders]);
+  const mailListRowActionsRef = useRef<MailListRowActions>({
+    openMail: () => {},
+    toggleChecked: () => {},
+    mutate: () => {},
+    openTagManager: () => {},
+    queueArchive: () => {},
+    exportMail: () => {},
+    printListed: () => {},
+    openMoveFolder: () => {},
+    compose: () => {},
+  });
+  mailListRowActionsRef.current = {
+    openMail: (m) => void openMail(m),
+    toggleChecked: (id, v) =>
+      setChecked((ids) =>
+        v ? (ids.includes(id) ? ids : [...ids, id]) : ids.filter((x) => x !== id),
+      ),
+    mutate: (ids, field, value) => void mutate(ids, field, value),
+    openTagManager: (m) => openTagManager([m.id], grouped, [m]),
+    queueArchive: (id) => void queueArchives([id]),
+    exportMail: (m) => void exportMail(m),
+    printListed: (m) => void printListed(m),
+    openMoveFolder: (m) => {
+      setMoveIds([m.id]);
+      setMoveThreads(false);
+      setMoveFolder(m.localFolder);
+    },
+    compose: (m, forward, all) => compose(m, forward, all),
+  };
+  const activeConversationId = grouped ? detail?.mail.conversationId || "" : "";
   const shell = (
     <SidebarProvider
       className={`app-shell ${readerExpanded ? "reader-expanded" : ""}`}
@@ -4852,229 +4910,46 @@ export default function App({
                     {loading ? (
                       <MailListSkeleton />
                     ) : data.messages.length ? (
-                      data.messages.map((m) => (
-                        <ContextMenu key={m.id}>
-                          <ContextMenuTrigger asChild>
-                            <div
-                              key={m.id}
-                              className={`mail-row ${m.preview ? "" : "no-preview"} ${selected === m.id || (grouped && !!m.conversationId && m.conversationId === detail?.mail.conversationId) ? "selected" : ""} ${!m.isRead && !isNonUnreadMail(m) ? "unread" : ""}`}
-                            >
-                              <div className="row-check">
-                                <Checkbox
-                                  aria-label={t("mail.list.select", {
-                                    value0: m.subject,
-                                  })}
-                                  checked={checked.includes(m.id)}
-                                  onCheckedChange={(v) =>
-                                    setChecked((ids) =>
-                                      v
-                                        ? [...ids, m.id]
-                                        : ids.filter((id) => id !== m.id),
-                                    )
-                                  }
-                                />
-                              </div>
-                              <Button
-                                variant="ghost"
-                                className="mail-row-main"
-                                onClick={() => void openMail(m)}
-                              >
-                                <div className="row-top">
-                                  {!m.isRead && !isNonUnreadMail(m) ? (
-                                    <i
-                                      className="row-unread-dot"
-                                      aria-label={t("reader.unread")}
-                                      title={t("reader.unread")}
-                                    />
-                                  ) : (
-                                    <span
-                                      className={`mini-dot color-${
-                                        Math.max(
-                                          0,
-                                          data.accounts.findIndex(
-                                            (a) => a.id === m.accountId,
-                                          ),
-                                        ) % 4
-                                      }`}
-                                      aria-hidden="true"
-                                      title={t("account.colorIndicator")}
-                                    />
-                                  )}
-                                  <span
-                                    className="sender-name"
-                                    title={senderName(m.sender)}
-                                  >
-                                    {senderName(m.sender)}
-                                  </span>
-                                  <span className="row-spacer" />
-                                  {m.starred && (
-                                    <Star size={13} className="star-on" />
-                                  )}
-                                  {m.hasAttachments && (
-                                    <Paperclip
-                                      className="size-3 shrink-0"
-                                      aria-label={t("common.attachments")}
-                                    />
-                                  )}
-                                  <time
-                                    dateTime={m.date}
-                                    title={formatMailTime(m.date)}
-                                  >
-                                    {formatListTime(m.date)}
-                                  </time>
-                                </div>
-                                <div className="row-subject">
-                                  <span
-                                    className="row-subject-text"
-                                    title={m.subject}
-                                  >
-                                    {m.subject}
-                                  </span>
-                                  {!!m.tags?.length && (
-                                    <span
-                                      className="mail-row-tags"
-                                      title={m.tags.join(" · ")}
-                                    >
-                                      <span
-                                        className={`tag-dot ${tagColorClass(m.tags[0])}`}
-                                        aria-hidden="true"
-                                      />
-                                      <span>{m.tags[0]}</span>
-                                      {m.tags.length > 1 && (
-                                        <em>+{m.tags.length - 1}</em>
-                                      )}
-                                    </span>
-                                  )}
-                                  {grouped &&
-                                    (m.conversationCount || 0) > 1 && (
-                                      <Badge
-                                        variant="outline"
-                                        className="conversation-count"
-                                        aria-label={t(
-                                          "mail.list.messagesConversation",
-                                          { value0: m.conversationCount },
-                                        )}
-                                      >
-                                        {m.conversationCount}
-                                      </Badge>
-                                    )}
-                                </div>
-                                {m.preview && (
-                                  <p className="row-preview" title={m.preview}>
-                                    {m.preview}
-                                  </p>
-                                )}
-                              </Button>
-                            </div>
-                          </ContextMenuTrigger>
-                          <ContextMenuContent>
-                            {!isNonUnreadMail(m) && (
-                              <ContextMenuItem
-                                onSelect={() =>
-                                  void mutate([m.id], "read", String(!m.isRead))
-                                }
-                              >
-                                <MailOpen />
-                                {m.isRead
-                                  ? t("reader.markUnread")
-                                  : t("common.markRead")}
-                                <ContextMenuShortcut>
-                                  {mailShortcutKeys.read}
-                                </ContextMenuShortcut>
-                              </ContextMenuItem>
-                            )}
-                            <ContextMenuItem
-                              onSelect={() =>
-                                void mutate([m.id], "star", String(!m.starred))
-                              }
-                            >
-                              <Star className={m.starred ? "star-on" : ""} />
-                              {m.starred
-                                ? t("reader.unstar")
-                                : t("reader.star")}
-                              <ContextMenuShortcut>
-                                {mailShortcutKeys.star}
-                              </ContextMenuShortcut>
-                            </ContextMenuItem>
-                            <ContextMenuItem
-                              onSelect={() =>
-                                openTagManager([m.id], grouped, [m])
-                              }
-                            >
-                              <Tag />
-                              {t("reader.manageTags")}
-                            </ContextMenuItem>
-                            <ContextMenuSeparator />
-                            {m.savedLocally === false && (
-                              <ContextMenuItem
-                                disabled={archiving}
-                                onSelect={() => void queueArchives([m.id])}
-                              >
-                                <HardDriveDownload />
-                                {t("archive.saveCompleteMessageLocally")}
-                              </ContextMenuItem>
-                            )}
-                            <ContextMenuItem
-                              onSelect={() => void exportMail(m)}
-                            >
-                              <ArrowDownToLine />
-                              {t("archive.export.original")}
-                            </ContextMenuItem>
-                            <ContextMenuItem
-                              onSelect={() => void printListed(m)}
-                            >
-                              <Printer />
-                              {t("reader.printMessage")}
-                            </ContextMenuItem>
-                            <ContextMenuSeparator />
-                            <ContextMenuItem
-                              onSelect={() => {
-                                setMoveIds([m.id]);
-                                setMoveThreads(false);
-                                setMoveFolder(m.localFolder);
-                              }}
-                            >
-                              <Folder />
-                              {t("archive.moveLocalFolder")}
-                            </ContextMenuItem>
-                            <ContextMenuItem
-                              variant="destructive"
-                              onSelect={() =>
-                                void mutate([m.id], "trash", String(!m.trashed))
-                              }
-                            >
-                              {m.trashed ? <Undo2 /> : <Trash2 />}
-                              {m.trashed
-                                ? t("archive.restoreLocalMessage")
-                                : t("mail.folder.moveLocalTrash")}
-                            </ContextMenuItem>
-                            <ContextMenuSeparator />
-                            <ContextMenuItem onSelect={() => compose(m)}>
-                              <Reply />
-                              {t("reader.reply")}
-                              <ContextMenuShortcut>
-                                {mailShortcutKeys.reply}
-                              </ContextMenuShortcut>
-                            </ContextMenuItem>
-                            <ContextMenuItem
-                              onSelect={() => compose(m, false, true)}
-                            >
-                              <ReplyAll />
-                              {t("common.reply")}
-                              <ContextMenuShortcut>
-                                {mailShortcutKeys.replyAll}
-                              </ContextMenuShortcut>
-                            </ContextMenuItem>
-                            <ContextMenuItem onSelect={() => compose(m, true)}>
-                              <ArrowRight />
-                              {t("reader.forward")}
-                              <ContextMenuShortcut>
-                                {mailShortcutKeys.forward}
-                              </ContextMenuShortcut>
-                            </ContextMenuItem>
-                          </ContextMenuContent>
-                        </ContextMenu>
-                      ))
+                      data.messages.map((m) => {
+                        const selectedFolder = query.remoteFolder
+                          ? remoteFolderByKey.get(
+                              `${m.accountId}\0${query.remoteFolder}`,
+                            )
+                          : undefined;
+                        const sourceFolder = remoteFolderByKey.get(
+                          `${m.accountId}\0${m.sourceFolder}`,
+                        );
+                        const nonUnread =
+                          query.view === "sent" ||
+                          !!selectedFolder?.roles?.some(
+                            (role) => role === "sent" || role === "drafts",
+                          ) ||
+                          !!sourceFolder?.roles?.some(
+                            (role) => role === "sent" || role === "drafts",
+                          ) ||
+                          ((m.sourceFolder === "Sent" ||
+                            m.sourceFolder === "Drafts") &&
+                            !sourceFolder);
+                        return (
+                          <MailListRow
+                            key={m.id}
+                            mail={m}
+                            selected={
+                              selected === m.id ||
+                              (grouped &&
+                                !!m.conversationId &&
+                                m.conversationId === activeConversationId)
+                            }
+                            checked={checkedSet.has(m.id)}
+                            grouped={grouped}
+                            nonUnread={nonUnread}
+                            accountColor={accountColorById.get(m.accountId) ?? 0}
+                            archiving={archiving}
+                            formatListTime={formatListTime}
+                            actionsRef={mailListRowActionsRef}
+                          />
+                        );
+                      })
                     ) : (
                       <Empty className="list-empty">
                         <EmptyHeader>

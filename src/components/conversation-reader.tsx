@@ -2,8 +2,10 @@ import { queueSendWithUndo } from "@/lib/send-undo-toast";
 import type { WorkItem } from "@/lib/workbench";
 import { t } from "@/lib/i18n";
 import {
+  memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -139,9 +141,11 @@ function TurnRecipients({
   );
 }
 
-function Turn({
+const Turn = memo(function Turn({
   mail,
-  selected,
+  isSelected,
+  detail,
+  detailError,
   own,
   demo,
   onReply,
@@ -153,13 +157,15 @@ function Turn({
   onLink,
   onComposeAddress,
   onAddContact,
-  onLoaded,
+  onRetryDetail,
   translationActions,
   subjectContainer,
   onAddWorkItem,
 }: {
   mail: Mail;
-  selected: Detail | null;
+  isSelected: boolean;
+  detail: Detail | null;
+  detailError: string;
   own: boolean;
   demo: boolean;
   onReply: (detail: Detail, forward?: boolean, all?: boolean) => void;
@@ -175,44 +181,13 @@ function Turn({
   onLink: (href: string) => void;
   onComposeAddress?: (address: Address) => void;
   onAddContact?: (address: Address) => void;
-  onLoaded: (detail: Detail) => void;
+  onRetryDetail: (id: string) => void;
   translationActions: HTMLElement | null;
   subjectContainer?: HTMLElement | null;
   onAddWorkItem?: (item: WorkItem) => void;
 }) {
-  const [detail, setDetail] = useState<Detail | null>(selected);
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
   const senderOnBehalfOf =
     detail?.mail.senderOnBehalfOf || mail.senderOnBehalfOf;
-  useEffect(() => {
-    let live = true;
-    setError("");
-    if (selected) {
-      setDetail(selected);
-      onLoaded(selected);
-    } else
-      void call<Detail>("mail_detail", { id: mail.id })
-        .then((d) => {
-          if (live) {
-            setDetail(d);
-            onLoaded(d);
-          }
-        })
-        .catch((e) => {
-          if (live) setError(String(e));
-        });
-    return () => {
-      live = false;
-    };
-  }, [
-    mail.id,
-    mail.hash,
-    selected?.mail.id,
-    selected?.mail.hash,
-    retry,
-    onLoaded,
-  ]);
   return (
     <article
       className={`conversation-turn ${own ? "outgoing" : "incoming"}`}
@@ -251,7 +226,7 @@ function Turn({
             mailId={mail.id}
             pgp={detail.pgp}
             attachments={detail.attachments}
-            onReload={() => setRetry((n) => n + 1)}
+            onReload={() => onRetryDetail(mail.id)}
           />
         )}
         <DropdownMenu>
@@ -343,13 +318,13 @@ function Turn({
           }
         />
         {!detail ? (
-          error ? (
+          detailError ? (
             <div role="alert" className="turn-error">
               {t("reader.loadBodyFailed")}
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setRetry((n) => n + 1)}
+                onClick={() => onRetryDetail(mail.id)}
               >
                 {t("common.reload")}
               </Button>
@@ -363,14 +338,14 @@ function Turn({
               mailId={mail.id}
               pgp={detail.pgp}
               attachments={detail.attachments}
-              onReload={() => setRetry((n) => n + 1)}
+              onReload={() => onRetryDetail(mail.id)}
             />
             <TranslatableMailBody
               key={`${mail.id}:${mail.hash}:${detail.pgp?.encryptionState ?? ""}`}
               mailId={mail.id}
               mailDate={mail.date}
               subject={detail.mail.subject}
-              subjectContainer={selected ? subjectContainer : null}
+              subjectContainer={isSelected ? subjectContainer : null}
               onAddWorkItem={onAddWorkItem}
               html={detail.html}
               body={detail.mail.body}
@@ -399,7 +374,7 @@ function Turn({
       </Card>
     </article>
   );
-}
+});
 
 function QuickReply({
   target,
@@ -718,6 +693,11 @@ export function ConversationReader({
   const [details, setDetails] = useState<Record<string, Detail>>({
     [selected.mail.id]: selected,
   });
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const detailsRef = useRef(details);
+  detailsRef.current = details;
+  // 超长会话（>80 封，例如 2,760 封）按窗口增量挂载，避免一次性建数千个 iframe 卡死 WebKit。
+  const [visibleWindow, setVisibleWindow] = useState(60);
   const [error, setError] = useState("");
   // 打开长对话时先藏住阅读区，让底下的拉底、跳转、对齐、ResizeObserver
   // 修正全部在不可见状态下跑完、稳定后再淡入。爹地看到的是「点开停顿极短，
@@ -840,13 +820,108 @@ export function ConversationReader({
     }
     setLocating(false);
   }, [alignHeader]);
-  const loaded = useCallback(
-    (detail: Detail) =>
-      setDetails((d) =>
-        d[detail.mail.id] === detail ? d : { ...d, [detail.mail.id]: detail },
-      ),
-    [],
-  );
+  const retryDetail = useCallback((id: string) => {
+    setDetailErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    void call<Detail>("mail_detail", { id })
+      .then((d) => {
+        setDetails((current) =>
+          current[id] === d ? current : { ...current, [id]: d },
+        );
+      })
+      .catch((e) => {
+        setDetailErrors((current) => ({ ...current, [id]: String(e) }));
+      });
+  }, []);
+  const { visibleMessages, hiddenEarlierCount } = useMemo(() => {
+    if (messages.length <= 80) {
+      return { visibleMessages: messages, hiddenEarlierCount: 0 };
+    }
+    const selectedIndex = messages.findIndex((m) => m.id === selected.mail.id);
+    const tailStart = Math.max(0, messages.length - visibleWindow);
+    const start =
+      selectedIndex >= 0
+        ? Math.min(tailStart, Math.max(0, selectedIndex - 8))
+        : tailStart;
+    return {
+      visibleMessages: messages.slice(start),
+      hiddenEarlierCount: start,
+    };
+  }, [messages, selected.mail.id, visibleWindow]);
+  // 统一按「最新优先、分批并发」加载可见窗口内的邮件正文：优先 1 批拿到最新 8 封，
+  // 再按 12 封/批由近及远加载，替代旧版 42+ 封同时发起独立 IPC 造成的风暴和 1,764 次重渲染。
+  useEffect(() => {
+    if (singleMessage) return;
+    let live = true;
+    const missing = visibleMessages
+      .filter((m) => {
+        if (m.id === selected.mail.id) return false;
+        const existing = detailsRef.current[m.id];
+        return !existing || existing.mail.hash !== m.hash;
+      })
+      .map((m) => m.id)
+      .reverse();
+    if (!missing.length) return;
+    const chunks: string[][] = [];
+    chunks.push(missing.slice(0, 8));
+    for (let i = 8; i < missing.length; i += 12) {
+      chunks.push(missing.slice(i, i + 12));
+    }
+    void (async () => {
+      for (const chunk of chunks) {
+        if (!live) return;
+        type BatchItem = {
+          id: string;
+          detail: Detail | null;
+          error: string | null;
+        };
+        let batch: BatchItem[] | null = null;
+        try {
+          const response = await call<BatchItem[]>("mail_details_batch", {
+            ids: chunk,
+          });
+          if (Array.isArray(response) && response.length === chunk.length) {
+            batch = response;
+          }
+        } catch {
+          batch = null;
+        }
+        if (!live) return;
+        if (!batch) {
+          batch = await Promise.all(
+            chunk.map(async (id) => {
+              try {
+                const detail = await call<Detail>("mail_detail", { id });
+                return { id, detail, error: null };
+              } catch (e) {
+                return { id, detail: null, error: String(e) };
+              }
+            }),
+          );
+        }
+        if (!live) return;
+        const loadedBatch: Record<string, Detail> = {};
+        const errorBatch: Record<string, string> = {};
+        for (const item of batch) {
+          if (item.detail) loadedBatch[item.id] = item.detail;
+          else if (item.error) errorBatch[item.id] = item.error;
+        }
+        if (Object.keys(loadedBatch).length) {
+          setDetails((current) => ({ ...current, ...loadedBatch }));
+        }
+        if (Object.keys(errorBatch).length) {
+          setDetailErrors((current) => ({ ...current, ...errorBatch }));
+        }
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [visibleMessages, selected.mail.id, singleMessage]);
   // 把某一封的「头部」对齐到阅读区顶端：三个按钮和打开邮件都用它。
   const jumpTo = useCallback(
     (id: string) => {
@@ -904,14 +979,25 @@ export function ConversationReader({
       const base = index < 0 ? messages.length - 1 : index;
       const next = Math.min(Math.max(base + delta, 0), messages.length - 1);
       const target = messages[next];
-      if (target) jumpTo(target.id);
+      if (!target) return;
+      if (hiddenEarlierCount > 0 && next < hiddenEarlierCount) {
+        setVisibleWindow((n) => Math.max(n + 60, messages.length - next + 10));
+        anchorId.current = target.id;
+        anchoring.current = true;
+        userScrolled.current = false;
+        setReadingId(target.id);
+        return;
+      }
+      jumpTo(target.id);
     },
-    [messages, readingId, jumpTo, scrollRef],
+    [messages, readingId, jumpTo, scrollRef, hiddenEarlierCount],
   );
   useEffect(() => {
     // 切换邮件：先只留下当前这封，别让上一封的线程在首帧闪一下。
     setMessages([selected.mail]);
     setDetails((current) => ({ ...current, [selected.mail.id]: selected }));
+    setDetailErrors({});
+    setVisibleWindow(60);
     setLoadedThread("");
     setReadingId(selected.mail.id);
     anchoring.current = true;
@@ -1299,11 +1385,30 @@ export function ConversationReader({
                   </Button>
                 </div>
               )}
-              {messages.map((mail) => (
+              {hiddenEarlierCount > 0 && (
+                <div className="flex justify-center py-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setVisibleWindow((n) => n + 60)}
+                  >
+                    {t("reader.conversation.loadEarlier", {
+                      value0: hiddenEarlierCount,
+                    })}
+                  </Button>
+                </div>
+              )}
+              {visibleMessages.map((mail) => (
                 <Turn
                   key={mail.id}
                   mail={mail}
-                  selected={mail.id === selected.mail.id ? selected : null}
+                  isSelected={mail.id === selected.mail.id}
+                  detail={
+                    mail.id === selected.mail.id
+                      ? selected
+                      : (details[mail.id] ?? null)
+                  }
+                  detailError={detailErrors[mail.id] ?? ""}
                   own={own(mail)}
                   demo={demo}
                   onReply={onReply}
@@ -1315,7 +1420,7 @@ export function ConversationReader({
                   onLink={onLink}
                   onComposeAddress={onComposeAddress}
                   onAddContact={onAddContact}
-                  onLoaded={loaded}
+                  onRetryDetail={retryDetail}
                   translationActions={
                     mail.id === readingId ? translationActions : null
                   }

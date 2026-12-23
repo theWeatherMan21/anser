@@ -144,7 +144,7 @@ fn mail_subject(db: &rusqlite::Connection, mail_id: &str) -> Result<String> {
 #[tauri::command]
 pub async fn list_work_projects(state: tauri::State<'_, AppState>) -> Result<Vec<WorkProject>> {
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || projects(&store.db()?))
+    tauri::async_runtime::spawn_blocking(move || projects(&*store.db()?))
         .await
         .map_err(err)?
 }

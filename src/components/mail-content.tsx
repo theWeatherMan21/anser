@@ -26,6 +26,48 @@ import {
 import { mailDocumentHeight } from "../lib/mail-layout";
 import { applyThemeAppearance, useTheme } from "../lib/theme";
 
+// 同一次渲染批次内按主题外观+配色缓存解析出的深色底色，微任务后自动失效：
+// 避免 42 封长对话同时挂载时重复触发 42 次同步 getComputedStyle 重排与二次渲染，
+// 同时确保后续切换主题/配色或动态样式变更时立即读到最新 --background。
+const darkBackgroundCache = new Map<string, string>();
+let clearCacheScheduled = false;
+let lastAppliedThemeKey = "";
+
+function scheduleDarkBackgroundCacheClear() {
+  if (clearCacheScheduled) return;
+  clearCacheScheduled = true;
+  queueMicrotask(() => {
+    clearCacheScheduled = false;
+    darkBackgroundCache.clear();
+  });
+}
+
+function resolveThemeBackground(
+  appearance: "light" | "dark",
+  palette: string,
+  colorScheme: MailColorScheme,
+): string {
+  if (colorScheme === "light") return "#fff";
+  const key = `${appearance}:${palette}`;
+  const cached = darkBackgroundCache.get(key);
+  if (cached) return cached;
+  if (lastAppliedThemeKey !== key) {
+    applyThemeAppearance(appearance, palette as never);
+    lastAppliedThemeKey = key;
+  }
+  const value =
+    typeof document !== "undefined"
+      ? getComputedStyle(document.documentElement)
+          .getPropertyValue("--background")
+          .trim()
+      : "";
+  if (value) {
+    darkBackgroundCache.set(key, value);
+    scheduleDarkBackgroundCacheClear();
+  }
+  return value || "rgb(28, 28, 30)";
+}
+
 export function MailContent({
   html,
   onOpenLink,
@@ -46,29 +88,18 @@ export function MailContent({
   const { appearance, palette } = useTheme();
   const colorScheme: MailColorScheme =
     appearance === "dark" && !originalColors ? "dark" : "light";
-  const [themeBackground, setThemeBackground] = useState<{
-    colorScheme: MailColorScheme;
-    value: string;
-  }>();
+  const background = useMemo(
+    () => resolveThemeBackground(appearance, palette, colorScheme),
+    [appearance, colorScheme, palette],
+  );
   useLayoutEffect(() => {
-    // Read the variable only after the resolved appearance is on the root:
-    // the parent's effect runs later than this layout effect, so a theme
-    // switch would otherwise pick up the previous scheme's background.
-    applyThemeAppearance(appearance, palette);
-    setThemeBackground({
-      colorScheme,
-      value:
-        colorScheme === "light"
-          ? "#fff"
-          : getComputedStyle(document.documentElement)
-              .getPropertyValue("--background")
-              .trim(),
-    });
-  }, [appearance, colorScheme, palette]);
-  const background =
-    themeBackground?.colorScheme === colorScheme
-      ? themeBackground.value
-      : undefined;
+    const key = `${appearance}:${palette}`;
+    if (lastAppliedThemeKey !== key) {
+      applyThemeAppearance(appearance, palette);
+      lastAppliedThemeKey = key;
+      darkBackgroundCache.delete(key);
+    }
+  }, [appearance, palette]);
   const colorSchemeRef = useRef(colorScheme);
   colorSchemeRef.current = colorScheme;
   const backgroundRef = useRef(background);

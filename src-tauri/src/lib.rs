@@ -248,6 +248,17 @@ async fn mail_detail(state: tauri::State<'_, AppState>, id: String) -> Result<De
         .map_err(err)?
 }
 #[tauri::command]
+async fn mail_details_batch(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<store::BatchDetailItem>> {
+    let store = state.store.clone();
+    let bounded = ids.into_iter().take(64).collect::<Vec<_>>();
+    tauri::async_runtime::spawn_blocking(move || store.detail_batch(&bounded))
+        .await
+        .map_err(err)
+}
+#[tauri::command]
 async fn mail_conversation(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Mail>> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.conversation(&id))
@@ -3333,6 +3344,7 @@ pub fn run() {
             cancel_sync,
             resume_sync,
             mail_detail,
+            mail_details_batch,
             mail_metadata,
             mail_conversation,
             update_mail,

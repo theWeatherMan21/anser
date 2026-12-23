@@ -2202,5 +2202,6 @@
   "rules.appleMailExists": "已存在",
   "rules.appleMailUnsupported": "不可直接导入",
   "rules.appleMailConfirm": "导入所选（{value0}）",
-  "rules.appleMailImported": "已从 Apple Mail 导入 {value0} 条规则"
+  "rules.appleMailImported": "已从 Apple Mail 导入 {value0} 条规则",
+  "reader.conversation.loadEarlier": "加载更早的邮件（还有 {value0} 封）"
 }

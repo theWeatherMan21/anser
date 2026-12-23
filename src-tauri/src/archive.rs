@@ -378,6 +378,28 @@ pub fn reply_addresses(
     raw: &[u8],
 ) -> Result<(Vec<Address>, Vec<Address>, Vec<Address>, Vec<Address>)> {
     let projection = crate::mail_formats::mime(raw)?;
+    // 快速路径：只解析邮件头（~2 KB）提取 Reply-To / From / To / Cc / Bcc，
+    // 避免对 600 KB 完整多段 MIME 与附件做二次全文解析；仅当顶层完全缺头时回退全量解析。
+    if let Ok((headers, _)) = mailparse::parse_headers(&projection) {
+        let header_val = |name: &str| {
+            headers
+                .iter()
+                .find(|h| h.get_key_ref().eq_ignore_ascii_case(name))
+                .map(|h| h.get_value())
+                .unwrap_or_default()
+        };
+        let get = |name: &str| addresses(&header_val(name)).unwrap_or_default();
+        let mut reply = get("Reply-To");
+        if reply.is_empty() {
+            reply = get("From");
+        }
+        let to = get("To");
+        let cc = get("Cc");
+        let bcc = get("Bcc");
+        if !reply.is_empty() || !to.is_empty() || !cc.is_empty() || !bcc.is_empty() {
+            return Ok((reply, to, cc, bcc));
+        }
+    }
     let parsed = mailparse::parse_mail(&projection).map_err(err)?;
     let mut parts = Vec::new();
     leaves(&parsed, &mut parts);

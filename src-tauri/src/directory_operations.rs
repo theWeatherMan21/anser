@@ -406,7 +406,7 @@ impl Store {
             == 1)
     }
     pub(crate) fn validate_copy(&self, op: &DirectoryOperation) -> Result<Account> {
-        check(&self.db()?, op)
+        check(&*self.db()?, op)
     }
     #[cfg(test)]
     pub(crate) fn submit_copy(&self, op: &DirectoryOperation, hash: &str) -> Result<()> {

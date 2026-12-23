@@ -566,3 +566,71 @@ it("R17/R20：点上一封后异步加载前面正文仍停在所选邮件头，
   await resize();
   expect(scrollRef.current?.scrollTop).toBe(500);
 });
+
+it("超长会话（>80 封）按窗口挂载并走 mail_details_batch 分批加载，点加载更早可展开", async () => {
+  const total = 150;
+  const list: Mail[] = Array.from({ length: total }, (_, i) => ({
+    ...selected.mail,
+    id: i === total - 1 ? selected.mail.id : `m-${i}`,
+    conversationCount: total,
+  }));
+  const batchCalls: string[][] = [];
+  backend.call.mockImplementation(
+    (command: string, args: { id?: string; ids?: string[] }) => {
+      if (command === "mail_conversation") return Promise.resolve(list);
+      if (command === "mail_details_batch" && args.ids) {
+        batchCalls.push(args.ids);
+        return Promise.resolve(
+          args.ids.map((id) => ({
+            id,
+            detail: { ...selected, mail: { ...selected.mail, id } },
+            error: null,
+          })),
+        );
+      }
+      return Promise.resolve([]);
+    },
+  );
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={{
+          ...selected,
+          mail: { ...selected.mail, conversationCount: total },
+        }}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+  // 初始只挂载最近 60 封，避免 2,760 封一次性建数千个 iframe 卡死 WebKit。
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(60);
+  // 批量 IPC 生效且首批最多 8 封（最新优先）。
+  expect(batchCalls.length).toBeGreaterThan(0);
+  expect(batchCalls[0].length).toBeLessThanOrEqual(8);
+  const loadMoreBtn = [
+    ...host.querySelectorAll<HTMLButtonElement>("button"),
+  ].find((b) => b.textContent?.includes("加载更早的邮件"))!;
+  expect(loadMoreBtn).toBeTruthy();
+  await act(async () => loadMoreBtn.click());
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(120);
+});

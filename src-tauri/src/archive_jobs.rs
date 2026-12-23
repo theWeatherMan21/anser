@@ -255,12 +255,12 @@ impl Store {
         Ok(self.db()?.execute("UPDATE archive_jobs SET status='running',error='',updated_at=?3 WHERE id=?1 AND revision=?2 AND status='queued'",params![job.id,job.revision,chrono::Utc::now().to_rfc3339()]).map_err(err)?==1)
     }
     pub(crate) fn archive_job_content(&self, job: &ArchiveJob) -> Result<(Account, Mail)> {
-        proof(&self.db()?, job)
+        proof(&*self.db()?, job)
     }
     pub(crate) fn complete_archive(&self, job: &ArchiveJob, raw: &[u8]) -> Result<()> {
         let _archive = self.archive_gate.read().map_err(err)?;
         let existing = if raw.is_empty() {
-            let (_, mail) = proof(&self.db()?, job)?;
+            let (_, mail) = proof(&*self.db()?, job)?;
             if !mail.saved_locally {
                 return Err("未收到完整原件，不能标记保存成功".into());
             }
@@ -300,7 +300,7 @@ impl Store {
                 return Err("补存已暂停、取消或重新入队，未发布原件".into());
             }
         }
-        let (mut account, old) = proof(&self.db()?, job)?;
+        let (mut account, old) = proof(&*self.db()?, job)?;
         account.save_locally = true;
         let mut mail = archive::parse(raw, &account, &job.folder)?.0;
         let end = raw

@@ -131,7 +131,7 @@ impl Store {
             return Err("batchLimit".into());
         }
         let target = folder(target)?;
-        account_in(&self.db()?, account_id)?;
+        account_in(&*self.db()?, account_id)?;
         let mut entries = Vec::new();
         let mut bytes = 0u64;
         for path in paths {
@@ -358,7 +358,7 @@ impl Store {
             let started = Instant::now();
             let raw =
                 eml_input::read_message(Path::new(&path), Some(&stamp), offset, Some(length))?;
-            let mut account = account_in(&self.db()?, &account_id)?;
+            let mut account = account_in(&*self.db()?, &account_id)?;
             account.save_locally = true;
             let mut mail = archive::parse(&raw, &account, "")
                 .map_err(|_| "invalidMessage".to_string())?

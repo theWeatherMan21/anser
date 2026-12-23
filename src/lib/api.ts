@@ -417,6 +417,33 @@ export async function call<T = void>(
         result = structuredClone(conversationMessages(demo.messages, selected));
         break;
       }
+      case "mail_details_batch": {
+        const snapshot = demo;
+        const ids = Array.isArray(args.ids) ? (args.ids as string[]) : [];
+        result = ids.map((id) => {
+          const found = snapshot.messages.find((m) => m.id === id);
+          if (!found) {
+            return { id, detail: null, error: t("demo.messageNotFound") };
+          }
+          return {
+            id,
+            detail: {
+              mail: {
+                ...structuredClone(found),
+                conversationId: conversationIndex(snapshot.messages).get(id),
+                conversationCount: conversationMessages(
+                  snapshot.messages,
+                  found,
+                ).length,
+              },
+              html: "",
+              attachments: [],
+            } satisfies Detail,
+            error: null,
+          };
+        });
+        break;
+      }
       case "mail_metadata":
       case "mail_detail":
         result = {
@@ -1700,6 +1727,7 @@ export async function call<T = void>(
       ![
         "mail_conversation",
         "mail_detail",
+        "mail_details_batch",
         "mail_metadata",
         "account_folders",
         "sync_remote_folder",

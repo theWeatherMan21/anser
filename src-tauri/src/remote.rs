@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension};
 /// a snapshot across network requests. Account/retention/source edits remain
 /// visible on the next check; writers never wait for this connection.
 pub(crate) struct ReceiveLookup {
-    db: rusqlite::Connection,
+    db: crate::store::PooledConnection,
 }
 impl ReceiveLookup {
     pub fn new(store: &Store) -> Result<Self> {
@@ -210,7 +210,7 @@ impl Store {
         self.account(account)?;
         Ok(FolderSettings {
             folders: self.remote_folders(Some(account))?,
-            mappings: read_mappings(&self.db()?, account)?,
+            mappings: read_mappings(&*self.db()?, account)?,
         })
     }
     pub fn save_folder_mappings(&self, account: &str, mappings: &[FolderMapping]) -> Result<()> {

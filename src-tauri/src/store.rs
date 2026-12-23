@@ -19,9 +19,74 @@ static LOCAL_COUNT_CACHE: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
 static NO_AUTO_CHECKPOINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+const MAX_POOLED_CONNECTIONS: usize = 8;
+const MAX_DETAIL_CACHE_ENTRIES: usize = 64;
+const MAX_DETAIL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// 复用 SQLite 连接的 RAII 守卫：离开作用域时自动回滚未提交事务并归还连接池，
+/// 避免每次查询都重开连接、重读 schema、重复 2GB mmap/munmap 与丢弃页缓存。
+pub struct PooledConnection {
+    conn: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection active")
+    }
+}
+
+impl std::ops::DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        if let Ok(mut pool) = self.pool.lock() {
+            if pool.len() < MAX_POOLED_CONNECTIONS {
+                pool.push(conn);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedDetailPayload {
+    original_hash: String,
+    body: String,
+    has_attachments: bool,
+    sender_on_behalf_of: String,
+    html: String,
+    attachments: Vec<AttachmentInfo>,
+    reply_to: Vec<Address>,
+    to: Vec<Address>,
+    cc: Vec<Address>,
+    bcc: Vec<Address>,
+    approx_bytes: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDetailItem {
+    pub id: String,
+    pub detail: Option<Detail>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
+    db_pool: Arc<Mutex<Vec<Connection>>>,
+    detail_cache: Arc<Mutex<Vec<(String, String, CachedDetailPayload)>>>,
     pub(crate) archive_gate: Arc<RwLock<()>>,
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
     counters_cache: Arc<Mutex<Option<(i64, CachedCounts)>>>,
@@ -315,6 +380,8 @@ impl Store {
         fs::create_dir_all(&root).map_err(err)?;
         let s = Self {
             root,
+            db_pool: Arc::new(Mutex::new(Vec::new())),
+            detail_cache: Arc::new(Mutex::new(Vec::new())),
             archive_gate: Arc::new(RwLock::new(())),
             conversation_cache: Arc::new(Mutex::new(None)),
             counters_cache: Arc::new(Mutex::new(None)),
@@ -603,33 +670,33 @@ impl Store {
     // A folder sweep can hold the single WAL writer for several seconds while it
     // ingests a batch; 10s was short enough that translation, read-cache and
     // status writes failed with "database is locked" (observed 2026-12-01).
-    pub fn db(&self) -> Result<Connection> {
+    fn open_db_connection(&self) -> Result<Connection> {
         let c = Connection::open(self.root.join("mail.sqlite3")).map_err(err)?;
         c.busy_timeout(std::time::Duration::from_secs(60))
             .map_err(err)?;
-        // 所有连接一律关掉自动 checkpoint。这是每连接的 pragma，只在某个
-        // 连接上设 0 没用——同步每批都新开连接，新连接拿到的还是默认 1000
-        // 页，于是 WAL 一路涨到 400MB+，下一次提交要把几百 MB 写回主库，
-        // 实测有一次提交 16 秒，用户此时点什么都排在它后面。
-        // 改成：平时只顺序追加 WAL，由 sync 侧按体积主动 PASSIVE checkpoint，
-        // 收完再 TRUNCATE。
+        // 所有连接一律关掉自动 checkpoint，平时只顺序追加 WAL，由 sync 侧按体积主动
+        // PASSIVE checkpoint，收完再 TRUNCATE。
         let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
-        // 临时表放内存。列表查询的 ROW_NUMBER() OVER(PARTITION BY root ORDER
-        // BY instant) 会把两万多行扔进临时 B-tree，默认落盘时全程等 IO：
-        // 同一个查询 3.05s → 0.69s，全程无 CPU 变化，纯 IO 差异。
+        // 临时表放内存，避免大分页/排序落盘等 IO。
         let _ = c.pragma_update(None, "temp_store", 2);
-        // 页缓存默认 -2000 = 2MB，而库有 5.5GB。同一个查询实测：
-        //   2MB 5.56s / 256MB 1.62s / 1GB 1.65s / 1GB+mmap2GB 1.18s
-        // 2MB 等于每次查询都从头读磁盘，热数据一个页都留不住——这就是
-        // 「命令行 0.2 秒、App 里 3–5 秒」来回跳的真正原因。
-        let _ = c.pragma_update(None, "cache_size", -1048576_i64);
+        // 复用连接池后页缓存真正跨查询命中：每条复用连接保留 128 MB 热页缓存 +
+        // 2 GB mmap（只映射一次，不再每次查询 open + mmap + munmap 抖动内存与 TLB）。
+        let _ = c.pragma_update(None, "cache_size", -131072_i64);
         let _ = c.pragma_update(None, "mmap_size", 2147483648_i64);
-        // WAL + NORMAL: a crash can lose the last commits but never corrupt the
-        // database. Under FULL every batch commit fsyncs, which stretched the
-        // writer's lock window on big folders.
         c.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         Ok(c)
+    }
+    pub fn db(&self) -> Result<PooledConnection> {
+        let cached = self.db_pool.lock().ok().and_then(|mut pool| pool.pop());
+        let conn = match cached {
+            Some(c) => c,
+            None => self.open_db_connection()?,
+        };
+        Ok(PooledConnection {
+            conn: Some(conn),
+            pool: self.db_pool.clone(),
+        })
     }
     pub(crate) fn set_no_auto_checkpoint(on: bool) {
         NO_AUTO_CHECKPOINT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -657,9 +724,9 @@ impl Store {
         let db = self.db()?;
         db.pragma_update(None, "wal_autocheckpoint", 1000)
             .map_err(err)?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(err)?;
-        Ok(())
+        let res = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(err);
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 0);
+        res
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let db = self.db()?;
@@ -1047,7 +1114,7 @@ impl Store {
         tx.commit().map_err(err)
     }
     pub fn mail(&self, id: &str) -> Result<Mail> {
-        Self::mail_in(&self.db()?, id)
+        Self::mail_in(&*self.db()?, id)
     }
     pub(crate) fn mail_in(db: &Connection, id: &str) -> Result<Mail> {
         let raw: String = db
@@ -1059,7 +1126,7 @@ impl Store {
     }
     #[cfg(test)]
     pub fn update_mail(&self, m: &Mail) -> Result<()> {
-        Self::update_mail_in(&self.db()?, m)
+        Self::update_mail_in(&*self.db()?, m)
     }
     pub(crate) fn update_mail_in(db: &Connection, m: &Mail) -> Result<()> {
         db.execute(
@@ -1553,13 +1620,13 @@ impl Store {
         // legitimately change read/star/folder flags, so later steps must not
         // re-read those flags or "未读 → 标已读 → 归类" would stop after step one.
         let observed = rules::ObservedStatus::of(&m);
-        if Self::rule_blocks_move(&self.db()?, &m.id)? {
+        if Self::rule_blocks_move(&*self.db()?, &m.id)? {
             return Ok(0);
         }
         if m.saved_locally && !remote_only {
             archive::read_raw(&self.root, &m.hash)?;
         }
-        let non_unread = crate::search::is_non_unread_mail(&self.db()?, &m.id)?;
+        let non_unread = crate::search::is_non_unread_mail(&*self.db()?, &m.id)?;
         // Determine all required reads/saves before scheduling any earlier MOVE.
         // The continuation owns the full chain and keeps directory tasks held
         // until every ordered step has finished successfully.
@@ -1636,7 +1703,7 @@ impl Store {
                     } else {
                         continue;
                     }
-                    if r.stop || Self::unqueued_rule_failure_in(&self.db()?, r, &m.id)? {
+                    if r.stop || Self::unqueued_rule_failure_in(&*self.db()?, r, &m.id)? {
                         break;
                     }
                     continue;
@@ -1818,7 +1885,7 @@ impl Store {
             return Ok(0);
         }
         let mut n = 0;
-        for mail in Self::rule_candidates(&self.db()?)? {
+        for mail in Self::rule_candidates(&*self.db()?)? {
             if configured
                 .iter()
                 .any(|rule| rules::match_state(rule, &mail, false) != rules::MatchState::NoMatch)
@@ -2182,6 +2249,35 @@ impl Store {
                 mail.source_folder = folder;
             }
         }
+        // 已完整归档且非 PGP 邮件的解析结果按 (mail.id, mail.hash) 命中内存 LRU 缓存，
+        // 元数据（已读/星标/会话数）每次仍从复用连接热读，跳过重复磁盘读、MIME 解析与 SHA-256。
+        let cacheable = mail.saved_locally && !mail.hash.is_empty();
+        if cacheable {
+            if let Ok(mut cache) = self.detail_cache.lock() {
+                if let Some(pos) = cache
+                    .iter()
+                    .position(|(cid, chash, _)| cid == &mail.id && chash == &mail.hash)
+                {
+                    let entry = cache.remove(pos);
+                    let cached = entry.2.clone();
+                    cache.push(entry);
+                    mail.body = cached.body;
+                    mail.has_attachments = cached.has_attachments;
+                    mail.sender_on_behalf_of = cached.sender_on_behalf_of;
+                    return Ok(Detail {
+                        original_hash: cached.original_hash,
+                        mail,
+                        html: cached.html,
+                        attachments: cached.attachments,
+                        reply_to: cached.reply_to,
+                        to: cached.to,
+                        cc: cached.cc,
+                        bcc: cached.bcc,
+                        pgp: None,
+                    });
+                }
+            }
+        }
         let raw = self.message_raw(&mail)?;
         let (parsed, html, attachments, pgp) = crate::openpgp::parse_for_reading(
             self,
@@ -2193,8 +2289,46 @@ impl Store {
         mail.has_attachments = parsed.has_attachments;
         mail.sender_on_behalf_of = parsed.sender_on_behalf_of;
         let (reply_to, to, cc, bcc) = archive::reply_addresses(&raw)?;
+        let original_hash = archive::digest(&raw);
+        if cacheable && pgp.is_none() {
+            let approx_bytes = html.len() + mail.body.len();
+            if approx_bytes <= MAX_DETAIL_CACHE_BYTES / 2 {
+                if let Ok(mut cache) = self.detail_cache.lock() {
+                    cache.retain(|(cid, _, _)| cid != &mail.id);
+                    cache.push((
+                        mail.id.clone(),
+                        mail.hash.clone(),
+                        CachedDetailPayload {
+                            original_hash: original_hash.clone(),
+                            body: mail.body.clone(),
+                            has_attachments: mail.has_attachments,
+                            sender_on_behalf_of: mail.sender_on_behalf_of.clone(),
+                            html: html.clone(),
+                            attachments: attachments.clone(),
+                            reply_to: reply_to.clone(),
+                            to: to.clone(),
+                            cc: cc.clone(),
+                            bcc: bcc.clone(),
+                            approx_bytes,
+                        },
+                    ));
+                    let mut total_bytes: usize =
+                        cache.iter().map(|(_, _, p)| p.approx_bytes).sum();
+                    while cache.len() > MAX_DETAIL_CACHE_ENTRIES
+                        || total_bytes > MAX_DETAIL_CACHE_BYTES
+                    {
+                        if let Some(removed) = cache.first().map(|(_, _, p)| p.approx_bytes) {
+                            total_bytes = total_bytes.saturating_sub(removed);
+                            cache.remove(0);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         Ok(Detail {
-            original_hash: archive::digest(&raw),
+            original_hash,
             mail,
             html,
             attachments,
@@ -2204,6 +2338,65 @@ impl Store {
             bcc,
             pgp,
         })
+    }
+
+    /// 批量并行读取多封邮件详情（受限于最多 4 个工作线程，共享热 SQLite 连接池与详情缓存），
+    /// 将长会话打开时的 N 次逐封 IPC 往返合并为少量批次。
+    pub fn detail_batch(&self, ids: &[String]) -> Vec<BatchDetailItem> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() == 1 {
+            let id = &ids[0];
+            return vec![match self.detail(id) {
+                Ok(detail) => BatchDetailItem {
+                    id: id.clone(),
+                    detail: Some(detail),
+                    error: None,
+                },
+                Err(error) => BatchDetailItem {
+                    id: id.clone(),
+                    detail: None,
+                    error: Some(error),
+                },
+            }];
+        }
+        let workers = ids.len().min(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<BatchDetailItem>>> =
+            Mutex::new((0..ids.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= ids.len() {
+                        break;
+                    }
+                    let id = &ids[index];
+                    let item = match self.detail(id) {
+                        Ok(detail) => BatchDetailItem {
+                            id: id.clone(),
+                            detail: Some(detail),
+                            error: None,
+                        },
+                        Err(error) => BatchDetailItem {
+                            id: id.clone(),
+                            detail: None,
+                            error: Some(error),
+                        },
+                    };
+                    if let Ok(mut slots) = results.lock() {
+                        slots[index] = Some(item);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
     }
     fn reparse(&self, mail: &Mail) -> Result<(Mail, String, Vec<AttachmentInfo>)> {
         let raw = archive::read_raw(&self.root, &mail.hash)?;
@@ -3336,5 +3529,87 @@ mod progress_count_tests {
         let after = store.account("a1").unwrap();
         assert_eq!(after.name, "Renamed", "不得覆盖并发更新的账号属性");
         assert_eq!(after.error.as_deref(), Some("连接已恢复，正在补查"));
+    }
+
+    /// 性能与正确性验证：连接池复用 + 单次 MIME 解析 + 详情 LRU 缓存 + 批量并行 detail_batch
+    /// 覆盖 600 KB 单封与 42 封长会话，确认冷/热读正确且元数据变更实时反映。
+    #[test]
+    fn detail_pool_cache_and_batch_verify_600kb_and_42_messages() {
+        let root = temp_root("perf-detail-batch");
+        let store = Store::new(root).unwrap();
+        let account = crate::tests::account();
+        store.save_account(&account).unwrap();
+
+        // 1) 600 KB 单封 HTML 邮件
+        let big_html = format!("<html><body>{}</body></html>", "<p>Performance test paragraph for Anser mail client. </p>".repeat(10_500));
+        let big_raw = format!(
+            "From: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nCc: Carol <carol@example.com>\r\nSubject: Big 600KB\r\nDate: Wed, 23 Dec 2026 08:00:00 +0000\r\nMessage-ID: <big-600k@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{big_html}"
+        );
+        assert!(big_raw.len() > 550_000);
+        store
+            .ingest(&account, "INBOX", "1:1", big_raw.as_bytes(), false)
+            .unwrap();
+        let big_id: String = store
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+
+        let t0 = std::time::Instant::now();
+        let cold = store.detail(&big_id).unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let hot = store.detail(&big_id).unwrap();
+        let hot_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold.original_hash, hot.original_hash);
+        assert_eq!(cold.html.len(), hot.html.len());
+        assert_eq!(hot.to.len(), 1);
+        assert_eq!(hot.cc.len(), 1);
+        println!("[perf-bench] 600KB single: cold={cold_ms:.2}ms hot={hot_ms:.2}ms");
+
+        // 确认热缓存仍实时反映已读/星标变更。
+        let mut flipped = hot.mail.clone();
+        flipped.starred = true;
+        store.update_mail(&flipped).unwrap();
+        assert!(store.detail(&big_id).unwrap().mail.starred);
+
+        // 2) 42 封长会话批量并行读取
+        let mut ids = Vec::with_capacity(42);
+        for i in 0..42u32 {
+            let raw = format!(
+                "From: User{i} <u{i}@example.com>\r\nTo: Bob <bob@example.com>\r\nSubject: Thread 42\r\nDate: Wed, 23 Dec 2026 09:{:02}:00 +0000\r\nMessage-ID: <t42-{i}@example.com>\r\nIn-Reply-To: <t42-0@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Message #{i} body content</p>",
+                i % 60
+            );
+            store
+                .ingest(
+                    &account,
+                    "INBOX",
+                    &format!("1:{}", i + 10),
+                    raw.as_bytes(),
+                    false,
+                )
+                .unwrap();
+        }
+        {
+            let db = store.db().unwrap();
+            let mut st = db
+                .prepare("SELECT id FROM messages WHERE id != ?1 ORDER BY rowid")
+                .unwrap();
+            for r in st.query_map([&big_id], |r| r.get::<_, String>(0)).unwrap() {
+                ids.push(r.unwrap());
+            }
+        }
+        assert_eq!(ids.len(), 42);
+        let t2 = std::time::Instant::now();
+        let batch_cold = store.detail_batch(&ids);
+        let batch_cold_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let t3 = std::time::Instant::now();
+        let batch_hot = store.detail_batch(&ids);
+        let batch_hot_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(batch_cold.len(), 42);
+        assert_eq!(batch_hot.len(), 42);
+        assert!(batch_cold.iter().all(|item| item.detail.is_some() && item.error.is_none()));
+        assert!(batch_hot.iter().all(|item| item.detail.is_some() && item.error.is_none()));
+        println!("[perf-bench] 42-msg batch: cold={batch_cold_ms:.2}ms hot={batch_hot_ms:.2}ms");
     }
 }

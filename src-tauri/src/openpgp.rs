@@ -1815,8 +1815,34 @@ pub fn parse_for_reading(
     folder: &str,
 ) -> Result<(Mail, String, Vec<AttachmentInfo>, Option<PgpMessageInfo>)> {
     let projection = crate::mail_formats::mime(raw)?;
-    let parsed_outer = mailparse::parse_mail(&projection).map_err(err)?;
-    let from_email = first_from_email(&parsed_outer);
+    // 快速路径：只解析顶层邮件头判断 Content-Type，非 multipart/encrypted 且非
+    // multipart/signed 时跳过对整封正文的双重 mailparse::parse_mail。
+    let mut is_multipart_pgp = false;
+    let mut from_email = String::new();
+    if let Ok((headers, _)) = mailparse::parse_headers(&projection) {
+        if let Some(ct) = headers
+            .iter()
+            .find(|h| h.get_key_ref().eq_ignore_ascii_case("Content-Type"))
+        {
+            let ct_val = ct.get_value().to_ascii_lowercase();
+            is_multipart_pgp =
+                ct_val.contains("multipart/encrypted") || ct_val.contains("multipart/signed");
+        }
+        if let Some(from) = headers
+            .iter()
+            .find(|h| h.get_key_ref().eq_ignore_ascii_case("From"))
+        {
+            let val = from.get_value();
+            from_email = crate::archive::addresses(&val)
+                .ok()
+                .and_then(|list| list.into_iter().next())
+                .map(|a| a.email)
+                .unwrap_or_default();
+        }
+    } else {
+        is_multipart_pgp = true;
+    }
+
     let mut info = PgpMessageInfo {
         encryption_state: "none".into(),
         signature_state: "none".into(),
@@ -1824,74 +1850,80 @@ pub fn parse_for_reading(
         ..Default::default()
     };
 
-    // 1. PGP/MIME encrypted (RFC 3156 §4)
-    if is_pgp_mime_encrypted(&parsed_outer) {
-        info.encrypted = true;
-        info.format = "pgpMime".into();
-        let all_keys = load_all_public_keys(store)?;
-        if let Some(payload_part) = parsed_outer.subparts.get(1) {
-            if let Ok(payload_bytes) = archive::decoded_bytes(payload_part) {
-                if let Some(inner_mime) = decrypt_openpgp_payload(
-                    store,
-                    &payload_bytes,
-                    &all_keys,
-                    &from_email,
-                    &mut info,
-                ) {
-                    // Check if the decrypted inner entity is itself multipart/signed.
-                    if let Ok(inner_parsed) = mailparse::parse_mail(&inner_mime) {
-                        if is_pgp_mime_signed(&inner_parsed) && !info.signed {
-                            verify_pgp_mime_signed_entity(
-                                &inner_mime,
-                                &inner_parsed,
-                                &all_keys,
-                                &from_email,
-                                &mut info,
-                            );
+    if is_multipart_pgp {
+        let parsed_outer = mailparse::parse_mail(&projection).map_err(err)?;
+        from_email = first_from_email(&parsed_outer);
+
+        // 1. PGP/MIME encrypted (RFC 3156 §4)
+        if is_pgp_mime_encrypted(&parsed_outer) {
+            info.encrypted = true;
+            info.format = "pgpMime".into();
+            let all_keys = load_all_public_keys(store)?;
+            if let Some(payload_part) = parsed_outer.subparts.get(1) {
+                if let Ok(payload_bytes) = archive::decoded_bytes(payload_part) {
+                    if let Some(inner_mime) = decrypt_openpgp_payload(
+                        store,
+                        &payload_bytes,
+                        &all_keys,
+                        &from_email,
+                        &mut info,
+                    ) {
+                        // Check if the decrypted inner entity is itself multipart/signed.
+                        if let Ok(inner_parsed) = mailparse::parse_mail(&inner_mime) {
+                            if is_pgp_mime_signed(&inner_parsed) && !info.signed {
+                                verify_pgp_mime_signed_entity(
+                                    &inner_mime,
+                                    &inner_parsed,
+                                    &all_keys,
+                                    &from_email,
+                                    &mut info,
+                                );
+                            }
                         }
+                        let (mut outer_mail, _, _) = archive::parse(raw, account, folder)?;
+                        let (inner_mail, inner_html, mut inner_attachments) =
+                            archive::parse(&inner_mime, account, folder)?;
+                        inner_attachments.retain(|a| {
+                            !a.mime.eq_ignore_ascii_case("application/pgp-signature")
+                                && !a.mime.eq_ignore_ascii_case("application/pgp-encrypted")
+                        });
+                        outer_mail.body = inner_mail.body;
+                        outer_mail.has_attachments = !inner_attachments.is_empty();
+                        info.has_attached_public_key =
+                            has_public_key_attachment(&inner_attachments);
+                        return Ok((outer_mail, inner_html, inner_attachments, Some(info)));
                     }
-                    let (mut outer_mail, _, _) = archive::parse(raw, account, folder)?;
-                    let (inner_mail, inner_html, mut inner_attachments) =
-                        archive::parse(&inner_mime, account, folder)?;
-                    inner_attachments.retain(|a| {
-                        !a.mime.eq_ignore_ascii_case("application/pgp-signature")
-                            && !a.mime.eq_ignore_ascii_case("application/pgp-encrypted")
-                    });
-                    outer_mail.body = inner_mail.body;
-                    outer_mail.has_attachments = !inner_attachments.is_empty();
-                    info.has_attached_public_key = has_public_key_attachment(&inner_attachments);
-                    return Ok((outer_mail, inner_html, inner_attachments, Some(info)));
+                } else {
+                    info.encryption_state = "failed".into();
+                    info.encryption_error = "无法读取加密邮件负载".into();
                 }
             } else {
                 info.encryption_state = "failed".into();
-                info.encryption_error = "无法读取加密邮件负载".into();
+                info.encryption_error = "PGP/MIME 加密结构不完整".into();
             }
-        } else {
-            info.encryption_state = "failed".into();
-            info.encryption_error = "PGP/MIME 加密结构不完整".into();
+            let (mut mail, _, _) = archive::parse(raw, account, folder)?;
+            mail.body = String::new();
+            mail.has_attachments = false;
+            return Ok((mail, String::new(), Vec::new(), Some(info)));
         }
-        let (mut mail, _, _) = archive::parse(raw, account, folder)?;
-        mail.body = String::new();
-        mail.has_attachments = false;
-        return Ok((mail, String::new(), Vec::new(), Some(info)));
-    }
 
-    // 2. PGP/MIME signed (RFC 3156 §5)
-    if is_pgp_mime_signed(&parsed_outer) {
-        info.format = "pgpMime".into();
-        let all_keys = load_all_public_keys(store)?;
-        verify_pgp_mime_signed_entity(
-            &projection,
-            &parsed_outer,
-            &all_keys,
-            &from_email,
-            &mut info,
-        );
-        let (mut mail, html, mut attachments) = archive::parse(raw, account, folder)?;
-        attachments.retain(|a| !a.mime.eq_ignore_ascii_case("application/pgp-signature"));
-        mail.has_attachments = !attachments.is_empty();
-        info.has_attached_public_key = has_public_key_attachment(&attachments);
-        return Ok((mail, html, attachments, Some(info)));
+        // 2. PGP/MIME signed (RFC 3156 §5)
+        if is_pgp_mime_signed(&parsed_outer) {
+            info.format = "pgpMime".into();
+            let all_keys = load_all_public_keys(store)?;
+            verify_pgp_mime_signed_entity(
+                &projection,
+                &parsed_outer,
+                &all_keys,
+                &from_email,
+                &mut info,
+            );
+            let (mut mail, html, mut attachments) = archive::parse(raw, account, folder)?;
+            attachments.retain(|a| !a.mime.eq_ignore_ascii_case("application/pgp-signature"));
+            mail.has_attachments = !attachments.is_empty();
+            info.has_attached_public_key = has_public_key_attachment(&attachments);
+            return Ok((mail, html, attachments, Some(info)));
+        }
     }
 
     // 3. Regular mail or Inline PGP
