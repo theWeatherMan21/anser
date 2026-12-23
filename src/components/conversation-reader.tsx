@@ -737,7 +737,10 @@ export function ConversationReader({
   const pinned = useRef(true);
   const newest = useRef("");
   const anchoring = useRef(true);
-  // 用户一旦自己滚了，就不要再把他拽回最新那封。
+  // 当前锁定的目标邮件头 ID：打开对话时为最新一封，点击上一封/下一封/最新时
+  // 切换为目标封，用户手动滚动后清空，避免异步正文撑高把视图拉回旧封或拽离目标。
+  const anchorId = useRef("");
+  // 用户一旦自己滚了，就不要再把他拽回锚定邮件。
   const userScrolled = useRef(false);
   // 本次打开要停在哪个 turn（最新那封），正文加载完再对齐一次用。
   const jumpedNewest = useRef("");
@@ -751,61 +754,66 @@ export function ConversationReader({
     msgs: messages.length,
     cc: selected.mail.conversationCount ?? -1,
   };
-  // 打开对话时把最新那封对齐到顶端；正文（HTML/iframe）加载会改变高度，
-  // 所以按「实测偏差 < 4px」判定，而不是固定帧数。
-  const alignNewest = useCallback(
-    (budget = 600) => {
-      const scroll = scrollRef.current;
+  // 把目标邮件的「头部」对齐到阅读区顶端（Viewport）；若目标在底部且比视口短，
+  // 自然夹在最大可滚范围（scrollHeight - clientHeight），绝不把邮件头顶出视口上方。
+  const alignHeader = useCallback(
+    (targetId?: string) => {
+      const root = scrollRef.current;
       const content =
         stream.current ??
-        scroll?.querySelector<HTMLElement>(".conversation-stream");
-      if (!scroll || !content || userScrolled.current) return;
-      // Radix ScrollArea 真正滚动的是 Viewport（就是 scrollRef）；外层 Root
-      // 是 overflow:hidden 的壳，scrollTop 恒为 0。以前读外层算 delta，等于
-      // 对着一个不动的节点校正，正文一撑高视图就漂——R22 的跳动根源。
-      const root = scroll;
+        root?.querySelector<HTMLElement>(".conversation-stream");
+      if (!root || !content) return { aligned: false, found: false };
       const turns = [
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
       ];
-      const newest = turns[turns.length - 1];
-      if (!newest) {
-        // 一个 750 封的对话要几秒钟才把最后一个 turn 挂上去，纯帧计数会等不到。
-        // 先把视图滚到底，用户至少能看见最新那封，等节点出现再精确对齐。
-        root.scrollTop = root.scrollHeight;
-        if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
-        return;
-      }
+      const target = targetId
+        ? (turns.find((el) => el.dataset.mailId === targetId) ??
+          turns[turns.length - 1])
+        : turns[turns.length - 1];
+      if (!target) return { aligned: false, found: false };
       const delta =
-        newest.getBoundingClientRect().top - root.getBoundingClientRect().top;
-      if (Math.abs(delta) < 4) {
-        pinned.current = false;
-        automaticScrollTop.current = root.scrollTop;
-        return;
+        target.getBoundingClientRect().top - root.getBoundingClientRect().top;
+      const hasScrollRange = root.scrollHeight > root.clientHeight;
+      const maxScroll = hasScrollRange
+        ? root.scrollHeight - root.clientHeight
+        : Infinity;
+      const desired = Math.max(0, Math.min(maxScroll, root.scrollTop + delta));
+      if (Math.abs(desired - root.scrollTop) >= 1) {
+        root.scrollTop = desired;
       }
-      newest.scrollIntoView({
-        block: "start",
-        inline: "nearest",
-        behavior: "instant" as ScrollBehavior,
-      });
-      if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
+      pinned.current = false;
+      automaticScrollTop.current = root.scrollTop;
+      const remaining =
+        target.getBoundingClientRect().top - root.getBoundingClientRect().top;
+      const atLimit =
+        hasScrollRange &&
+        (Math.abs(root.scrollTop - maxScroll) < 2 ||
+          Math.abs(root.scrollTop) < 2);
+      return { aligned: Math.abs(remaining) < 4 || atLimit, found: true };
     },
     [scrollRef],
   );
-  useEffect(() => {
-    const scroll = scrollRef.current;
-    if (!scroll) return;
-    const stop = () => {
-      userScrolled.current = true;
-    };
-    scroll.addEventListener("wheel", stop, { passive: true });
-    scroll.addEventListener("touchstart", stop, { passive: true });
-    scroll.addEventListener("keydown", stop);
-    return () => {
-      scroll.removeEventListener("wheel", stop);
-      scroll.removeEventListener("touchstart", stop);
-      scroll.removeEventListener("keydown", stop);
-    };
-  }, [scrollRef]);
+  // 打开对话时把最新那封头部对齐到顶端；正文（HTML/iframe）加载会改变高度，
+  // 所以按「实测偏差 < 4px 或已到最大可滚边界」判定，不再在短最新封上空转 600 帧。
+  const alignNewest = useCallback(
+    (budget = 600) => {
+      const root = scrollRef.current;
+      const content =
+        stream.current ??
+        root?.querySelector<HTMLElement>(".conversation-stream");
+      if (!root || !content || userScrolled.current || !anchoring.current)
+        return;
+      const target = anchorId.current || jumpedNewest.current || undefined;
+      const result = alignHeader(target);
+      if (!result.found) {
+        if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
+        return;
+      }
+      if (result.aligned) return;
+      if (budget > 0) requestAnimationFrame(() => alignNewest(budget - 1));
+    },
+    [scrollRef, alignHeader],
+  );
   // 每封正文（HTML/iframe）加载完都会撑高布局，登录/图片延迟更明显；
   // details 一变就再对齐一次，直到偏差进 4px 或者用户动手。
   useEffect(() => {
@@ -818,18 +826,16 @@ export function ConversationReader({
   // 否则同步/刷新把 revision 抬高时会重新把视图拉回最新，看起来像"弹回来"。
   const jumpedThread = useRef("");
   const automaticScrollTop = useRef(0);
-  // 3 秒兜底也要「先对齐再露」：内容一直在变时稳定定时器永远续不上，兜底是
-  // 唯一出口；如果就这么淡入，最新那封还在视口外（实测偏差 644px），用户看到
-  // 的是一次错位展示再被校正。贴底必然是最新那封，和稳定出口保持一致。
+  // 3 秒兜底也要「先对齐目标头部再揭盖」：绝不再把 scrollTop 砸到 scrollHeight，
+  // 避免最新那封比视口高时把它的邮件头顶出视口上方（旧版 a = -221px 的根因）。
   const reveal = useCallback(() => {
-    const root = scrollRef.current;
+    window.clearTimeout(locatingTimer.current);
     probeState.current.rv += 1;
-    if (root) {
-      root.scrollTop = root.scrollHeight;
-      automaticScrollTop.current = root.scrollTop;
+    if (!userScrolled.current && anchoring.current) {
+      alignHeader(anchorId.current || jumpedNewest.current || undefined);
     }
     setLocating(false);
-  }, [scrollRef]);
+  }, [alignHeader]);
   const loaded = useCallback(
     (detail: Detail) =>
       setDetails((d) =>
@@ -837,14 +843,6 @@ export function ConversationReader({
       ),
     [],
   );
-  const bottom = useCallback(() => {
-    const root = scrollRef.current;
-    if (root) root.scrollTo(0, root.scrollHeight);
-    anchoring.current = false;
-    automaticScrollTop.current = root?.scrollTop || 0;
-    pinned.current = true;
-    setNewBelow(false);
-  }, [scrollRef]);
   // 把某一封的「头部」对齐到阅读区顶端：三个按钮和打开邮件都用它。
   const jumpTo = useCallback(
     (id: string) => {
@@ -857,22 +855,27 @@ export function ConversationReader({
         ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
       ].find((element) => element.dataset.mailId === id);
       if (!turn) return false;
-      // 只让浏览器滚一次：scrollIntoView 已经把这封的头部对齐到顶端，之后再按
-      // rect 差值手动修正一次等于把偏移加倍。滚动节点就是 scrollRef 指向的
-      // Viewport，别再往外层 Shell 找。
-      turn.scrollIntoView({
-        block: "start",
-        inline: "nearest",
-        behavior: "instant" as ScrollBehavior,
-      });
-      anchoring.current = false;
-      automaticScrollTop.current = scroll.scrollTop;
-      pinned.current = false;
+      userScrolled.current = false;
+      anchoring.current = true;
+      anchorId.current = id;
+      alignHeader(id);
       setReadingId(id);
       return true;
     },
-    [scrollRef],
+    [scrollRef, alignHeader],
   );
+  const bottom = useCallback(() => {
+    const latestId = messages[messages.length - 1]?.id ?? selected.mail.id;
+    if (!jumpTo(latestId)) {
+      const root = scrollRef.current;
+      if (root) root.scrollTo(0, root.scrollHeight);
+      anchoring.current = false;
+      anchorId.current = "";
+      automaticScrollTop.current = root?.scrollTop || 0;
+      pinned.current = true;
+    }
+    setNewBelow(false);
+  }, [jumpTo, messages, scrollRef, selected.mail.id]);
   const step = useCallback(
     (delta: number) => {
       // 找不到当前那封（异步刷新、DOM 里还没落位）时按滚动位置重新定位，
@@ -908,8 +911,10 @@ export function ConversationReader({
     setLoadedThread("");
     setReadingId(selected.mail.id);
     anchoring.current = true;
+    anchorId.current = selected.mail.id;
     pinned.current = true;
     jumpedThread.current = "";
+    jumpedNewest.current = "";
     userScrolled.current = false;
     // R22：定位过程必须在「第一帧之前」就藏住，否则先画出单封、再藏、再淡入，
     // 用户看到的就是两次变化。这里同步置位，不再等 mail_conversation 回来。
@@ -952,13 +957,10 @@ export function ConversationReader({
           const newestId = (list.length ? list[list.length - 1] : selected.mail)
             .id;
           jumpedNewest.current = newestId;
-          if (scrollRef.current)
-            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-          jumpTo(newestId);
-          // jumpTo 是给「点某一封」用的，会解除锚定；打开对话的首次定位要
-          // 继续锚住最新那封的头部，正文陆续加载时由 changed() 逐帧校正，
-          // 直到用户自己滚动（wheel/touch/键盘）。
+          anchorId.current = newestId;
           anchoring.current = true;
+          userScrolled.current = false;
+          setReadingId(newestId);
           alignNewest();
         }
         setError("");
@@ -971,7 +973,10 @@ export function ConversationReader({
         newest.current = list.at(-1)?.id || "";
       })
       .catch((e) => {
-        if (live) setError(String(e));
+        if (live) {
+          setError(String(e));
+          reveal();
+        }
       });
     return () => {
       live = false;
@@ -998,6 +1003,7 @@ export function ConversationReader({
     if (!root || !shell) return;
     const frames: string[] = [];
     const started = performance.now();
+    let visibleFrames = 0;
     let timer = 0;
     const tick = () => {
       const el = stream.current;
@@ -1005,6 +1011,10 @@ export function ConversationReader({
         ? [...el.querySelectorAll<HTMLElement>("[data-mail-id]")]
         : [];
       const newest = turns.at(-1);
+      const isLocating = shell.classList.contains("locating") ? 1 : 0;
+      if (isLocating === 0 && turns.length > 0) {
+        visibleFrames += 1;
+      }
       frames.push(
         JSON.stringify({
           t: Math.round(performance.now() - started),
@@ -1015,10 +1025,12 @@ export function ConversationReader({
           same: root === scrollRef.current ? 1 : 0,
           rv: probeState.current.rv,
           op: el ? Number(getComputedStyle(el).opacity || "1") : -1,
-          loc: shell.classList.contains("locating") ? 1 : 0,
+          loc: isLocating,
           turns: turns.length,
           msgs: probeState.current.msgs,
           cc: probeState.current.cc,
+          anchor: anchorId.current,
+          newestId: newest?.dataset.mailId ?? "",
           // 最新那封的头相对阅读区顶端的偏差：这是用户真正感知的锚点。
           a: newest
             ? Math.round(
@@ -1028,7 +1040,8 @@ export function ConversationReader({
             : -9999,
         }),
       );
-      if (performance.now() - started < 6000) {
+      const elapsed = performance.now() - started;
+      if (elapsed < 6000 || (visibleFrames < 5 && elapsed < 12000)) {
         // 用 setTimeout 而不是 rAF：隐藏窗口里 rAF 会被 WebKit 节流到几乎不触发，
         // 取样就断了；滚动位置是布局量，不依赖绘制也能读准。
         timer = window.setTimeout(tick, 16);
@@ -1049,36 +1062,19 @@ export function ConversationReader({
     const root = scroll;
     let stable: number | undefined;
     const changed = () => {
-      if (anchoring.current) {
-        // 锚定「对话流最后一封」（也就是最新那封）的头部，而不是点开的那封：
-        // 点开旧邮件时用被点的那封当锚点，会把视图拉回旧邮件，正是爹地
-        // 复报的「显示的不是最新的那封」。
-        //
-        // 滚动读写一律走 root（Viewport）。Radix 的外层 Root 不滚动，
-        // 往它身上写 scrollTop 是静默失效，正文一加载视图就漂。
-        const turns = [
-          ...content.querySelectorAll<HTMLElement>("[data-mail-id]"),
-        ];
-        const turn = turns[turns.length - 1];
-        if (!turn) return;
-        const delta =
-          turn.getBoundingClientRect().top - root.getBoundingClientRect().top;
-        if (Math.abs(delta) >= 4) {
-          root.scrollTop += delta;
-          pinned.current = false;
-        }
-        // 稳定判据不再是「离顶不到 4px」——750 封的正文和图片会一直撑高，
-        // 那个条件几秒都满足不了，只能等到 3 秒兜底，露出时又没对齐完，
-        // 看着就是跳到中间某封。改成：高度停止变化满 150ms 就算稳定。
-        // 但高度稳定必须叠加「线程已经回来」：单封正文本身就能稳定 150ms，
-        // 在 mail_conversation 返回前揭盖会让用户看到整段被替换（R22）。
+      if (anchoring.current && !userScrolled.current) {
+        // 锚定目标邮件头（默认是对话流最后一封即最新一封；点上一封/下一封后是目标封），
+        // 始终把邮件头对齐到阅读区顶端（Viewport），正文异步撑高时同步补偿偏移。
+        const aligned = alignHeader(
+          anchorId.current || jumpedNewest.current || undefined,
+        );
+        if (!aligned.found) return;
+        // 高度停止变化满 150ms 且线程列表已返回时揭盖；揭盖瞬间同样对齐邮件头，
+        // 绝不再改写 scrollTop = scrollHeight（避免把邮件头顶出视口上方或造成揭盖跳变）。
         clearTimeout(stable);
         stable = window.setTimeout(() => {
           if (!threadLoaded.current) return;
-          probeState.current.rv += 1;
-          root.scrollTop = root.scrollHeight;
-          automaticScrollTop.current = root.scrollTop;
-          setLocating(false);
+          reveal();
         }, 150);
       } else if (pinned.current) root.scrollTo(0, root.scrollHeight);
       automaticScrollTop.current = root.scrollTop;
@@ -1094,6 +1090,8 @@ export function ConversationReader({
     };
     const interact = () => {
       anchoring.current = false;
+      userScrolled.current = true;
+      anchorId.current = "";
     };
     const key = (event: Event) => {
       if (
@@ -1135,7 +1133,7 @@ export function ConversationReader({
       root.removeEventListener("pointerdown", interact, true);
       root.removeEventListener("keydown", key, true);
     };
-  }, [scrollRef, messages, selected.mail.id, loadedThread]);
+  }, [scrollRef, messages, selected.mail.id, loadedThread, alignHeader, reveal]);
   const own = (mail: Mail) =>
     parseAddresses(mail.sender).some(
       (a) =>

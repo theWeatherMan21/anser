@@ -2048,18 +2048,22 @@ async fn backfill_folder_previews(
     id: String,
     folder: String,
     limit: Option<usize>,
-) -> Result<u32> {
+) -> Result<network::PreviewBackfillResult> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let account = store.account(&id)?;
         if !account.enabled {
-            return Ok(0);
+            return Ok(network::PreviewBackfillResult {
+                filled: 0,
+                status: "disabled".into(),
+            });
         }
-        let filled = network::backfill_previews(&store, &account, &folder, limit.unwrap_or(120))?;
-        if filled > 0 {
+        let outcome =
+            network::backfill_previews_detailed(&store, &account, &folder, limit.unwrap_or(120))?;
+        if outcome.filled > 0 {
             let _ = app.emit("mail-updated", ());
         }
-        Ok(filled)
+        Ok(outcome)
     })
     .await
     .map_err(err)?

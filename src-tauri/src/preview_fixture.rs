@@ -800,3 +800,44 @@ fn a_running_sync_holds_the_folder_gate_for_the_whole_folder() {
         "同步自己应写入预览"
     );
 }
+
+/// R27 细粒度状态区分：忙跳过（busy_skipped）、无待补（no_pending）、账号停用（disabled）
+/// 必须返回明确状态，前端据此决定是否加入已补齐集合，避免首次因同步忙跳过后永久锁死。
+#[test]
+fn backfill_previews_detailed_distinguishes_busy_empty_and_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().into()).unwrap();
+    let mut account = crate::tests::account();
+    account.id = "preview-detailed-status".into();
+    account.email = "preview-detailed@example.com".into();
+    account.enabled = true;
+    store.save_account(&account).unwrap();
+
+    // 1) 文件夹锁被同步占用 → 必须返回 busy_skipped（不碰 Keychain、不连 IMAP）。
+    let gate = crate::sync_control::folder_gate(&store.root, &account.id, "INBOX").unwrap();
+    let _guard = gate.lock().unwrap();
+    let busy = crate::network::backfill_previews_detailed(&store, &account, "INBOX", 10).unwrap();
+    assert_eq!(busy.status, "busy_skipped");
+    assert_eq!(busy.filled, 0);
+    drop(_guard);
+
+    // 2) 全夹扫描活跃期间 → 同样返回 busy_skipped。
+    crate::network::set_sweep_active(true);
+    let sweep_busy =
+        crate::network::backfill_previews_detailed(&store, &account, "INBOX", 10).unwrap();
+    crate::network::set_sweep_active(false);
+    assert_eq!(sweep_busy.status, "busy_skipped");
+    assert_eq!(sweep_busy.filled, 0);
+
+    // 3) 空闲且无待补预览 → 返回 no_pending。
+    let empty = crate::network::backfill_previews_detailed(&store, &account, "INBOX", 10).unwrap();
+    assert_eq!(empty.status, "no_pending");
+    assert_eq!(empty.filled, 0);
+
+    // 4) 停用账号 → 返回 disabled。
+    account.enabled = false;
+    let disabled =
+        crate::network::backfill_previews_detailed(&store, &account, "INBOX", 10).unwrap();
+    assert_eq!(disabled.status, "disabled");
+    assert_eq!(disabled.filled, 0);
+}

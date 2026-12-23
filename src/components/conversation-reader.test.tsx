@@ -232,10 +232,17 @@ it("长对话线程未返回前不揭盖，返回后仍锚住最新那封", asyn
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
   });
-  // 揭盖后必须已经锚在最新那封上：内容再撑高时由滚动校正跟随，
-  // 而不是先展示一个错位位置再被拉过去（帧序列里看 a 是否保持在 0 附近）。
+  // 揭盖后必须已经精确对齐最新那封的头部（scrollTop === 40000，即 a === 0），
+  // 绝不能在揭盖瞬间把 scrollTop 砸到 scrollHeight（60000），否则最新封比视口高时
+  // 邮件头会被顶出视口上方（旧版 a = -221px 的根因）。
   const revealed = host.querySelector(".conversation-scroll")!;
   expect(revealed.className).not.toContain("locating");
+  expect(scrollRef.current?.scrollTop).toBe(40000);
+  // 揭盖后连续 5 次采样（无用户滚动、无高度变动）位置零漂移。
+  for (let frame = 0; frame < 5; frame += 1) {
+    await resize();
+    expect(scrollRef.current?.scrollTop).toBe(40000);
+  }
 });
 
 it("内容一直在变时，3 秒兜底也先贴底再揭盖（R22）", async () => {
@@ -460,4 +467,102 @@ it("右下角三个按钮：上一封 / 最新 / 下一封", async () => {
   await act(async () => buttons[1].click());
   await act(async () => buttons[2].click());
   expect(host.querySelector(".reader-jump-controls")).not.toBeNull();
+});
+
+it("R17/R20：点上一封后异步加载前面正文仍停在所选邮件头，手动滚动后不再拉回", async () => {
+  const offsets: Record<string, number> = {
+    "older-1": 1200,
+    [selected.mail.id]: 3600,
+  };
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      const id = this.dataset.mailId;
+      const top =
+        id && id in offsets
+          ? offsets[id] - (scrollRef.current?.scrollTop || 0)
+          : 0;
+      return {
+        x: 0,
+        y: top,
+        top,
+        left: 0,
+        right: 600,
+        bottom: top + 900,
+        width: 600,
+        height: 900,
+        toJSON() {},
+      };
+    },
+  );
+  backend.call.mockImplementation((command: string, args: { id: string }) => {
+    if (command === "mail_conversation")
+      return Promise.resolve([
+        { ...selected.mail, id: "older-1" },
+        selected.mail,
+      ]);
+    if (command === "mail_detail")
+      return Promise.resolve({
+        ...selected,
+        mail: { ...selected.mail, id: args.id },
+        attachments: [],
+      });
+    return Promise.resolve([]);
+  });
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={selected}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  Object.defineProperties(scrollRef.current!, {
+    scrollHeight: { value: 12000, configurable: true },
+    clientHeight: { value: 600, configurable: true },
+  });
+  await resize();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  });
+  // 打开后停在最新邮件头（3600），绝不滚到容器底部（11400）。
+  expect(scrollRef.current?.scrollTop).toBe(3600);
+
+  // 点「上一封」跳到 older-1 头部（1200）。
+  const buttons = [
+    ...host.querySelectorAll<HTMLButtonElement>(".reader-jump-controls button"),
+  ];
+  await act(async () => buttons[0].click());
+  expect(scrollRef.current?.scrollTop).toBe(1200);
+
+  // 前面邮件的 iframe 异步撑高 +800px：仍锚住 older-1 头部（2000），不跳回最新封。
+  offsets["older-1"] = 2000;
+  offsets[selected.mail.id] = 4400;
+  await resize();
+  expect(scrollRef.current?.scrollTop).toBe(2000);
+
+  // 用户手动滚动后，布局再撑高也不再把用户拉回。
+  await act(async () => {
+    scrollRef.current!.dispatchEvent(
+      new WheelEvent("wheel", { bubbles: true }),
+    );
+    scrollRef.current!.scrollTop = 500;
+    scrollRef.current!.dispatchEvent(new Event("scroll"));
+  });
+  offsets["older-1"] = 2800;
+  await resize();
+  expect(scrollRef.current?.scrollTop).toBe(500);
 });

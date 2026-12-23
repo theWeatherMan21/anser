@@ -27,7 +27,11 @@ import {
   TaskPanelExpansionContext,
 } from "./components/task-panel-header";
 import { SettingsLayout } from "./components/settings-layout";
-import type { FolderRecon, SyncAllOutcome } from "./lib/types";
+import type {
+  FolderRecon,
+  PreviewBackfillResult,
+  SyncAllOutcome,
+} from "./lib/types";
 import { EmlViewer } from "./components/eml-viewer";
 import { MailStorageStatus } from "./components/mail-storage-status";
 import {
@@ -678,18 +682,22 @@ export default function App({
   // on a big archive the top of the list stays blank for days; ask for the
   // newest N once per folder visit instead.
   const previewFilled = useRef<Set<string>>(new Set());
-  const previewRefilledAt = useRef(0);
-  // Mail that arrives while the window is open lands with an empty preview (the
-  // header has no body), and the sync never really goes idle, so a "sync just
-  // finished" trigger never fires. Poll instead: ask for the newest rows of the
-  // whole account on a timer and let the backend skip whatever is already filled.
-  // 预览补救暂停：不再按定时器轮询。打开文件夹时的 backfill_folder_previews
-  // 已改为带退避的受控补全（同步持锁/进程内并发时直接跳过），取不到正文的
-  // 邮件按 5 分钟→3 天退避，不再 40 秒空转重取一次。
+  const previewInFlight = useRef<Set<string>>(new Set());
+  const previewRetryAfter = useRef<Map<string, number>>(new Map());
+  const prevSyncActive = useRef(false);
+  const [previewRetryTick, setPreviewRetryTick] = useState(0);
+  // 当后台同步或全夹收取从活跃转为结束时，放开此前因忙跳过的目录重试窗口。
   useEffect(() => {
-    if (!native || demo) return;
-    return;
-  }, [native, demo, data.accounts.length]);
+    const active = Boolean(syncProgress.active || syncingAll);
+    if (prevSyncActive.current && !active && previewRetryAfter.current.size) {
+      previewRetryAfter.current.clear();
+      setPreviewRetryTick((n) => n + 1);
+    }
+    prevSyncActive.current = active;
+  }, [syncProgress.active, syncingAll]);
+  // 预览补救暂停：不再按定时器轮询。打开文件夹时的 backfill_folder_previews
+  // 已改为带退避的受控补全（同步持锁/进程内并发时返回 busy_skipped 而不锁死
+  // 重试机会），取不到正文的邮件按 5 分钟→3 天退避，不再 40 秒空转重取一次。
   useEffect(() => {
     if (!native || demo) return;
     if (query.view === "starred") return;
@@ -700,20 +708,51 @@ export default function App({
     // The default "全部邮件" view has no single IMAP folder; warm the inbox of
     // every enabled account, which is where the newest rows come from.
     const folder = query.remoteFolder || "INBOX";
-    const pending = targets.filter(
-      (account) => !previewFilled.current.has(`${account.id}:${folder}`),
-    );
+    const now = Date.now();
+    const pending = targets.filter((account) => {
+      const key = `${account.id}:${folder}`;
+      if (previewFilled.current.has(key) || previewInFlight.current.has(key))
+        return false;
+      const retryAfter = previewRetryAfter.current.get(key) ?? 0;
+      return now >= retryAfter;
+    });
     if (!pending.length) return;
     for (const account of pending)
-      previewFilled.current.add(`${account.id}:${folder}`);
+      previewInFlight.current.add(`${account.id}:${folder}`);
     void Promise.all(
-      pending.map((account) =>
-        call<number>("backfill_folder_previews", {
-          id: account.id,
-          folder,
-          limit: 120,
-        }).catch(() => 0),
-      ),
+      pending.map(async (account) => {
+        const key = `${account.id}:${folder}`;
+        try {
+          const raw = await call<PreviewBackfillResult | number>(
+            "backfill_folder_previews",
+            {
+              id: account.id,
+              folder,
+              limit: 120,
+            },
+          );
+          const result: PreviewBackfillResult =
+            typeof raw === "number"
+              ? { filled: raw, status: raw > 0 ? "filled" : "no_pending" }
+              : (raw ?? { filled: 0, status: "no_pending" });
+          if (result.status === "busy_skipped") {
+            // 同步正忙时跳过：不加入 previewFilled，待冷却或同步结束后仍可补齐。
+            previewRetryAfter.current.set(key, Date.now() + 15_000);
+          } else if (result.status === "unanswered") {
+            previewRetryAfter.current.set(key, Date.now() + 60_000);
+          } else {
+            previewRetryAfter.current.delete(key);
+            previewFilled.current.add(key);
+          }
+          return result.filled;
+        } catch {
+          // 请求异常同样不永久锁死，保留短冷却避免抖动重试。
+          previewRetryAfter.current.set(key, Date.now() + 15_000);
+          return 0;
+        } finally {
+          previewInFlight.current.delete(key);
+        }
+      }),
     ).then((counts) => {
       if (counts.some((count) => count > 0)) void refresh();
     });
@@ -724,6 +763,7 @@ export default function App({
     query.remoteFolder,
     query.view,
     data.accounts,
+    previewRetryTick,
   ]);
   useEffect(() => {
     if (!selected || page !== "mail") setReaderExpanded(false);

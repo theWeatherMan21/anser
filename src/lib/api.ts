@@ -397,6 +397,12 @@ export async function call<T = void>(
           totalsPending: false,
         };
         break;
+      case "backfill_folder_previews":
+        result = {
+          filled: 0,
+          status: "no_pending",
+        };
+        break;
 
       case "mail_conversation": {
         const selected = demo.messages.find((m) => m.id === args.id);
@@ -1691,6 +1697,7 @@ export async function call<T = void>(
         "account_folders",
         "sync_remote_folder",
         "sync_all_folders",
+        "backfill_folder_previews",
         "list_drafts",
         "list_contacts",
         "get_preferences",

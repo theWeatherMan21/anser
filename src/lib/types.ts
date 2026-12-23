@@ -460,3 +460,14 @@ export interface SyncAllOutcome {
   errors: string[];
   totalsPending: boolean;
 }
+
+export interface PreviewBackfillResult {
+  filled: number;
+  status:
+    | "filled"
+    | "no_pending"
+    | "no_readable"
+    | "unanswered"
+    | "busy_skipped"
+    | "disabled";
+}

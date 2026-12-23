@@ -5499,26 +5499,55 @@ fn log_preview_outcome(store: &Store, folder: &str, outcome: &PreviewOutcome) {
 /// the persistent retry ledger instead of being refetched every round, and the
 /// folder gate is taken with `try_lock`: while sync owns this folder the call
 /// returns 0 immediately without opening a second IMAP connection.
-pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
-    if a.protocol != "imap" || limit == 0 {
-        return Ok(0);
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBackfillResult {
+    pub filled: u32,
+    /// "filled" | "no_pending" | "no_readable" | "unanswered" | "busy_skipped" | "disabled"
+    pub status: String,
+}
+
+pub fn backfill_previews_detailed(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    limit: usize,
+) -> Result<PreviewBackfillResult> {
+    if !a.enabled || a.protocol != "imap" || limit == 0 {
+        return Ok(PreviewBackfillResult {
+            filled: 0,
+            status: "disabled".into(),
+        });
     }
     // 同步在跑的时候不补预览：它会另开一条 IMAP 连接、抢同一条网络和
-    // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。
+    // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。明确返回 busy_skipped，
+    // 让前端知道本次因忙跳过、下次进入或同步结束后仍可补齐。
     if sync_progress().active || sweep_active() || sync_cancelled() {
-        return Ok(0);
+        return Ok(PreviewBackfillResult {
+            filled: 0,
+            status: "busy_skipped".into(),
+        });
     }
     let Some(_busy) = PreviewBusy::acquire() else {
-        return Ok(0);
+        return Ok(PreviewBackfillResult {
+            filled: 0,
+            status: "busy_skipped".into(),
+        });
     };
     let gate = crate::sync_control::folder_gate(&store.root, &a.id, folder)?;
     let Ok(_folder_guard) = gate.try_lock() else {
         // 同步或另一个补全正在读这个文件夹：跳过，等下一轮。
-        return Ok(0);
+        return Ok(PreviewBackfillResult {
+            filled: 0,
+            status: "busy_skipped".into(),
+        });
     };
     let pending = store.pending_previews(&a.id, folder, limit)?;
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(PreviewBackfillResult {
+            filled: 0,
+            status: "no_pending".into(),
+        });
     }
     let secret = crate::auth::credentials(a)?;
     let mut session = imap_session(a, &secret)?;
@@ -5526,7 +5555,21 @@ pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize)
     let outcome = backfill_pending_with_session(store, a, &mut session, folder, &pending)?;
     best_effort_imap_logout(session);
     log_preview_outcome(store, folder, &outcome);
-    Ok(outcome.filled)
+    let status = if outcome.filled > 0 {
+        "filled"
+    } else if outcome.unanswered > 0 {
+        "unanswered"
+    } else {
+        "no_readable"
+    };
+    Ok(PreviewBackfillResult {
+        filled: outcome.filled,
+        status: status.into(),
+    })
+}
+
+pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
+    backfill_previews_detailed(store, a, folder, limit).map(|r| r.filled)
 }
 
 /// 逐文件夹对账：服务器 EXISTS 对比本机存量。
