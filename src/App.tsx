@@ -3247,31 +3247,26 @@ export default function App({
                                     ),
                                   ),
                                 )
-                              : syncProgress.server_total > 0
+                              : syncProgress.folders > 0
                                 ? Math.min(
                                     100,
                                     Math.max(
-                                      4,
+                                      5,
                                       Math.round(
-                                        (syncProgress.local_total /
-                                          syncProgress.server_total) *
+                                        ((Math.max(0, syncProgress.index - 1) +
+                                          (syncProgress.server_total > 0
+                                            ? Math.min(
+                                                1,
+                                                syncProgress.local_total /
+                                                  syncProgress.server_total,
+                                              )
+                                            : 0)) /
+                                          Math.max(1, syncProgress.folders)) *
                                           100,
                                       ),
                                     ),
                                   )
-                                : syncProgress.folders > 0
-                                  ? Math.min(
-                                      100,
-                                      Math.max(
-                                        6,
-                                        Math.round(
-                                          (syncProgress.index /
-                                            Math.max(1, syncProgress.folders)) *
-                                            100,
-                                        ),
-                                      ),
-                                    )
-                                  : 12
+                                : 12
                           }%`,
                         }}
                       />
@@ -3296,29 +3291,40 @@ export default function App({
                       <div
                         className="sync-overlay-totals"
                         title={
-                          syncProgress.totals_pending
-                            ? t("app.syncTotalsPending")
-                            : t("app.syncTotals", {
+                          !syncProgress.totals_pending &&
+                          syncProgress.all_server_total > 0
+                            ? t("app.syncTotals", {
                                 value0:
                                   syncProgress.all_local_total.toLocaleString(),
                                 value1:
                                   syncProgress.all_server_total.toLocaleString(),
                               })
+                            : syncProgress.server_total > 0
+                              ? t("app.syncTotals", {
+                                  value0:
+                                    syncProgress.local_total.toLocaleString(),
+                                  value1:
+                                    syncProgress.server_total.toLocaleString(),
+                                })
+                              : t("app.syncTotalsPending")
                         }
                       >
-                        {/* 数字是整库口径：本地已有 / 服务器总量，差值就是还差
-                            多少没到。当前在收哪个文件夹写在上面那行标题里。
-                            知澜 912：有账号还没刷新时部分合计不能当全量，
-                            显示「统计待更新」而不是两个数。 */}
-                        {syncProgress.totals_pending
-                          ? t("app.syncTotalsPending")
-                          : syncProgress.all_server_total > 0 &&
-                            t("app.syncTotals", {
+                        {!syncProgress.totals_pending &&
+                        syncProgress.all_server_total > 0
+                          ? t("app.syncTotals", {
                               value0:
                                 syncProgress.all_local_total.toLocaleString(),
                               value1:
                                 syncProgress.all_server_total.toLocaleString(),
-                            })}
+                            })
+                          : syncProgress.server_total > 0
+                            ? t("app.syncTotals", {
+                                value0:
+                                  syncProgress.local_total.toLocaleString(),
+                                value1:
+                                  syncProgress.server_total.toLocaleString(),
+                              })
+                            : t("app.syncTotalsPending")}
                       </div>
                     )}
                   </div>
@@ -5912,10 +5918,14 @@ export default function App({
               </div>
               {recon.rows.map((row) => {
                 const gap = row.server - row.local;
+                const folderName =
+                  row.folder.toUpperCase() === "INBOX"
+                    ? t("mail.folder.inbox")
+                    : row.folder;
                 return (
                   <div className="recon-row" key={row.folder}>
-                    <span className="recon-folder" title={row.folder}>
-                      {row.folder}
+                    <span className="recon-folder" title={folderName}>
+                      {folderName}
                     </span>
                     <span className="recon-num">
                       {row.local.toLocaleString()}

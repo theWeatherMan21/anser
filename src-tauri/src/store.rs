@@ -1597,6 +1597,37 @@ impl Store {
         if let Some(extra) = extra {
             apply_header_extra(tx, a, folder, remote, extra)?;
         }
+        // 同步期间跳过全库 27 万行 materialize_graph，但新入库邮件必须立刻写入临时会话投影，
+        // 否则用户在「按对话」模式下直到整轮全夹扫描结束前完全看不到刚收下来的新邮件。
+        // 不更新 graph_projection.revision，同步收尾后仍会统一合并线程关系。
+        if is_new || upgraded {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO conversation_members(mail_id,root,trashed,account_id,source_folder,instant)
+                 SELECT mail_id,mail_id,trashed,account_id,source_folder,instant
+                 FROM search_documents WHERE mail_id=?1",
+                params![mail.id],
+            );
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO conversation_counts(root,trashed,count,last_instant,source_folder)
+                 SELECT mail_id,trashed,1,instant,source_folder
+                 FROM search_documents WHERE mail_id=?1",
+                params![mail.id],
+            );
+            let _ = tx.execute(
+                "INSERT INTO conversation_folder_index(root,account_id,source_folder,last_instant)
+                 SELECT cm.root,d.account_id,d.source_folder,d.instant
+                 FROM conversation_members cm
+                 JOIN search_documents d ON d.mail_id=cm.mail_id
+                 WHERE cm.mail_id=?1
+                 ON CONFLICT(root,account_id,source_folder) DO UPDATE SET
+                   last_instant=CASE
+                     WHEN excluded.last_instant IS NULL THEN conversation_folder_index.last_instant
+                     WHEN conversation_folder_index.last_instant IS NULL OR excluded.last_instant > conversation_folder_index.last_instant THEN excluded.last_instant
+                     ELSE conversation_folder_index.last_instant
+                   END",
+                params![mail.id],
+            );
+        }
         Ok(Ingested {
             is_new,
             id: mail.id,

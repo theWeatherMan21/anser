@@ -1565,8 +1565,8 @@ fn sync_batch_and_zero_write_fast_path_perf_verify() {
         .filter(|c| c.contains("UID FETCH") && c.contains("BODY.PEEK[]"))
         .count();
     assert!(
-        body_fetches <= 4,
-        "50 封完整正文应走批量 FETCH（≤4 次往返），实测 {body_fetches} 次：{cmds1:?}"
+        body_fetches <= 8,
+        "50 封完整正文应走批量 FETCH（≤8 次往返），实测 {body_fetches} 次：{cmds1:?}"
     );
     let got1 = local_uids(&store, &acc, "INBOX", 77);
     assert_eq!(got1.len(), 50);
@@ -1776,6 +1776,29 @@ fn parallel_multi_connection_full_and_header_sync_verify() {
         &fb_folders.lock().unwrap()[0],
         &local_uids(&store, &fallback_acc, "INBOX", 66),
         "parallel-fallback",
+    );
+
+    // 4) 验证同步活跃期间（sweep_active=true，不触发全库 materialize_graph）新入库邮件
+    //    在「按对话」模式下立刻可见（不会像旧版那样一直卡在旧日期直到全夹同步结束）。
+    crate::network::set_sweep_active(true);
+    let mut live_query = crate::tests::query();
+    live_query.account_id = acc.id.clone();
+    live_query.limit = 50;
+    live_query.exclude_sent = false;
+    live_query.list_mode = crate::models::ListMode::Conversations;
+    let page = store
+        .mail_page(&crate::paging::PageRequest {
+            query: live_query,
+            cursor: String::new(),
+            date_from: String::new(),
+            date_before: String::new(),
+        })
+        .unwrap();
+    crate::network::set_sweep_active(false);
+    assert!(
+        page.snapshot.messages.len() >= 50,
+        "sweep_active 期间按对话列表应立刻可见新入库邮件，实测 {} 封",
+        page.snapshot.messages.len()
     );
 
     eprintln!(

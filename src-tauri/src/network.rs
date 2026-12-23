@@ -1541,21 +1541,60 @@ fn sync_imap_scope_core<T: std::io::Read + Write>(
         })
         .map(|folder| folder.name.clone())
         .collect::<Vec<_>>();
-    folders.sort_by_key(|f| !f.eq_ignore_ascii_case("INBOX"));
-    // 整轮收取按上次收完的位置轮转：大文件夹不会每轮从头吃掉全部时间，
-    // 排在后面的文件夹也不会永远轮不到（此前 Poland/Marketing 一直 0 封）。
+    // 单账号库自动迁移历史遗留无账号前缀的 server-total:<folder> 键，
+    // 避免其余夹未扫完前进度条一直显示「统计待更新」。
+    if only.is_none() && store.accounts().map(|list| list.len() == 1).unwrap_or(false) {
+        for folder in &folders {
+            let legacy_key = format!("server-total:{folder}");
+            let scoped_key = format!("server-total:{}:{folder}", a.id);
+            if let Ok(Some(val)) = store.setting(&legacy_key) {
+                if store.setting(&scoped_key).ok().flatten().is_none() {
+                    let _ = store.set_setting(&scoped_key, &val);
+                }
+                let _ = store.clear_setting(&legacy_key);
+            }
+        }
+    }
+    // 排序策略：INBOX 永远第 1 位（几封新邮件 <1s 立即可见）；其余文件夹按本地已有封数
+    // 从小到大排序（已发送/Reports/SOA/Marketing 等秒级扫完），最后才是 10 万+ 封大夹。
+    // 仅当上轮有大夹超时积压（sync-backlog=1）时才轮转非 INBOX 文件夹，避免单个超大夹饿死其他大夹。
+    let local_counts: std::collections::HashMap<String, u32> = store
+        .folder_mail_counts(&a.id)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    folders.sort_by(|left, right| {
+        let left_inbox = left.eq_ignore_ascii_case("INBOX");
+        let right_inbox = right.eq_ignore_ascii_case("INBOX");
+        right_inbox
+            .cmp(&left_inbox)
+            .then_with(|| {
+                local_counts
+                    .get(left)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&local_counts.get(right).copied().unwrap_or(0))
+            })
+            .then_with(|| left.cmp(right))
+    });
     let cursor_key = format!("sync-cursor:{}", a.id);
-    if only.is_none() {
+    if only.is_none()
+        && store
+            .setting("sync-backlog")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1")
+    {
         let cursor = store
             .setting(&cursor_key)
             .unwrap_or_default()
             .unwrap_or_default();
-        if !cursor.is_empty() {
-            // 整份清单一起轮转（不再把 INBOX 钉在最前）：收件箱的实时监听本就独立，
-            // 而新邮件不断打断历史下载时，钉死 INBOX 会让后面的文件夹永远轮不到。
-            let len = folders.len();
-            if let Some(pos) = folders.iter().position(|f| f == &cursor) {
-                folders.rotate_left((pos + 1) % len);
+        if !cursor.is_empty() && folders.len() > 2 {
+            let start = usize::from(folders[0].eq_ignore_ascii_case("INBOX"));
+            let rest = &mut folders[start..];
+            if let Some(pos) = rest.iter().position(|f| f == &cursor) {
+                let len = rest.len();
+                rest.rotate_left((pos + 1) % len);
             }
         }
     }
@@ -6197,15 +6236,21 @@ pub fn folder_reconciliation(
                     n if n > 0 => n as u64,
                     _ => 0,
                 };
+                // 对账顺手刷新该夹的精确服务器计数并清理遗留旧键，让侧栏进度条即刻脱离「统计待更新」。
+                let _ = store.set_setting(
+                    &format!("server-total:{}:{}", a.id, folder),
+                    &(mailbox.exists).to_string(),
+                );
+                let _ = store.clear_setting(&format!("server-total:{folder}"));
                 FolderRecon {
-                    folder,
+                    folder: crate::remote::display_name(&folder),
                     server,
                     local: count as u64,
                     error: None,
                 }
             }
             Err(error) => FolderRecon {
-                folder,
+                folder: crate::remote::display_name(&folder),
                 server: 0,
                 local: count as u64,
                 error: Some(error.to_string()),
@@ -7466,11 +7511,11 @@ const HEADER_BATCH_SIZE: usize = 100;
 const HEADER_PREVIEW_NEWEST_LIMIT: usize = 250;
 const HEADER_PARALLEL_MIN_UIDS: usize = 120;
 const HEADER_PARALLEL_MAX_CONNS: usize = 6;
-/// 完整保存文件夹待收 ≥4 封走批量 `UID FETCH ... BODY.PEEK[]`（每批 16 封），
-/// ≥24 封自动启动多连接并行拉取（最多 8 条连接，事务外解析与落盘，单线程顺序提交 SQLite）。
+/// 完整保存文件夹待收 ≥4 封走批量 `UID FETCH ... BODY.PEEK[]`（每批 8 封，避免 1.6MB 均大邮件
+/// 单批 25MB 阻塞出信），≥20 封自动启动多连接并行拉取（最多 8 条连接，事务外解析与落盘，单线程提交）。
 const FULL_BATCH_MIN_TRIGGER: usize = 4;
-const FULL_BATCH_MAX_COUNT: usize = 16;
-const FULL_PARALLEL_MIN_UIDS: usize = 24;
+const FULL_BATCH_MAX_COUNT: usize = 8;
+const FULL_PARALLEL_MIN_UIDS: usize = 20;
 const FULL_PARALLEL_MAX_CONNS: usize = 8;
 
 /// Live sweep progress for the sidebar bar. Written by the sync loop, read by
@@ -7736,7 +7781,20 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
     let mut chunks = VecDeque::new();
     let max_conns = match req.work {
         ParallelWorkKind::Full(items) => {
-            for slice in items.chunks(FULL_BATCH_MAX_COUNT) {
+            // 前 2 批用 4 封小批：让最新邮件 1 秒内率先落库上屏，后续按 FULL_BATCH_MAX_COUNT 满速拉取。
+            let mut rest = items.as_slice();
+            for _ in 0..2 {
+                if rest.is_empty() {
+                    break;
+                }
+                let take = rest.len().min(4);
+                chunks.push_back(WorkChunk::Full {
+                    items: rest[..take].to_vec(),
+                    attempts: 0,
+                });
+                rest = &rest[take..];
+            }
+            for slice in rest.chunks(FULL_BATCH_MAX_COUNT) {
                 chunks.push_back(WorkChunk::Full {
                     items: slice.to_vec(),
                     attempts: 0,
@@ -7745,17 +7803,24 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
             FULL_PARALLEL_MAX_CONNS
         }
         ParallelWorkKind::Headers(items) => {
+            // 前 2 批用 20 封小批让最新邮件 ~1 秒上屏，其余按 HEADER_BATCH_SIZE 满速推进。
             let mut cur: Vec<HeaderBatchItem> = Vec::with_capacity(HEADER_BATCH_SIZE);
             let mut cur_preview = true;
+            let mut emitted_chunks = 0usize;
             for item in items {
                 let want_prev = item.with_preview || !item.needs_header;
-                if !cur.is_empty() && (cur_preview != want_prev || cur.len() >= HEADER_BATCH_SIZE)
-                {
+                let limit = if emitted_chunks < 2 {
+                    20
+                } else {
+                    HEADER_BATCH_SIZE
+                };
+                if !cur.is_empty() && (cur_preview != want_prev || cur.len() >= limit) {
                     chunks.push_back(WorkChunk::Headers {
                         items: std::mem::take(&mut cur),
                         with_preview: cur_preview,
                         attempts: 0,
                     });
+                    emitted_chunks += 1;
                 }
                 cur_preview = want_prev;
                 cur.push(item);
@@ -7807,6 +7872,8 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
     let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(worker_count * 2);
     let mut fallback_headers: Vec<HeaderBatchItem> = Vec::new();
     let mut fallback_full: Vec<FullBatchItem> = Vec::new();
+    let mut deferred_rule_targets: Vec<(String, bool)> = Vec::new();
+    let mut deferred_rule_seen = HashSet::<String>::new();
     let mut stopped_by_account = false;
     let mut stopped_by_interrupt = false;
     let mut stopped_by_partial = false;
@@ -7849,7 +7916,7 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
                 let open_and_examine = |w_ctrl: &Arc<ConnectionControl>| -> Result<imap::Session<T>> {
                     let mut sess = open_worker(w_ctrl)?;
                     let mb = examine_verified(&mut sess, folder)?;
-                    if mb.uid_validity != Some(validity) {
+                    if mailbox_uid_validity(&mut sess, folder, &mb)? != Some(validity) {
                         return Err("文件夹 UIDVALIDITY 已变更".into());
                     }
                     Ok(sess)
@@ -8417,8 +8484,10 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
                         for w in warnings {
                             let _ = store.log(&format!("文件夹「{folder}」{w}"));
                         }
-                        for (_, error) in store.apply_rules_batch(&rule_targets)? {
-                            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+                        for (id, remote_only) in rule_targets {
+                            if deferred_rule_seen.insert(id.clone()) {
+                                deferred_rule_targets.push((id, remote_only));
+                            }
                         }
                         Ok(())
                     })();
@@ -8567,8 +8636,10 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
                         for w in warnings {
                             let _ = store.log(&w);
                         }
-                        for (_, error) in store.apply_rules_batch(&rule_targets)? {
-                            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+                        for (id, remote_only) in rule_targets {
+                            if deferred_rule_seen.insert(id.clone()) {
+                                deferred_rule_targets.push((id, remote_only));
+                            }
                         }
                         Ok(())
                     })();
@@ -8581,6 +8652,15 @@ fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
             }
         }
     });
+
+    // 全部网络并发拉取落盘后再统一跑一次规则，不阻塞 6-8 路 IMAP 并发收信。
+    if !deferred_rule_targets.is_empty() && !stopped_by_account {
+        if let Ok(rule_errors) = store.apply_rules_batch(&deferred_rule_targets) {
+            for (_, error) in rule_errors {
+                let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+            }
+        }
+    }
 
     if let Some(err_msg) = db_error {
         return Err(err_msg);
