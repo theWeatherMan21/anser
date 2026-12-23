@@ -249,6 +249,27 @@ pub fn get(store: &Store, mail: &Mail) -> Result<Option<Vec<u8>>> {
     Ok(Some(raw))
 }
 
+fn fast_cache_write(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or("无效缓存路径")?;
+    fs::create_dir_all(parent).map_err(err)?;
+    let temp = parent.join(format!(".cache-{}.tmp", uuid::Uuid::new_v4()));
+    let write = || -> Result<()> {
+        fs::write(&temp, data).map_err(err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).map_err(err)?;
+        }
+        fs::rename(&temp, path).map_err(err)?;
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 pub fn put(store: &Store, mail: &Mail, raw: &[u8]) -> Result<bool> {
     let preferences = store.preferences()?;
     if preferences.reading_cache_days == 0 {
@@ -267,44 +288,53 @@ pub fn put(store: &Store, mail: &Mail, raw: &[u8]) -> Result<bool> {
     let name = file_name(&current);
     let path = dir.join(&name);
     let content_hash = archive::digest(raw);
-    if fs::read(&path).ok().as_deref() != Some(raw) {
-        archive::atomic_write(&path, raw)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(err)?;
+    // 一次性可重建的阅读缓存走无 fsync 原子 rename（读取时有 size + SHA-256 强校验），
+    // 避免前台点开在线邮件在 APFS 上白等 2 次磁盘 fsync。
+    if !path.is_file() || fs::metadata(&path).ok().map(|m| m.len()) != Some(raw.len() as u64) {
+        fast_cache_write(&path, raw)?;
+    } else if fs::read(&path).ok().as_deref() != Some(raw) {
+        fast_cache_write(&path, raw)?;
     }
     let size = raw.len() as i64;
     let now = now_seconds();
-    store
-        .db()?
-        .execute(
-            "INSERT INTO reading_cache(
-                mail_id,account_id,header_hash,message_id,cache_file,content_hash,size,cached_at,last_used_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)
-             ON CONFLICT(mail_id) DO UPDATE SET
-                account_id=excluded.account_id,
-                header_hash=excluded.header_hash,
-                message_id=excluded.message_id,
-                cache_file=excluded.cache_file,
-                content_hash=excluded.content_hash,
-                size=excluded.size,
-                cached_at=excluded.cached_at,
-                last_used_at=excluded.last_used_at",
-            params![
-                current.id,
-                current.account_id,
-                current.hash,
-                current.message_id,
-                name,
-                content_hash,
-                size,
-                now
-            ],
-        )
-        .map_err(err)?;
-    prune(store)?;
+    let conn = store.db()?;
+    conn.execute(
+        "INSERT INTO reading_cache(
+            mail_id,account_id,header_hash,message_id,cache_file,content_hash,size,cached_at,last_used_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)
+         ON CONFLICT(mail_id) DO UPDATE SET
+            account_id=excluded.account_id,
+            header_hash=excluded.header_hash,
+            message_id=excluded.message_id,
+            cache_file=excluded.cache_file,
+            content_hash=excluded.content_hash,
+            size=excluded.size,
+            cached_at=excluded.cached_at,
+            last_used_at=excluded.last_used_at",
+        params![
+            current.id,
+            current.account_id,
+            current.hash,
+            current.message_id,
+            name,
+            content_hash,
+            size,
+            now
+        ],
+    )
+    .map_err(err)?;
+    static PUT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = PUT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let total: u64 = conn
+        .query_row("SELECT COALESCE(SUM(size),0) FROM reading_cache", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as u64;
+    drop(conn);
+    if total > limit || n % 32 == 0 {
+        prune(store)?;
+    }
     Ok(true)
 }
 

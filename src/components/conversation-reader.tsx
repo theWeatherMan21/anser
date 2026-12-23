@@ -986,9 +986,9 @@ export function ConversationReader({
     setLazyLoadIds((prev) => [...prev, ...fresh]);
   }, []);
   // 统一按「最新封优先、小批渐进、视口懒加载」加载邮件正文：
-  // 1) 在线邮件（savedLocally === false）：仅最新封立即可拉，其余滚近视口或跳转时按需拉取；
-  // 2) 本地已存档邮件：仅最新 4 封立即首波加载，其余滚近视口（1200px 预读区）或跳转时按需加载，
-  //    彻底避免 42/820 封会话同时建几十个 600KB HTML iframe 拖慢首屏并冲乱最新封定位。
+  // 1) 在线邮件（savedLocally === false）：仅最新封立即可拉，其余仅在完成初始定位后
+  //    随用户向上滚动靠近视口或点上一封/下一封时按需拉取（每次最多 2 封，匹配常驻连接池）；
+  // 2) 本地已存档邮件：仅最新 4 封立即首波加载，其余滚近视口或跳转时按需加载。
   useEffect(() => {
     if (singleMessage) return;
     let live = true;
@@ -1008,11 +1008,15 @@ export function ConversationReader({
       .map((m) => m.id)
       .reverse();
     if (!missing.length) return;
+    const anyOnline = missing.some((id) =>
+      visibleMessages.some((m) => m.id === id && m.savedLocally === false),
+    );
+    const firstChunkSize = anyOnline ? 2 : 3;
+    const restChunkSize = anyOnline ? 2 : 4;
     const chunks: string[][] = [];
-    // 首波最多 3 封（最新优先），其余 4 封/批。
-    chunks.push(missing.slice(0, 3));
-    for (let i = 3; i < missing.length; i += 4) {
-      chunks.push(missing.slice(i, i + 4));
+    chunks.push(missing.slice(0, firstChunkSize));
+    for (let i = firstChunkSize; i < missing.length; i += restChunkSize) {
+      chunks.push(missing.slice(i, i + restChunkSize));
     }
     void (async () => {
       for (let idx = 0; idx < chunks.length; idx++) {
@@ -1072,46 +1076,79 @@ export function ConversationReader({
       live = false;
     };
   }, [visibleMessages, selected.mail.id, singleMessage, lazyLoadIds]);
-  // 监听接近视口的未加载邮件（含更早的本地封与在线封），用户向上滚动靠近时平滑预加载。
+  // 监听接近视口的未加载邮件（含更早的本地封与在线封）：
+  // 必须等线程加载完成且初始定位揭盖（!locating）之后才挂观察器，彻底杜绝
+  // 在 scrollTop 尚未落到底部最新封之前误触发顶部 2026/11/27 旧邮件批量拉取！
   useEffect(() => {
     const root = scrollRef.current;
-    if (!root || singleMessage || typeof IntersectionObserver === "undefined")
+    if (
+      !root ||
+      singleMessage ||
+      locating ||
+      loadedThread !== selected.mail.id ||
+      typeof IntersectionObserver === "undefined"
+    )
       return;
     const eagerStart = Math.max(0, visibleMessages.length - EAGER_LOCAL_TAIL);
-    const pendingIds = new Set(
-      visibleMessages
-        .filter(
-          (m, idx) =>
-            m.id !== selected.mail.id &&
-            !detailsRef.current[m.id] &&
-            !lazyRequestedRef.current.has(m.id) &&
-            (m.savedLocally === false || idx < eagerStart),
-        )
-        .map((m) => m.id),
-    );
-    if (!pendingIds.size) return;
-    const turns = Array.from(
+    const onlinePending = new Set<string>();
+    const localPending = new Set<string>();
+    for (let idx = 0; idx < visibleMessages.length; idx++) {
+      const m = visibleMessages[idx];
+      if (
+        m.id === selected.mail.id ||
+        detailsRef.current[m.id] ||
+        lazyRequestedRef.current.has(m.id)
+      ) {
+        continue;
+      }
+      if (m.savedLocally === false) {
+        onlinePending.add(m.id);
+      } else if (idx < eagerStart) {
+        localPending.add(m.id);
+      }
+    }
+    if (!onlinePending.size && !localPending.size) return;
+    const allTurns = Array.from(
       root.querySelectorAll<HTMLElement>("article[data-mail-id]"),
-    ).filter((el) => el.dataset.mailId && pendingIds.has(el.dataset.mailId));
-    if (!turns.length) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const hit: string[] = [];
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const id = (entry.target as HTMLElement).dataset.mailId;
-          if (id && !lazyRequestedRef.current.has(id)) {
-            hit.push(id);
-            observer.unobserve(entry.target);
-          }
-        }
-        if (hit.length) requestTurnLoad(hit);
-      },
-      { root, rootMargin: "1000px 0px" },
     );
-    turns.forEach((turn) => observer.observe(turn));
-    return () => observer.disconnect();
-  }, [visibleMessages, selected.mail.id, singleMessage, scrollRef, requestTurnLoad]);
+    const observers: IntersectionObserver[] = [];
+    const bind = (ids: Set<string>, rootMargin: string) => {
+      if (!ids.size) return;
+      const turns = allTurns.filter(
+        (el) => el.dataset.mailId && ids.has(el.dataset.mailId),
+      );
+      if (!turns.length) return;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const hit: string[] = [];
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const id = (entry.target as HTMLElement).dataset.mailId;
+            if (id && !lazyRequestedRef.current.has(id)) {
+              hit.push(id);
+              observer.unobserve(entry.target);
+            }
+          }
+          if (hit.length) requestTurnLoad(hit);
+        },
+        { root, rootMargin },
+      );
+      turns.forEach((turn) => observer.observe(turn));
+      observers.push(observer);
+    };
+    bind(localPending, "400px 0px");
+    // 在线旧邮件仅在紧邻视口（80px）时才按需下载，不预拉远离视口的 10 封在线邮件。
+    bind(onlinePending, "80px 0px");
+    return () => observers.forEach((o) => o.disconnect());
+  }, [
+    visibleMessages,
+    selected.mail.id,
+    singleMessage,
+    locating,
+    loadedThread,
+    scrollRef,
+    requestTurnLoad,
+  ]);
   // 把某一封的「头部」对齐到阅读区顶端：三个按钮和打开邮件都用它。
   const jumpTo = useCallback(
     (id: string) => {
@@ -1374,6 +1411,12 @@ export function ConversationReader({
     const target = anchorId.current || jumpedNewest.current || undefined;
     alignHeader(target);
     alignNewest();
+    const confirmTimer = window.setTimeout(() => {
+      if (anchoring.current && !userScrolled.current) {
+        alignHeader(anchorId.current || jumpedNewest.current || undefined);
+      }
+    }, 60);
+    return () => window.clearTimeout(confirmTimer);
   }, [
     visibleMessages,
     loadedThread,
@@ -1518,12 +1561,30 @@ export function ConversationReader({
   if (!replying || !messages.some((mail) => mail.id === replyTarget.current))
     replyTarget.current = target?.id || "";
   const targetDetail = details[replyTarget.current];
-  const showSingle =
-    singleMessage ||
-    (messages.length === 1 &&
-      (selected.mail.conversationCount || 1) === 1 &&
-      !selected.mail.inReplyTo?.length &&
-      !selected.mail.references?.length);
+  // 按对话模式下统一使用会话卡片排版（无论 1 封还是多封，视觉完全一致），
+  // 仅在显式单封视图（逐封列表、通知直达单封、独立 .eml 窗口）时走平铺单封排版。
+  const showSingle = singleMessage;
+  // 若最新一封是自己发出且会话已完成首屏定位，静默补拉最近一封对方邮件（<=2MB）让快捷回复条可用。
+  useEffect(() => {
+    if (
+      showSingle ||
+      locating ||
+      loadedThread !== selected.mail.id ||
+      !target ||
+      target.id === selected.mail.id ||
+      detailsRef.current[target.id] ||
+      lazyRequestedRef.current.has(target.id)
+    ) {
+      return;
+    }
+    if (target.savedLocally === false && (target.size || 0) > 2 * 1024 * 1024) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      requestTurnLoad([target.id]);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [showSingle, locating, loadedThread, selected.mail.id, target, requestTurnLoad]);
   useEffect(() => {
     const root = scrollRef.current;
     if (!root || showSingle) return;
@@ -1640,20 +1701,25 @@ export function ConversationReader({
               className="reader-scroll-content conversation-stream"
               ref={stream}
             >
-              <div className="conversation-start">
-                {loadedThread === selected.mail.id ? (
-                  <Badge variant="secondary">
-                    {messages.length}
-                    {t("reader.conversation.messagesConversation")}
-                  </Badge>
-                ) : (
-                  <span
-                    className="conversation-start-skeleton"
-                    aria-hidden="true"
-                  />
-                )}
-                <span>{t("reader.conversation.chronologicalOrder")}</span>
-              </div>
+              {(messages.length > 1 ||
+                (loadedThread !== selected.mail.id &&
+                  ((selected.mail.conversationCount ?? 1) > 1 ||
+                    Boolean(selected.mail.inReplyTo?.length)))) && (
+                <div className="conversation-start">
+                  {loadedThread === selected.mail.id ? (
+                    <Badge variant="secondary">
+                      {messages.length}
+                      {t("reader.conversation.messagesConversation")}
+                    </Badge>
+                  ) : (
+                    <span
+                      className="conversation-start-skeleton"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{t("reader.conversation.chronologicalOrder")}</span>
+                </div>
+              )}
               {error && (
                 <div role="alert" className="turn-error">
                   {t("reader.conversation.loadConversationFailed")}
@@ -1727,7 +1793,7 @@ export function ConversationReader({
             {t("reader.conversation.newMessagesView")}
           </Button>
         )}
-        {!showSingle && (
+        {!showSingle && messages.length > 1 && (
           <div className="reader-jump-controls">
             <Button
               variant="secondary"

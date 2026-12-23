@@ -1045,6 +1045,40 @@ export default function App({
     };
   }, [selected]);
   useEffect(() => {
+    if (!native) return;
+    if (syncProgress.active) return;
+    const list = data.messages;
+    if (!list.length) return;
+    const candidates: string[] = [];
+    const pushIfOnline = (mail: Mail | undefined) => {
+      if (
+        !mail ||
+        mail.savedLocally !== false ||
+        mail.id === selected ||
+        (mail.size || 0) > 2 * 1024 * 1024 ||
+        candidates.includes(mail.id)
+      ) {
+        return;
+      }
+      candidates.push(mail.id);
+    };
+    const idx = selected ? list.findIndex((m) => m.id === selected) : -1;
+    if (idx >= 0) {
+      pushIfOnline(list[idx + 1]);
+      pushIfOnline(list[idx + 2]);
+      pushIfOnline(list[idx - 1]);
+    } else {
+      for (let i = 0; i < Math.min(list.length, 6) && candidates.length < 3; i++) {
+        pushIfOnline(list[i]);
+      }
+    }
+    if (!candidates.length) return;
+    const timer = window.setTimeout(() => {
+      void call("prefetch_mail_details", { ids: candidates }).catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [native, data.messages, selected, syncProgress.active]);
+  useEffect(() => {
     if (detail?.mail.id === selected) setHeaderMail(detail.mail);
   }, [detail, selected]);
   useEffect(() => {

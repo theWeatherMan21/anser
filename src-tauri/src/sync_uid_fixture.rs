@@ -1805,3 +1805,92 @@ fn parallel_multi_connection_full_and_header_sync_verify() {
         "[parallel-sync-perf] 120-full={full_ms:.2}ms (conns={full_logins}) 320-header={hdr_ms:.2}ms (conns={hdr_logins} preview_batches={with_text_cmds} header_only_batches={header_only_cmds})"
     );
 }
+
+#[test]
+fn persistent_reader_session_reuses_examined_folder_and_skips_repeat_examine() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let folders: FolderState = Arc::new(Mutex::new(vec![
+        FixtureFolder::new("INBOX", 42, &[1, 2, 3]),
+        FixtureFolder::new("Archive", 77, &[10]),
+    ]));
+    let server_folders = folders.clone();
+    let server_commands = commands.clone();
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        serve(listener, server_folders, server_commands, server_stop)
+    });
+    let socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let client = imap::Client::new(socket);
+    let mut session = client.login("fixture", "fixture-only").unwrap();
+    let mut examined_folder: Option<String> = None;
+    let mut examined_validity: Option<u32> = None;
+
+    let raw1 = crate::network::fetch_remote_uid_with_session(
+        &mut session,
+        &mut examined_folder,
+        &mut examined_validity,
+        "INBOX",
+        "42:1",
+    )
+    .unwrap();
+    let raw2 = crate::network::fetch_remote_uid_with_session(
+        &mut session,
+        &mut examined_folder,
+        &mut examined_validity,
+        "INBOX",
+        "42:2",
+    )
+    .unwrap();
+    let raw3 = crate::network::fetch_remote_uid_with_session(
+        &mut session,
+        &mut examined_folder,
+        &mut examined_validity,
+        "INBOX",
+        "42:3",
+    )
+    .unwrap();
+    let raw_arch = crate::network::fetch_remote_uid_with_session(
+        &mut session,
+        &mut examined_folder,
+        &mut examined_validity,
+        "Archive",
+        "77:10",
+    )
+    .unwrap();
+
+    assert!(!raw1.is_empty() && !raw2.is_empty() && !raw3.is_empty() && !raw_arch.is_empty());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(session);
+    let _ = server.join();
+
+    let cmds = commands.lock().unwrap().clone();
+    let inbox_examines = cmds
+        .iter()
+        .filter(|c| c.contains("EXAMINE \"INBOX\""))
+        .count();
+    let archive_examines = cmds
+        .iter()
+        .filter(|c| c.contains("EXAMINE \"Archive\""))
+        .count();
+    let logins = cmds.iter().filter(|c| c.contains("LOGIN")).count();
+    let fetches = cmds.iter().filter(|c| c.contains("UID FETCH")).count();
+    assert_eq!(logins, 1, "常驻阅读会话应只 LOGIN 1 次：{cmds:?}");
+    assert_eq!(
+        inbox_examines, 1,
+        "同文件夹连续读 3 封在线邮件应只 EXAMINE 1 次：{cmds:?}"
+    );
+    assert_eq!(
+        archive_examines, 1,
+        "切换文件夹时自动 EXAMINE 新文件夹 1 次：{cmds:?}"
+    );
+    assert_eq!(fetches, 4, "4 封邮件共发 4 次 UID FETCH：{cmds:?}");
+}

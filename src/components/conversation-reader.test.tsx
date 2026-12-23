@@ -812,3 +812,45 @@ it("打开长会话时即使最新封晚于选中封且正文异步撑高，仍�
   );
   expect(scrollRef.current?.scrollTop).toBe(4000);
 });
+
+it("按对话模式下 1 封独立邮件也统一使用会话卡片排版，且不显示多余翻页按钮", async () => {
+  backend.call.mockImplementation((command: string) => {
+    if (command === "mail_conversation")
+      return Promise.resolve([{ ...selected.mail, conversationCount: 1 }]);
+    return Promise.resolve([]);
+  });
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={{
+          ...selected,
+          mail: { ...selected.mail, conversationCount: 1 },
+        }}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  // 统一会话卡片排版：使用 conversation-scroll 与 conversation-turn 卡片。
+  expect(host.querySelector(".conversation-scroll")).toBeTruthy();
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(1);
+  // 1 封邮件不显示多余的“1 封邮件的对话”与 3 个上下封翻页按钮。
+  expect(host.querySelector(".conversation-start")).toBeNull();
+  expect(host.querySelector(".reader-jump-controls")).toBeNull();
+});

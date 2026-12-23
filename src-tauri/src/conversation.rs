@@ -27,11 +27,15 @@ pub struct Index {
 fn chronological(a: &Mail, b: &Mail) -> std::cmp::Ordering {
     // A missing or malformed Date header must not push a reply to the top of
     // the thread: the server-side date is the next best evidence.
-    let instant = |mail: &Mail| {
-        chrono::DateTime::parse_from_rfc3339(&mail.date)
+    let parse_ts = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
             .ok()
-            .or_else(|| chrono::DateTime::parse_from_rfc3339(&mail.server_date).ok())
+            .or_else(|| {
+                crate::archive::parse_date(value)
+                    .and_then(|iso| chrono::DateTime::parse_from_rfc3339(&iso).ok())
+            })
     };
+    let instant = |mail: &Mail| parse_ts(&mail.date).or_else(|| parse_ts(&mail.server_date));
     match (instant(a), instant(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,

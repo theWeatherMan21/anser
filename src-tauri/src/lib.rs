@@ -240,12 +240,31 @@ async fn mail_metadata(state: tauri::State<'_, AppState>, id: String) -> Result<
         .await
         .map_err(err)?
 }
+static ACTIVE_DETAIL_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveDetailReadGuard;
+impl ActiveDetailReadGuard {
+    fn enter() -> Self {
+        ACTIVE_DETAIL_READS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveDetailReadGuard {
+    fn drop(&mut self) {
+        ACTIVE_DETAIL_READS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[tauri::command]
 async fn mail_detail(state: tauri::State<'_, AppState>, id: String) -> Result<Detail> {
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || store.detail(&id))
-        .await
-        .map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = ActiveDetailReadGuard::enter();
+        store.detail(&id)
+    })
+    .await
+    .map_err(err)?
 }
 #[tauri::command]
 async fn mail_details_batch(
@@ -254,9 +273,47 @@ async fn mail_details_batch(
 ) -> Result<Vec<store::BatchDetailItem>> {
     let store = state.store.clone();
     let bounded = ids.into_iter().take(64).collect::<Vec<_>>();
-    tauri::async_runtime::spawn_blocking(move || store.detail_batch(&bounded))
-        .await
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = ActiveDetailReadGuard::enter();
+        store.detail_batch(&bounded)
+    })
+    .await
+    .map_err(err)
+}
+/// 低优先级后台预热相邻邮件详情到 reading_cache + detail_cache：
+/// 仅在非全夹扫描且无前台点开请求时单连接顺序拉取，跳过 >2MB 大附件邮件，
+/// 一旦用户点击任意邮件立即让路，让点开收件箱前几封在线邮件做到毫秒级秒开。
+#[tauri::command]
+async fn prefetch_mail_details(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<()> {
+    let store = state.store.clone();
+    let quitting = state.quitting.clone();
+    let bounded: Vec<String> = ids.into_iter().take(4).collect();
+    if bounded.is_empty() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        static PREFETCH_GATE: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let Ok(_lock) = PREFETCH_GATE.get_or_init(|| Mutex::new(())).try_lock() else {
+            return;
+        };
+        const MAX_PREFETCH_ONLINE_BYTES: u64 = 2 * 1024 * 1024;
+        for id in bounded {
+            if quitting.load(Ordering::Acquire)
+                || network::sweep_active()
+                || ACTIVE_DETAIL_READS.load(Ordering::Acquire) > 0
+            {
+                break;
+            }
+            let Ok(mail) = store.mail(&id) else {
+                continue;
+            };
+            if !mail.saved_locally && mail.size > MAX_PREFETCH_ONLINE_BYTES {
+                continue;
+            }
+            let _ = store.detail(&id);
+        }
+    });
+    Ok(())
 }
 #[tauri::command]
 async fn mail_conversation(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Mail>> {
@@ -642,6 +699,7 @@ async fn connect_account(
             return Err(formatted);
         }
         realtime.restart();
+        network::clear_reader_sessions(Some(&account.id));
         store.log(&format!("账号 {} 已通过收发连接测试", account.email))
     })
     .await
@@ -758,6 +816,7 @@ async fn edit_account(
             return Err(formatted);
         }
         realtime.restart();
+        network::clear_reader_sessions(Some(&account.id));
         store.log(&format!("账号 {} 配置已更新，收发验证通过", account.email))?;
         Ok("账号配置已更新，收发服务器验证通过".into())
     })
@@ -1070,6 +1129,7 @@ pub(crate) fn set_account_enabled(
     let enabled = store.toggle_account_enabled(id)?;
     if !enabled {
         sync_control::interrupt_account(&store.root, id);
+        network::clear_reader_sessions(Some(id));
     }
     realtime.restart_account(id);
     Ok(enabled)
@@ -1143,6 +1203,7 @@ async fn account_action(
             return Err(error);
         }
         realtime.restart_account(&id);
+        network::clear_reader_sessions(Some(&id));
         result
     })
     .await
@@ -3497,6 +3558,7 @@ pub fn run() {
             resume_sync,
             mail_detail,
             mail_details_batch,
+            prefetch_mail_details,
             mail_metadata,
             mail_conversation,
             update_mail,
@@ -3684,6 +3746,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 show_main_window(app);
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                network::clear_reader_sessions(None);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);

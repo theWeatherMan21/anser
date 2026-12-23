@@ -6532,6 +6532,180 @@ pub fn probe_folder(
     store.log(&format!("文件夹「{folder}」独立只读核查：{summary}"))?;
     Ok(evidence)
 }
+struct ReaderPoolEntry {
+    account_id: String,
+    key: String,
+    session: imap::Session<crate::imap_trace::TracedStream<TlsStream<TcpStream>>>,
+    folder: Option<String>,
+    validity: Option<u32>,
+    last_used: std::time::Instant,
+}
+
+const READER_POOL_MAX_PER_ACCOUNT: usize = 2;
+const READER_POOL_TTL: Duration = Duration::from_secs(90);
+
+fn reader_session_pool() -> &'static Mutex<Vec<ReaderPoolEntry>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<ReaderPoolEntry>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn reader_account_key(a: &Account) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        a.id,
+        a.incoming_host,
+        a.incoming_port,
+        a.incoming_tls,
+        a.username,
+        a.auth,
+        a.oauth_client_id
+    )
+}
+
+fn take_reader_session(a: &Account, preferred_folder: &str) -> Option<ReaderPoolEntry> {
+    let key = reader_account_key(a);
+    let now = std::time::Instant::now();
+    let mut pool = reader_session_pool().lock().ok()?;
+    let mut expired = Vec::new();
+    let mut i = 0;
+    while i < pool.len() {
+        if now.duration_since(pool[i].last_used) > READER_POOL_TTL {
+            expired.push(pool.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    let chosen = pool
+        .iter()
+        .position(|e| e.key == key && e.folder.as_deref() == Some(preferred_folder))
+        .or_else(|| pool.iter().position(|e| e.key == key))
+        .map(|pos| pool.remove(pos));
+    drop(pool);
+    if !expired.is_empty() {
+        std::thread::spawn(move || {
+            for entry in expired {
+                best_effort_imap_logout(entry.session);
+            }
+        });
+    }
+    chosen
+}
+
+fn return_reader_session(mut entry: ReaderPoolEntry) {
+    entry.last_used = std::time::Instant::now();
+    let mut dropped: Option<ReaderPoolEntry> = None;
+    if let Ok(mut pool) = reader_session_pool().lock() {
+        let count = pool.iter().filter(|e| e.key == entry.key).count();
+        if count >= READER_POOL_MAX_PER_ACCOUNT {
+            if let Some(pos) = pool.iter().position(|e| e.key == entry.key) {
+                dropped = Some(pool.remove(pos));
+            }
+        }
+        pool.push(entry);
+    } else {
+        dropped = Some(entry);
+    }
+    if let Some(old) = dropped {
+        std::thread::spawn(move || best_effort_imap_logout(old.session));
+    }
+}
+
+/// 清理在线阅读常驻 IMAP 连接池（账号修改/停用/删除或应用退出时调用）。
+pub fn clear_reader_sessions(account_id: Option<&str>) {
+    let removed: Vec<ReaderPoolEntry> = match reader_session_pool().lock() {
+        Ok(mut pool) => {
+            if let Some(id) = account_id {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].account_id == id {
+                        out.push(pool.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                out
+            } else {
+                std::mem::take(&mut *pool)
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    if !removed.is_empty() {
+        std::thread::spawn(move || {
+            for entry in removed {
+                best_effort_imap_logout(entry.session);
+            }
+        });
+    }
+}
+
+/// 在已建立的只读 IMAP 会话上读取单封在线邮件原文：
+/// 若会话已 EXAMINE 在同一文件夹且 UIDVALIDITY 匹配，直接省略 EXAMINE 仅发 1 次 UID FETCH。
+pub(crate) fn fetch_remote_uid_with_session<T: std::io::Read + Write>(
+    session: &mut imap::Session<T>,
+    examined_folder: &mut Option<String>,
+    examined_validity: &mut Option<u32>,
+    folder: &str,
+    remote: &str,
+) -> Result<Vec<u8>> {
+    let mut pieces = remote.split(':');
+    let first = pieces.next().ok_or("服务器邮件标识无效")?;
+    let uid = pieces
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or("服务器邮件标识无效")?;
+    let expected_validity: Option<u32> = if first == "content" {
+        None
+    } else {
+        Some(first.parse::<u32>().map_err(|_| "服务器邮件标识无效")?)
+    };
+    let same_folder = examined_folder.as_deref() == Some(folder);
+    let validity_ok = expected_validity.is_none() || *examined_validity == expected_validity;
+    if !same_folder || !validity_ok {
+        let mailbox = examine_verified(session, folder)?;
+        let actual_validity = mailbox_uid_validity(session, folder, &mailbox)?;
+        if let Some(exp) = expected_validity {
+            if actual_validity != Some(exp) {
+                return Err("服务器文件夹已重建，请刷新后再打开邮件".into());
+            }
+        }
+        *examined_folder = Some(folder.to_string());
+        *examined_validity = actual_validity;
+    }
+    let fetch_cmd = format!("UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])");
+    crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
+    let response = session
+        .run_command_and_read_response(fetch_cmd)
+        .map_err(err)?;
+    crate::imap_trace::record_unknown(session.trace_id());
+    Ok(parse_full_fetch(&response, uid)?.0.to_vec())
+}
+
+/// 仅解析顶层邮件头提取 Message-ID，避免在线拉取邮件后对整封正文/大附件做双重完整 MIME 解析。
+fn header_message_id(raw: &[u8], a: &Account, folder: &str) -> Result<String> {
+    let projection = crate::mail_formats::mime(raw)?;
+    if let Ok((headers, _)) = mailparse::parse_headers(&projection) {
+        for h in headers {
+            if h.get_key_ref().eq_ignore_ascii_case("Message-ID") {
+                return Ok(archive::message_ids(&h.get_value())
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default());
+            }
+        }
+        return Ok(String::new());
+    }
+    Ok(archive::parse(raw, a, folder)?.0.message_id)
+}
+
+fn is_definitive_remote_error(error: &str) -> bool {
+    error.contains("服务器邮件标识无效")
+        || error.contains("服务器文件夹已重建")
+        || error.contains("服务器邮件标识已变化")
+        || error.contains("服务器邮件内容已变化")
+}
+
 pub fn read_remote(store: &Store, a: &Account, mail: &Mail) -> Result<Vec<u8>> {
     let (folder, remote) = store.source(&mail.id)?;
     read_remote_source(store, a, mail, &folder, &remote)
@@ -6543,36 +6717,72 @@ pub(crate) fn read_remote_source(
     folder: &str,
     remote: &str,
 ) -> Result<Vec<u8>> {
-    let secret = auth::credentials(a)?;
     let raw = if a.protocol == "imap" {
-        guard_imap(|| {
-            let mut session = imap_session(a, &secret)?;
-            let mailbox = examine_verified(&mut session, folder)?;
-            let mut pieces = remote.split(':');
-            let first = pieces.next().ok_or("服务器邮件标识无效")?;
-            let uid = pieces
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or("服务器邮件标识无效")?;
-            if first != "content"
-                && mailbox_uid_validity(&mut session, folder, &mailbox)?
-                    .map(|v| v.to_string())
-                    .as_deref()
-                    != Some(first)
-            {
-                return Err("服务器文件夹已重建，请刷新后再打开邮件".into());
+        let pooled_attempt = if let Some(mut entry) = take_reader_session(a, folder) {
+            let fetched = guard_imap(|| {
+                fetch_remote_uid_with_session(
+                    &mut entry.session,
+                    &mut entry.folder,
+                    &mut entry.validity,
+                    folder,
+                    remote,
+                )
+            });
+            match fetched {
+                Ok(raw) => {
+                    return_reader_session(entry);
+                    Some(Ok(raw))
+                }
+                Err(error) if is_definitive_remote_error(&error) => {
+                    return_reader_session(entry);
+                    Some(Err(error))
+                }
+                Err(_) => {
+                    // 连接可能被服务端空闲回收：静默丢弃并回退新建连接重试一次。
+                    std::thread::spawn(move || best_effort_imap_logout(entry.session));
+                    None
+                }
             }
-            let fetch_cmd = format!("UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])");
-            crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
-            let response = session
-                .run_command_and_read_response(fetch_cmd)
-                .map_err(err)?;
-            crate::imap_trace::record_unknown(session.trace_id());
-            let raw = parse_full_fetch(&response, uid)?.0.to_vec();
-            let _ = session.logout();
-            Ok(raw)
-        })?
+        } else {
+            None
+        };
+        match pooled_attempt {
+            Some(result) => result?,
+            None => {
+                let secret = auth::credentials(a)?;
+                let mut session = imap_session(a, &secret)?;
+                let mut examined_folder = None;
+                let mut examined_validity = None;
+                let fetched = guard_imap(|| {
+                    fetch_remote_uid_with_session(
+                        &mut session,
+                        &mut examined_folder,
+                        &mut examined_validity,
+                        folder,
+                        remote,
+                    )
+                });
+                match fetched {
+                    Ok(raw) => {
+                        return_reader_session(ReaderPoolEntry {
+                            account_id: a.id.clone(),
+                            key: reader_account_key(a),
+                            session,
+                            folder: examined_folder,
+                            validity: examined_validity,
+                            last_used: std::time::Instant::now(),
+                        });
+                        raw
+                    }
+                    Err(error) => {
+                        std::thread::spawn(move || best_effort_imap_logout(session));
+                        return Err(error);
+                    }
+                }
+            }
+        }
     } else {
+        let secret = auth::credentials(a)?;
         let mut pop = pop_session(a, &secret)?;
         pop_command(&mut pop, "UIDL")?;
         let uidl = String::from_utf8(pop_multiline(&mut pop)?).map_err(err)?;
@@ -6591,9 +6801,8 @@ pub(crate) fn read_remote_source(
         let _ = pop_command(&mut pop, "QUIT");
         raw
     };
-    let parsed = archive::parse(&raw, a, folder)?.0;
     // UID reuse must not display an unrelated message in an old open tab.
-    if !mail.message_id.is_empty() && parsed.message_id != mail.message_id {
+    if !mail.message_id.is_empty() && header_message_id(&raw, a, folder)? != mail.message_id {
         return Err("服务器邮件标识已变化，请刷新后重试".into());
     }
     if mail.message_id.is_empty() {

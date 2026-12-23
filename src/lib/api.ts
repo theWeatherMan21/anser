@@ -411,6 +411,9 @@ export async function call<T = void>(
         result = 0;
         break;
 
+      case "prefetch_mail_details":
+        result = null;
+        break;
       case "mail_conversation": {
         const selected = demo.messages.find((m) => m.id === args.id);
         if (!selected) throw new Error(t("demo.messageNotFound"));
@@ -1728,6 +1731,7 @@ export async function call<T = void>(
         "mail_conversation",
         "mail_detail",
         "mail_details_batch",
+        "prefetch_mail_details",
         "mail_metadata",
         "account_folders",
         "sync_remote_folder",

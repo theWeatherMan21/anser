@@ -1261,6 +1261,12 @@ kbd {
   overscroll-behavior: contain;
   overflow-anchor: none;
 }
+/* Radix applies display: table inline; keep reader scroll height/width predictable in WebKit. */
+.reader-scroll [data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+  width: 100%;
+  min-width: 0 !important;
+}
 .reader-scroll [data-slot="scroll-area-thumb"] {
   background: var(--secondary);
 }
