@@ -440,25 +440,125 @@ pub fn message_ids(value: &str) -> Vec<String> {
 
 fn html_text(html: &str) -> String {
     let doc = scraper::Html::parse_document(html);
-    doc.root_element()
-        .descendants()
-        .filter_map(|node| {
-            let text = node.value().as_text()?;
-            if node.ancestors().any(|parent| {
-                parent.value().as_element().is_some_and(|el| {
-                    matches!(
-                        el.name(),
-                        "head" | "style" | "script" | "noscript" | "template"
-                    )
-                })
-            }) {
-                return None;
+    let mut out = String::new();
+    let mut stack: Vec<_> = doc.root_element().children().collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            scraper::Node::Element(el) => {
+                if matches!(
+                    el.name(),
+                    "head" | "style" | "script" | "noscript" | "template"
+                ) {
+                    continue;
+                }
+                let start = stack.len();
+                stack.extend(node.children());
+                stack[start..].reverse();
             }
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!text.is_empty()).then_some(text)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            scraper::Node::Text(text) => {
+                let mut wrote = false;
+                for word in text.split_whitespace() {
+                    if wrote {
+                        out.push(' ');
+                    } else if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(word);
+                    wrote = true;
+                }
+            }
+            _ => {
+                let start = stack.len();
+                stack.extend(node.children());
+                stack[start..].reverse();
+            }
+        }
+    }
+    out
+}
+
+/// 零分配校验并计算附件解码后的精确字节数：避免打开含 20MB 附件邮件时
+/// 仅为读取 `bytes.len()` 就把整个附件解码拷贝进内存再立刻丢弃。
+fn attachment_decoded_len(p: &ParsedMail<'_>) -> Result<usize> {
+    match p.get_body_encoded() {
+        mailparse::body::Body::Binary(b) => Ok(b.get_raw().len()),
+        mailparse::body::Body::EightBit(b) | mailparse::body::Body::SevenBit(b) => {
+            Ok(b.get_raw().len())
+        }
+        mailparse::body::Body::Base64(b) => {
+            let mut non_ws = 0usize;
+            let mut pad = 0usize;
+            let mut saw_pad = false;
+            for &ch in b.get_raw() {
+                if ch.is_ascii_whitespace() {
+                    continue;
+                }
+                if ch == b'=' {
+                    saw_pad = true;
+                    pad += 1;
+                    if pad > 2 {
+                        return decoded_bytes(p).map(|bytes| bytes.len());
+                    }
+                    continue;
+                }
+                if saw_pad
+                    || !(ch.is_ascii_alphanumeric()
+                        || matches!(ch, b'+' | b'/' | b'-' | b'_'))
+                {
+                    return decoded_bytes(p).map(|bytes| bytes.len());
+                }
+                non_ws += 1;
+            }
+            let total_with_pad = non_ws + pad;
+            if total_with_pad == 0 {
+                return Ok(0);
+            }
+            // 与 decoded_bytes 的 Indifferent padding 语义一致：余 1 字节非法，交由 decoded_bytes 报错。
+            if non_ws % 4 == 1 {
+                return decoded_bytes(p).map(|bytes| bytes.len());
+            }
+            Ok((non_ws * 3) / 4)
+        }
+        mailparse::body::Body::QuotedPrintable(_) => decoded_bytes(p).map(|bytes| bytes.len()),
+    }
+}
+
+/// 若内嵌 cid 图片本身就是合法 Base64，直接去空白复用原编码，避免先解码再重编码双倍拷贝。
+fn inline_image_base64(p: &ParsedMail<'_>) -> Result<String> {
+    if let mailparse::body::Body::Base64(b) = p.get_body_encoded() {
+        let raw = b.get_raw();
+        let mut clean = Vec::with_capacity(raw.len());
+        let mut valid = true;
+        let mut saw_pad = false;
+        let mut pad = 0usize;
+        for &ch in raw {
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            if ch == b'=' {
+                saw_pad = true;
+                pad += 1;
+                if pad > 2 {
+                    valid = false;
+                    break;
+                }
+                clean.push(b'=');
+                continue;
+            }
+            if saw_pad || !(ch.is_ascii_alphanumeric() || ch == b'+' || ch == b'/') {
+                valid = false;
+                break;
+            }
+            clean.push(ch);
+        }
+        if valid && !clean.is_empty() && clean.len() % 4 == 0 {
+            if let Ok(s) = String::from_utf8(clean) {
+                return Ok(s);
+            }
+        }
+    }
+    Ok(STANDARD.encode(decoded_bytes(p)?))
 }
 pub fn parse(
     raw: &[u8],
@@ -477,8 +577,8 @@ pub fn parse(
     for (i, p) in parts.iter().enumerate() {
         if !pgp_encrypted_outer && is_attachment(p) {
             let name = filename(p).unwrap_or_else(|| format!("附件-{}", i + 1));
-            let (size, error) = match decoded_bytes(p) {
-                Ok(bytes) => (bytes.len(), String::new()),
+            let (size, error) = match attachment_decoded_len(p) {
+                Ok(len) => (len, String::new()),
                 Err(error) => {
                     warnings.push(format!("附件「{name}」无法解码：{error}"));
                     (0, format!("附件编码损坏，原始邮件已保留：{error}"))
@@ -511,15 +611,15 @@ pub fn parse(
             if let Some(cid) = p.headers.get_first_value("Content-ID") {
                 let cid = cid.trim_matches(['<', '>']);
                 if !cid.is_empty() {
-                    match decoded_bytes(p) {
-                        Ok(bytes) => {
+                    let needle = format!("cid:{cid}");
+                    if !html.contains(&needle) {
+                        continue;
+                    }
+                    match inline_image_base64(p) {
+                        Ok(encoded) => {
                             html = html.replace(
-                                &format!("cid:{cid}"),
-                                &format!(
-                                    "data:{};base64,{}",
-                                    p.ctype.mimetype,
-                                    STANDARD.encode(bytes)
-                                ),
+                                &needle,
+                                &format!("data:{};base64,{}", p.ctype.mimetype, encoded),
                             )
                         }
                         Err(error) => warnings.push(format!("内嵌图片无法解码：{error}")),

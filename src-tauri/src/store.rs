@@ -20,8 +20,8 @@ static NO_AUTO_CHECKPOINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 const MAX_POOLED_CONNECTIONS: usize = 8;
-const MAX_DETAIL_CACHE_ENTRIES: usize = 64;
-const MAX_DETAIL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DETAIL_CACHE_ENTRIES: usize = 96;
+const MAX_DETAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// 复用 SQLite 连接的 RAII 守卫：离开作用域时自动回滚未提交事务并归还连接池，
 /// 避免每次查询都重开连接、重读 schema、重复 2GB mmap/munmap 与丢弃页缓存。
@@ -86,7 +86,7 @@ pub struct BatchDetailItem {
 pub struct Store {
     pub root: PathBuf,
     db_pool: Arc<Mutex<Vec<Connection>>>,
-    detail_cache: Arc<Mutex<Vec<(String, String, CachedDetailPayload)>>>,
+    detail_cache: Arc<Mutex<Vec<(String, String, bool, CachedDetailPayload)>>>,
     pub(crate) archive_gate: Arc<RwLock<()>>,
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
     counters_cache: Arc<Mutex<Option<(i64, CachedCounts)>>>,
@@ -2389,32 +2389,50 @@ impl Store {
                 mail.source_folder = folder;
             }
         }
-        // 已完整归档且非 PGP 邮件的解析结果按 (mail.id, mail.hash) 命中内存 LRU 缓存，
+        // 完整归档邮件与已进入 reading_cache 的在线邮件均按 (id, hash, saved_locally) 命中内存 LRU 缓存；
         // 元数据（已读/星标/会话数）每次仍从复用连接热读，跳过重复磁盘读、MIME 解析与 SHA-256。
-        let cacheable = mail.saved_locally && !mail.hash.is_empty();
+        let cacheable = !mail.hash.is_empty();
         if cacheable {
-            if let Ok(mut cache) = self.detail_cache.lock() {
-                if let Some(pos) = cache
-                    .iter()
-                    .position(|(cid, chash, _)| cid == &mail.id && chash == &mail.hash)
-                {
-                    let entry = cache.remove(pos);
-                    let cached = entry.2.clone();
-                    cache.push(entry);
-                    mail.body = cached.body;
-                    mail.has_attachments = cached.has_attachments;
-                    mail.sender_on_behalf_of = cached.sender_on_behalf_of;
-                    return Ok(Detail {
-                        original_hash: cached.original_hash,
-                        mail,
-                        html: cached.html,
-                        attachments: cached.attachments,
-                        reply_to: cached.reply_to,
-                        to: cached.to,
-                        cc: cached.cc,
-                        bcc: cached.bcc,
-                        pgp: None,
-                    });
+            let online_cache_valid = if mail.saved_locally {
+                true
+            } else {
+                self.source(&mail.id).is_ok()
+                    && self
+                        .db()
+                        .ok()
+                        .and_then(|db| {
+                            db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM reading_cache WHERE mail_id=?1 AND header_hash=?2)",
+                                params![mail.id, mail.hash],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(false)
+            };
+            if online_cache_valid {
+                if let Ok(mut cache) = self.detail_cache.lock() {
+                    if let Some(pos) = cache.iter().position(|(cid, chash, saved, _)| {
+                        cid == &mail.id && chash == &mail.hash && *saved == mail.saved_locally
+                    }) {
+                        let entry = cache.remove(pos);
+                        let cached = entry.3.clone();
+                        cache.push(entry);
+                        mail.body = cached.body;
+                        mail.has_attachments = cached.has_attachments;
+                        mail.sender_on_behalf_of = cached.sender_on_behalf_of;
+                        return Ok(Detail {
+                            original_hash: cached.original_hash,
+                            mail,
+                            html: cached.html,
+                            attachments: cached.attachments,
+                            reply_to: cached.reply_to,
+                            to: cached.to,
+                            cc: cached.cc,
+                            bcc: cached.bcc,
+                            pgp: None,
+                        });
+                    }
                 }
             }
         }
@@ -2429,15 +2447,21 @@ impl Store {
         mail.has_attachments = parsed.has_attachments;
         mail.sender_on_behalf_of = parsed.sender_on_behalf_of;
         let (reply_to, to, cc, bcc) = archive::reply_addresses(&raw)?;
-        let original_hash = archive::digest(&raw);
+        // 非 PGP 邮件的 archive::parse 已经算过 SHA-256(raw)，直接复用免去对 20MB 邮件再哈希一遍。
+        let original_hash = if pgp.is_none() && !parsed.hash.is_empty() {
+            parsed.hash
+        } else {
+            archive::digest(&raw)
+        };
         if cacheable && pgp.is_none() {
             let approx_bytes = html.len() + mail.body.len();
             if approx_bytes <= MAX_DETAIL_CACHE_BYTES / 2 {
                 if let Ok(mut cache) = self.detail_cache.lock() {
-                    cache.retain(|(cid, _, _)| cid != &mail.id);
+                    cache.retain(|(cid, _, _, _)| cid != &mail.id);
                     cache.push((
                         mail.id.clone(),
                         mail.hash.clone(),
+                        mail.saved_locally,
                         CachedDetailPayload {
                             original_hash: original_hash.clone(),
                             body: mail.body.clone(),
@@ -2453,11 +2477,11 @@ impl Store {
                         },
                     ));
                     let mut total_bytes: usize =
-                        cache.iter().map(|(_, _, p)| p.approx_bytes).sum();
+                        cache.iter().map(|(_, _, _, p)| p.approx_bytes).sum();
                     while cache.len() > MAX_DETAIL_CACHE_ENTRIES
                         || total_bytes > MAX_DETAIL_CACHE_BYTES
                     {
-                        if let Some(removed) = cache.first().map(|(_, _, p)| p.approx_bytes) {
+                        if let Some(removed) = cache.first().map(|(_, _, _, p)| p.approx_bytes) {
                             total_bytes = total_bytes.saturating_sub(removed);
                             cache.remove(0);
                         } else {

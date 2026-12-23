@@ -1877,13 +1877,22 @@ export default function App({
     setSelected(m.id);
     try {
       const mode = query.listMode;
-      const conversation = grouped
+      // 已读单封邮件直接跳过冗余的 mail_conversation 与整表 refresh；
+      // 多封会话只把未读项并行标为已读，且真有状态变更时才刷新列表，避免
+      // 点击已读邮件白跑一次全表查询并把 revision 抬高打断 ConversationReader 定位。
+      const needsConversationCheck =
+        grouped && (!m.isRead || (m.conversationCount ?? 1) > 1);
+      const conversation = needsConversationCheck
         ? await call<Mail[]>("mail_conversation", { id: m.id })
         : [m];
       if (queryRef.current.listMode !== mode) return;
-      for (const mail of conversation.filter((mail) => !mail.isRead))
-        await updateMail(mail.id, "read", "true");
-      void refresh();
+      const unread = conversation.filter((mail) => !mail.isRead);
+      if (unread.length > 0) {
+        await Promise.all(
+          unread.map((mail) => updateMail(mail.id, "read", "true")),
+        );
+        void refresh();
+      }
     } catch (e) {
       toast.error(String(e));
     }

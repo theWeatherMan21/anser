@@ -44,11 +44,13 @@ export function TranslatableMailBody({
   mailId,
   mailDate,
   onAddWorkItem,
+  onBodyReady,
   encrypted = false,
 }: {
   mailId?: string;
   mailDate?: string;
   onAddWorkItem?: (item: WorkItem) => void;
+  onBodyReady?: () => void;
   actionsContainer: HTMLElement | null;
   html: string;
   body: string;
@@ -67,7 +69,10 @@ export function TranslatableMailBody({
     mailDate,
     onAddWorkItem,
   );
-  const paragraphs = useMemo(() => body.split(/(\n\s*\n)/), [body]);
+  const paragraphs = useMemo(
+    () => (html ? [] : body.split(/(\n\s*\n)/)),
+    [body, html],
+  );
   const plain = useRef<HTMLDivElement>(null);
   const doc = useRef<Document | null>(null);
   const plan = useRef<Plan | null>(null);
@@ -104,11 +109,14 @@ export function TranslatableMailBody({
   useEffect(() => {
     if (!aiEnabled) reset();
   }, [aiEnabled, reset]);
+  const onBodyReadyRef = useRef(onBodyReady);
+  onBodyReadyRef.current = onBodyReady;
   const documentReady = useCallback(
     (next: Document | null) => {
       reset();
       doc.current = next;
       setReady(!!next);
+      if (next) onBodyReadyRef.current?.();
     },
     [reset],
   );

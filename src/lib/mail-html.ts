@@ -61,10 +61,22 @@ function fontDisplaySwap(value: string) {
 }
 
 const SAFE_HTML_CACHE_MAX = 64;
-const SAFE_HTML_CACHE_BYTES = 16 * 1024 * 1024;
+const SAFE_HTML_CACHE_BYTES = 24 * 1024 * 1024;
 const SAFE_HTML_DOC_PLACEHOLDER = "__ANSER_MAIL_DOC_ID__";
-const safeHtmlCache = new Map<string, string>();
+const safeHtmlCache = new Map<string, { html: string; template: string }>();
 let safeHtmlCacheBytes = 0;
+
+function fastHtmlFingerprint(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  const len = input.length;
+  for (let i = 0; i < len; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2, 33) ^ c;
+  }
+  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
 
 export function safeMailHtml(
   html: string,
@@ -74,12 +86,12 @@ export function safeMailHtml(
   colorScheme: MailColorScheme = "light",
   background?: string,
 ) {
-  const cacheKey = `${nativeNavigation ? 1 : 0}:${nativeImages ? 1 : 0}:${colorScheme}:${background ?? ""}:${html.length}:${html}`;
+  const cacheKey = `${nativeNavigation ? 1 : 0}:${nativeImages ? 1 : 0}:${colorScheme}:${background ?? ""}:${fastHtmlFingerprint(html)}`;
   const cached = safeHtmlCache.get(cacheKey);
-  if (cached !== undefined) {
+  if (cached !== undefined && cached.html === html) {
     safeHtmlCache.delete(cacheKey);
     safeHtmlCache.set(cacheKey, cached);
-    return cached.replace(SAFE_HTML_DOC_PLACEHOLDER, documentId);
+    return cached.template.replace(SAFE_HTML_DOC_PLACEHOLDER, documentId);
   }
   const content = DOMPurify.sanitize(html, {
     WHOLE_DOCUMENT: true,
@@ -209,7 +221,15 @@ export function safeMailHtml(
   );
   const template = `<!doctype html>${doc.documentElement.outerHTML}`;
   if (template.length <= SAFE_HTML_CACHE_BYTES / 2) {
-    safeHtmlCache.set(cacheKey, template);
+    const previous = safeHtmlCache.get(cacheKey);
+    if (previous) {
+      safeHtmlCacheBytes = Math.max(
+        0,
+        safeHtmlCacheBytes - previous.template.length,
+      );
+      safeHtmlCache.delete(cacheKey);
+    }
+    safeHtmlCache.set(cacheKey, { html, template });
     safeHtmlCacheBytes += template.length;
     while (
       safeHtmlCache.size > SAFE_HTML_CACHE_MAX ||
@@ -219,7 +239,7 @@ export function safeMailHtml(
       if (oldestKey === undefined) break;
       const oldestVal = safeHtmlCache.get(oldestKey);
       safeHtmlCache.delete(oldestKey);
-      if (oldestVal) safeHtmlCacheBytes -= oldestVal.length;
+      if (oldestVal) safeHtmlCacheBytes -= oldestVal.template.length;
     }
   }
   return template.replace(SAFE_HTML_DOC_PLACEHOLDER, documentId);
@@ -778,40 +798,103 @@ export function applyMailColorScheme(
       alpha: 1,
     };
   const effectiveSurface = new Map<Element, RgbColor>();
-  effectiveSurface.set(doc.body, canvasRgb);
+  const hasBgImageMap = new Map<Element, boolean>();
+  const hasAuthoredColorMap = new Map<Element, boolean>();
+  const inLightSurfaceMap = new Map<Element, boolean>();
+  const rawColorMap = new Map<Element, string>();
+  const effectiveFgMap = new Map<Element, RgbColor>();
 
-  setManagedStyle(doc, doc.body, "background-color", mailBackground);
-  setManagedStyle(doc, doc.body, "color", darkMailColors.foreground);
+  effectiveSurface.set(doc.body, canvasRgb);
+  const bodyComputed = view.getComputedStyle(doc.body);
+  const bodyHasImgBg =
+    !!bodyComputed.backgroundImage && bodyComputed.backgroundImage !== "none";
+  const bodyBg = rgb(bodyComputed.backgroundColor);
+  const bodyPreserved = doc.body.hasAttribute("data-anser-light-image-surface");
+  hasBgImageMap.set(doc.body, bodyHasImgBg);
+  inLightSurfaceMap.set(doc.body, bodyPreserved);
+  hasAuthoredColorMap.set(
+    doc.body,
+    bodyHasImgBg ||
+      (!!bodyBg &&
+        bodyBg.alpha > 0.95 &&
+        (!neutral(bodyBg) || bodyPreserved)),
+  );
+  rawColorMap.set(doc.body, bodyComputed.color);
+  const darkFgRgb = rgb(darkMailColors.foreground) ?? {
+    red: 237,
+    green: 237,
+    blue: 237,
+    alpha: 1,
+  };
+  const darkMutedRgb = rgb(darkMailColors.muted) ?? {
+    red: 174,
+    green: 174,
+    blue: 178,
+    alpha: 1,
+  };
+  const darkLinkRgb = rgb(darkMailColors.link) ?? {
+    red: 137,
+    green: 180,
+    blue: 250,
+    alpha: 1,
+  };
+  const darkInkOnLightRgb = rgb(darkMailColors.darkInkOnLight) ?? {
+    red: 24,
+    green: 24,
+    blue: 27,
+    alpha: 1,
+  };
+  effectiveFgMap.set(doc.body, darkFgRgb);
+
+  // 两遍读写分离：第一遍纯读取计算样式并在 O(1) 继承祖先状态（彻底消除万级节点
+  // 的 read-write 强制同步重排与 O(N×depth) 祖先回溯），第二遍集中写入内联样式。
+  const pendingWrites: Array<
+    [HTMLElement, (typeof managedStyleProps)[number], string]
+  > = [
+    [doc.body, "background-color", mailBackground],
+    [doc.body, "color", darkMailColors.foreground],
+  ];
+  const skippedTags = new Set([
+    "PICTURE",
+    "SOURCE",
+    "VIDEO",
+    "AUDIO",
+    "CANVAS",
+    "OBJECT",
+    "EMBED",
+    "SCRIPT",
+    "STYLE",
+    "LINK",
+  ]);
 
   for (const element of doc.body.querySelectorAll<HTMLElement>("*")) {
-    if (
-      [
-        "PICTURE",
-        "SOURCE",
-        "VIDEO",
-        "AUDIO",
-        "CANVAS",
-        "OBJECT",
-        "EMBED",
-        "SCRIPT",
-        "STYLE",
-        "LINK",
-      ].includes(element.tagName)
-    )
-      continue;
+    if (skippedTags.has(element.tagName)) continue;
     const computed = view.getComputedStyle(element);
     if (computed.display === "none") continue;
-    const parentSurface =
-      (element.parentElement && effectiveSurface.get(element.parentElement)) ||
-      canvasRgb;
+    const parent = element.parentElement;
+    const parentSurface = (parent && effectiveSurface.get(parent)) || canvasRgb;
     let currentSurface = parentSurface;
 
     const isPreservedLightCard = element.hasAttribute(
       "data-anser-light-image-surface",
     );
+    const inLightSurface =
+      isPreservedLightCard || Boolean(parent && inLightSurfaceMap.get(parent));
+    inLightSurfaceMap.set(element, inLightSurface);
+
     const hasImageBg =
       !!computed.backgroundImage && computed.backgroundImage !== "none";
+    const anyBgImage =
+      hasImageBg || Boolean(parent && hasBgImageMap.get(parent));
+    hasBgImageMap.set(element, anyBgImage);
+
     const bg = rgb(computed.backgroundColor);
+    const authoredColorHere = hasImageBg
+      ? true
+      : bg && bg.alpha > 0.95
+        ? !neutral(bg) || isPreservedLightCard
+        : Boolean(parent && hasAuthoredColorMap.get(parent));
+    hasAuthoredColorMap.set(element, authoredColorHere);
 
     if (bg && bg.alpha > 0.05) {
       if (isPreservedLightCard || hasImageBg || !neutral(bg)) {
@@ -825,16 +908,15 @@ export function applyMailColorScheme(
         if (preservesDarkImageBacking) {
           currentSurface = blendOver(bg, parentSurface);
         } else if (bgLum >= 0.978) {
-          setManagedStyle(doc, element, "background-color", mailBackground);
+          pendingWrites.push([element, "background-color", mailBackground]);
           currentSurface = canvasRgb;
         } else {
           const inverted = invertNeutralTone(bg, canvasRgb);
-          setManagedStyle(
-            doc,
+          pendingWrites.push([
             element,
             "background-color",
             formatRgb(inverted),
-          );
+          ]);
           currentSurface = inverted;
         }
       }
@@ -853,42 +935,58 @@ export function applyMailColorScheme(
         if (!borderColor || borderColor.alpha <= 0.1 || !neutral(borderColor))
           continue;
         const invertedBorder = invertNeutralTone(borderColor, canvasRgb);
-        setManagedStyle(doc, element, side.css, formatRgb(invertedBorder));
+        pendingWrites.push([element, side.css, formatRgb(invertedBorder)]);
       }
     }
 
-    const foreground = rgb(computed.color);
-    if (
-      foreground &&
-      !hasBackgroundImage(element, view) &&
-      !element.closest("[data-anser-light-image-surface]")
-    ) {
+    const rawColorStr = computed.color;
+    rawColorMap.set(element, rawColorStr);
+    const inheritedFromParent =
+      !element.style.color &&
+      !!parent &&
+      rawColorMap.get(parent) === rawColorStr &&
+      effectiveFgMap.has(parent);
+    const foreground = inheritedFromParent
+      ? effectiveFgMap.get(parent!)!
+      : rgb(rawColorStr);
+    let nextFg = foreground;
+
+    if (foreground && !anyBgImage && !inLightSurface) {
       const surfaceIsDark = relativeLuminance(currentSurface) < 0.3;
       const ratio = contrastRatio(foreground, currentSurface);
       if (surfaceIsDark) {
         if (
           darkInk(foreground) &&
           (luminance(foreground) < 0.42 || ratio < 4.5) &&
-          !hasAuthoredColorSurface(element, view)
+          !authoredColorHere
         ) {
-          setManagedStyle(
-            doc,
-            element,
-            "color",
+          const nextStr =
             element.tagName === "A"
               ? darkMailColors.link
               : luminance(foreground) < 0.24
                 ? darkMailColors.foreground
-                : darkMailColors.muted,
-          );
+                : darkMailColors.muted;
+          pendingWrites.push([element, "color", nextStr]);
+          nextFg =
+            element.tagName === "A"
+              ? darkLinkRgb
+              : luminance(foreground) < 0.24
+                ? darkFgRgb
+                : darkMutedRgb;
         }
       } else if (
         ratio < 4.5 &&
         (neutral(foreground) || element.tagName === "A")
       ) {
-        setManagedStyle(doc, element, "color", darkMailColors.darkInkOnLight);
+        pendingWrites.push([element, "color", darkMailColors.darkInkOnLight]);
+        nextFg = darkInkOnLightRgb;
       }
     }
+    if (nextFg) effectiveFgMap.set(element, nextFg);
+  }
+
+  for (const [element, prop, value] of pendingWrites) {
+    setManagedStyle(doc, element, prop, value);
   }
 }
 

@@ -418,8 +418,18 @@ impl Store {
     }
 
     pub fn conversation(&self, id: &str) -> Result<Vec<Mail>> {
+        self.conversation_inner(id, true)
+    }
+
+    /// 供前端对话阅读器与已读标记使用：只读 `message_listing`（已剥离大体积 `$.body`），
+    /// 820 封长会话的查询与 IPC 体积从数十 MB 压至 ~300 KB，正文按需走 `mail_details_batch`。
+    pub fn conversation_listing(&self, id: &str) -> Result<Vec<Mail>> {
+        self.conversation_inner(id, false)
+    }
+
+    fn conversation_inner(&self, id: &str, include_body: bool) -> Result<Vec<Mail>> {
         let selected = self.mail(id)?;
-        self.ensure_conversation_graph()?;
+        self.ensure_conversation_graph_for(Some(id))?;
         let db = self.db()?;
         let group = db
             .query_row(
@@ -440,14 +450,16 @@ impl Store {
             .optional()
             .map_err(err)?
             .unwrap_or(1);
-        // Fetch bodies only for this thread, using the primary-key index.
-        let mut query = db
-            .prepare(
-                "SELECT m.data FROM messages m
-                 JOIN conversation_members cm ON cm.mail_id=m.id
-                 WHERE cm.root=?1 AND cm.trashed=?2",
-            )
-            .map_err(err)?;
+        let sql = if include_body {
+            "SELECT m.data FROM messages m
+             JOIN conversation_members cm ON cm.mail_id=m.id
+             WHERE cm.root=?1 AND cm.trashed=?2"
+        } else {
+            "SELECT m.data FROM message_listing m
+             JOIN conversation_members cm ON cm.mail_id=m.id
+             WHERE cm.root=?1 AND cm.trashed=?2"
+        };
+        let mut query = db.prepare(sql).map_err(err)?;
         let mut mails = query
             .query_map(rusqlite::params![group, selected.trashed], |row| {
                 row.get::<_, String>(0)

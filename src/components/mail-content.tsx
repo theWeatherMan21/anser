@@ -235,24 +235,36 @@ export function MailContent({
       ? (urls: string[]) =>
           call<Record<string, string>>("classify_mail_images", { urls })
       : undefined;
-    const classifyLogos = () => {
-      void classifyMailImages(doc, lookupNativeLogos);
+    let pendingClassify = 0;
+    const scheduleClassifyLogos = () => {
+      if (pendingClassify || !doc.images.length) return;
+      pendingClassify = window.setTimeout(() => {
+        pendingClassify = 0;
+        if (initialized.current === doc) {
+          void classifyMailImages(doc, lookupNativeLogos);
+        }
+      }, 0);
     };
-    classifyLogos();
     const imageTracker = watchMailImages(
       doc,
       (status) => {
         setImages(status);
-        classifyLogos();
+        scheduleClassifyLogos();
         scheduleResize();
       },
       !nativeFrame,
     );
     retryImages.current = imageTracker.retry;
+    let pendingRefresh = 0;
     const refresh = () => {
-      imageTracker.refresh();
-      classifyLogos();
-      scheduleResize();
+      if (pendingRefresh) return;
+      pendingRefresh = requestAnimationFrame(() => {
+        pendingRefresh = 0;
+        if (initialized.current !== doc) return;
+        imageTracker.refresh();
+        scheduleClassifyLogos();
+        resize();
+      });
     };
     // Height changes are the result of this observer's work, not a reason to
     // measure the frame again. Width changes still need text/table reflow.
@@ -270,7 +282,21 @@ export function MailContent({
     });
     observer.observe(doc.body);
     observer.observe(iframe);
-    const mutations = new MutationObserver(refresh);
+    const ignoredInternalAttrs = new Set([
+      "data-anser-logo",
+      "data-anser-image-unavailable",
+      "data-anser-light-image-surface",
+      "data-mail-color-scheme",
+    ]);
+    const mutations = new MutationObserver((records) => {
+      const meaningful = records.some(
+        (record) =>
+          record.type !== "attributes" ||
+          !record.attributeName ||
+          !ignoredInternalAttrs.has(record.attributeName),
+      );
+      if (meaningful) refresh();
+    });
     mutations.observe(doc.body, {
       subtree: true,
       childList: true,
@@ -291,10 +317,13 @@ export function MailContent({
     }
     resize();
     setReady(true);
+    scheduleClassifyLogos();
     notifyDocument.current?.(doc);
     cleanup.current = () => {
       notifyDocument.current?.(null);
       cancelAnimationFrame(pendingResize);
+      cancelAnimationFrame(pendingRefresh);
+      window.clearTimeout(pendingClassify);
       observer.disconnect();
       mutations.disconnect();
       imageTracker.dispose();

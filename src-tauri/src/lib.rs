@@ -261,7 +261,7 @@ async fn mail_details_batch(
 #[tauri::command]
 async fn mail_conversation(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Mail>> {
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || store.conversation(&id))
+    tauri::async_runtime::spawn_blocking(move || store.conversation_listing(&id))
         .await
         .map_err(err)?
 }

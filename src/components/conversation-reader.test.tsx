@@ -567,7 +567,7 @@ it("R17/R20：点上一封后异步加载前面正文仍停在所选邮件头，
   expect(scrollRef.current?.scrollTop).toBe(500);
 });
 
-it("超长会话（>80 封）按窗口挂载并走 mail_details_batch 分批加载，点加载更早可展开", async () => {
+it("超长会话（>50 封）按 24 封窗口挂载并仅首波加载最新 4 封，点加载更早可展开", async () => {
   const total = 150;
   const list: Mail[] = Array.from({ length: total }, (_, i) => ({
     ...selected.mail,
@@ -617,20 +617,198 @@ it("超长会话（>80 封）按窗口挂载并走 mail_details_batch 分批加�
     ),
   );
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => setTimeout(resolve, 120));
   });
-  // 初始只挂载最近 60 封，避免 2,760 封一次性建数千个 iframe 卡死 WebKit。
-  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(60);
-  // 批量 IPC 生效且首批最多 8 封（最新优先）。
-  expect(batchCalls.length).toBeGreaterThan(0);
-  expect(batchCalls[0].length).toBeLessThanOrEqual(8);
+  // 初始只挂载最近 24 封，避免 820/2,760 封一次性建大量 iframe 卡死 WebKit。
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(24);
+  // 仅首波加载最新 3 封（第 4 封即 selected 已在内存中），不一次性预拉 23 个重 iframe。
+  expect(batchCalls).toHaveLength(1);
+  expect(batchCalls[0]).toHaveLength(3);
   const loadMoreBtn = [
     ...host.querySelectorAll<HTMLButtonElement>("button"),
   ].find((b) => b.textContent?.includes("加载更早的邮件"))!;
   expect(loadMoreBtn).toBeTruthy();
   await act(async () => loadMoreBtn.click());
   await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  });
+  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(60);
+});
+
+it("在线长会话（savedLocally=false）不并发预拉几十封旧邮件，点击上一封按需加载", async () => {
+  const total = 80;
+  const list: Mail[] = Array.from({ length: total }, (_, i) => ({
+    ...selected.mail,
+    id: i === total - 1 ? selected.mail.id : `online-${i}`,
+    savedLocally: false,
+    conversationCount: total,
+  }));
+  const requestedIds: string[] = [];
+  backend.call.mockImplementation(
+    (command: string, args: { id?: string; ids?: string[] }) => {
+      if (command === "mail_conversation") return Promise.resolve(list);
+      if (command === "mail_details_batch" && args.ids) {
+        requestedIds.push(...args.ids);
+        return Promise.resolve(
+          args.ids.map((id) => ({
+            id,
+            detail: {
+              ...selected,
+              mail: { ...selected.mail, id, savedLocally: false },
+            },
+            error: null,
+          })),
+        );
+      }
+      return Promise.resolve([]);
+    },
+  );
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={{
+          ...selected,
+          mail: {
+            ...selected.mail,
+            savedLocally: false,
+            conversationCount: total,
+          },
+        }}
+        revision={0}
+        accounts={[]}
+        demo={false}
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  });
+  // 最新封即 selected 已在内存中，不应后台盲目向 IMAP 拉取前面 11 封在线旧邮件。
+  expect(requestedIds).toEqual([]);
+  // 点击「上一封」时才按需加载目标封 online-78。
+  const buttons = [
+    ...host.querySelectorAll<HTMLButtonElement>(".reader-jump-controls button"),
+  ];
+  await act(async () => buttons[0].click());
+  await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
   });
-  expect(host.querySelectorAll(".conversation-turn")).toHaveLength(120);
+  expect(requestedIds).toEqual(["online-78"]);
+});
+
+it("打开长会话时即使最新封晚于选中封且正文异步撑高，仍稳稳停在最新封头部", async () => {
+  const newestId = "newest-reply";
+  const offsets: Record<string, number> = {
+    "older-1": 200,
+    [selected.mail.id]: 1400,
+    [newestId]: 2800,
+  };
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      const id = this.dataset.mailId;
+      const top =
+        id && id in offsets
+          ? offsets[id] - (scrollRef.current?.scrollTop || 0)
+          : 0;
+      return {
+        x: 0,
+        y: top,
+        top,
+        left: 0,
+        right: 600,
+        bottom: top + 900,
+        width: 600,
+        height: 900,
+        toJSON() {},
+      };
+    },
+  );
+  let resolveNewest!: (val: unknown) => void;
+  const newestGate = new Promise((r) => {
+    resolveNewest = r;
+  });
+  backend.call.mockImplementation(
+    (command: string, args: { id?: string; ids?: string[] }) => {
+      if (command === "mail_conversation") {
+        return Promise.resolve([
+          { ...selected.mail, id: "older-1", conversationCount: 3 },
+          { ...selected.mail, conversationCount: 3 },
+          { ...selected.mail, id: newestId, conversationCount: 3 },
+        ]);
+      }
+      if (command === "mail_details_batch" && args.ids) {
+        return newestGate.then(() =>
+          args.ids!.map((id) => ({
+            id,
+            detail: { ...selected, mail: { ...selected.mail, id } },
+            error: null,
+          })),
+        );
+      }
+      return Promise.resolve([]);
+    },
+  );
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={{
+          ...selected,
+          mail: { ...selected.mail, conversationCount: 3 },
+        }}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+      />,
+    ),
+  );
+  Object.defineProperties(scrollRef.current!, {
+    scrollHeight: { value: 12000, configurable: true },
+    clientHeight: { value: 600, configurable: true },
+  });
+  await resize();
+  // 最新封正文尚未回来前不得提前揭盖。
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+  expect(host.querySelector(".conversation-scroll")!.className).toContain(
+    "locating",
+  );
+  // 模拟最新封正文返回，同时上方旧封异步撑高 +1200px。
+  offsets[newestId] = 4000;
+  await act(async () => {
+    resolveNewest(null);
+    await newestGate;
+  });
+  await resize();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  });
+  expect(host.querySelector(".conversation-scroll")!.className).not.toContain(
+    "locating",
+  );
+  expect(scrollRef.current?.scrollTop).toBe(4000);
 });

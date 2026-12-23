@@ -246,8 +246,36 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
 }
 impl Store {
     pub(crate) fn ensure_conversation_graph(&self) -> Result<()> {
+        self.ensure_conversation_graph_for(None)
+    }
+
+    pub(crate) fn ensure_conversation_graph_for(&self, mail_id: Option<&str>) -> Result<()> {
         let db = self.db()?;
         if graph_revision(&db)? != projection_revision(&db)? {
+            // 同步活跃期间（大库 >5000 封）绝不在点击邮件时触发全库 37 万行
+            // materialize_graph（曾导致点击任意邮件卡死 15–30 秒抢写锁）：
+            // 若目标邮件已在实时写入的 conversation_members 中，直接复用现有投影，
+            // 同步结束统一合并。
+            if crate::network::sweep_active() {
+                let has_member = match mail_id {
+                    Some(id) => db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE mail_id=?1)",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if has_member {
+                    let small: bool = db
+                        .query_row("SELECT COUNT(*)<=5000 FROM messages", [], |r| r.get(0))
+                        .unwrap_or(false);
+                    if !small {
+                        return Ok(());
+                    }
+                }
+            }
             materialize_graph(&db)?;
         }
         Ok(())
