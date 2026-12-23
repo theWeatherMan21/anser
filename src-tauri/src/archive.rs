@@ -49,6 +49,39 @@ mod publication_tests {
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
     }
+
+    #[test]
+    fn inline_cid_and_content_location_handle_case_percent_encoding_jpg_and_octet_stream() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let raw = format!(
+            concat!(
+                "From: sender@kinay.com\r\n",
+                "To: me@example.com\r\n",
+                "Subject: Inline images\r\n",
+                "Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n",
+                "--rel\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n\r\n",
+                "<p><img src=\"CID:image001.jpg%4001DB.KINAY\"><img src=\"sig-logo.png\"></p>\r\n",
+                "--rel\r\n",
+                "Content-Type: IMAGE/JPG\r\n",
+                "Content-ID:  <image001.jpg@01DB.KINAY> \r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\n",
+                "{png_b64}\r\n",
+                "--rel\r\n",
+                "Content-Type: application/octet-stream\r\n",
+                "Content-Location: sig-logo.png\r\n",
+                "Content-Transfer-Encoding: base64\r\n\r\n",
+                "{png_b64}\r\n",
+                "--rel--\r\n"
+            ),
+            png_b64 = png_b64
+        );
+        let account = crate::tests::account();
+        let (_, html, _) = super::parse(raw.as_bytes(), &account, "INBOX").unwrap();
+        assert!(!html.to_ascii_lowercase().contains("cid:"), "html={html}");
+        assert!(html.contains("data:image/jpeg;base64,"), "html={html}");
+        assert!(html.contains("data:image/png;base64,"), "html={html}");
+    }
 }
 pub fn store_raw(root: &Path, raw: &[u8]) -> Result<String> {
     let runtime = crate::archive_location::runtime(root);
@@ -524,6 +557,110 @@ fn attachment_decoded_len(p: &ParsedMail<'_>) -> Result<usize> {
     }
 }
 
+fn sniff_inline_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(b"\0\0\x01\0") {
+        Some("image/x-icon")
+    } else if bytes.get(4..8) == Some(b"ftyp")
+        && bytes
+            .get(8..12)
+            .is_some_and(|brand| brand == b"avif" || brand == b"avis")
+    {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn normalized_inline_image_mime(raw_mime: &str) -> Option<&'static str> {
+    match raw_mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" | "image/x-png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
+        "image/svg+xml" => Some("image/svg+xml"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("image/x-icon"),
+        "image/avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> Option<String> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let limit = h_bytes.len() - n_bytes.len();
+    while i <= limit {
+        if h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(haystack.len() + replacement.len()));
+            buf.push_str(&haystack[last..i]);
+            buf.push_str(replacement);
+            i += n_bytes.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&haystack[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_cid(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
+fn cid_needles(raw_cid: &str) -> Vec<String> {
+    let cid = raw_cid.trim().trim_matches(['<', '>']).trim();
+    if cid.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!("cid:{cid}")];
+    if cid.contains('@') {
+        let encoded_at = cid.replace('@', "%40");
+        out.push(format!("cid:{encoded_at}"));
+    }
+    let decoded = percent_decode_cid(cid);
+    if decoded != cid && !decoded.is_empty() {
+        out.push(format!("cid:{decoded}"));
+    }
+    out
+}
+
 /// 若内嵌 cid 图片本身就是合法 Base64，直接去空白复用原编码，避免先解码再重编码双倍拷贝。
 fn inline_image_base64(p: &ParsedMail<'_>) -> Result<String> {
     if let mailparse::body::Body::Base64(b) = p.get_body_encoded() {
@@ -605,27 +742,70 @@ pub fn parse(
         }
     }
     for p in &parts {
-        if ["image/png", "image/jpeg", "image/gif", "image/webp"]
-            .contains(&p.ctype.mimetype.as_str())
-        {
-            if let Some(cid) = p.headers.get_first_value("Content-ID") {
-                let cid = cid.trim_matches(['<', '>']);
-                if !cid.is_empty() {
-                    let needle = format!("cid:{cid}");
-                    if !html.contains(&needle) {
-                        continue;
-                    }
-                    match inline_image_base64(p) {
-                        Ok(encoded) => {
-                            html = html.replace(
-                                &needle,
-                                &format!("data:{};base64,{}", p.ctype.mimetype, encoded),
-                            )
+        let cid_header = p.headers.get_first_value("Content-ID");
+        let loc_header = p.headers.get_first_value("Content-Location");
+        if cid_header.is_none() && loc_header.is_none() {
+            continue;
+        }
+        let needles: Vec<String> = cid_header
+            .as_deref()
+            .map(cid_needles)
+            .unwrap_or_default();
+        let location_needles: Vec<(String, String)> = loc_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|loc| !loc.is_empty() && !loc.to_ascii_lowercase().starts_with("data:"))
+            .map(|loc| {
+                vec![
+                    (format!("src=\"{loc}\""), "src=\"".to_string()),
+                    (format!("src='{loc}'"), "src='".to_string()),
+                ]
+            })
+            .unwrap_or_default();
+        let html_lower_hit = needles.iter().any(|n| {
+            html.as_bytes()
+                .windows(n.len())
+                .any(|w| w.eq_ignore_ascii_case(n.as_bytes()))
+        }) || location_needles.iter().any(|(n, _)| {
+            html.as_bytes()
+                .windows(n.len())
+                .any(|w| w.eq_ignore_ascii_case(n.as_bytes()))
+        });
+        if !html_lower_hit {
+            continue;
+        }
+        let resolved: Result<(&'static str, String)> =
+            if let Some(mime) = normalized_inline_image_mime(&p.ctype.mimetype) {
+                inline_image_base64(p).map(|encoded| (mime, encoded))
+            } else {
+                match decoded_bytes(p) {
+                    Ok(bytes) => {
+                        if let Some(mime) = sniff_inline_image_mime(&bytes) {
+                            Ok((mime, STANDARD.encode(bytes)))
+                        } else {
+                            continue;
                         }
-                        Err(error) => warnings.push(format!("内嵌图片无法解码：{error}")),
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+        match resolved {
+            Ok((mime, encoded)) => {
+                let data_uri = format!("data:{mime};base64,{encoded}");
+                for needle in &needles {
+                    if let Some(updated) = replace_ascii_case_insensitive(&html, needle, &data_uri) {
+                        html = updated;
+                    }
+                }
+                for (needle, prefix) in &location_needles {
+                    let quote = if prefix.ends_with('\'') { "'" } else { "\"" };
+                    let rep = format!("{prefix}{data_uri}{quote}");
+                    if let Some(updated) = replace_ascii_case_insensitive(&html, needle, &rep) {
+                        html = updated;
                     }
                 }
             }
+            Err(error) => warnings.push(format!("内嵌图片无法解码：{error}")),
         }
     }
     if text.trim().is_empty() {

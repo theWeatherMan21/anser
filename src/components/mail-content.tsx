@@ -253,6 +253,7 @@ export function MailContent({
         scheduleResize();
       },
       !nativeFrame,
+      { autoRetries: nativeFrame ? 2 : 0 },
     );
     retryImages.current = imageTracker.retry;
     let pendingRefresh = 0;

@@ -6,13 +6,19 @@ use reqwest::{Client, Response};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::http;
 use url::{Host, Url};
 
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(40);
+const IMAGE_CACHE_MAX_ENTRIES: usize = 128;
+const IMAGE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const IMAGE_CACHE_TTL: Duration = Duration::from_secs(600);
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const IMAGE_ACCEPT_HEADER: &str =
+    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 
 fn valid_target(url: &Url) -> bool {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -42,11 +48,11 @@ fn target(request: &http::Request<Vec<u8>>, allowed: bool) -> Result<Url> {
     target_for(request, allowed, "anser-image")
 }
 
-pub(crate) fn target_for(
+fn target_with_retry(
     request: &http::Request<Vec<u8>>,
     allowed: bool,
     scheme: &str,
-) -> Result<Url> {
+) -> Result<(Url, bool)> {
     let uri = Url::parse(&request.uri().to_string()).map_err(|_| "图片地址无效")?;
     let params: Vec<_> = uri.query_pairs().collect();
     if !allowed
@@ -55,25 +61,59 @@ pub(crate) fn target_for(
         || !request.body().is_empty()
         || uri.host_str() != Some("localhost")
         || uri.path() != "/fetch"
-        || params.len() != 1
-        || params[0].0 != "url"
-        || params[0].1.len() > 32_768
+        || params.is_empty()
+        || params.len() > 2
     {
         return Err("图片请求无效".into());
     }
-    let url = Url::parse(&params[0].1).map_err(|_| "图片地址无效")?;
+    let mut raw_url: Option<&str> = None;
+    let mut bypass_cache = false;
+    for (k, v) in &params {
+        match k.as_ref() {
+            "url" if raw_url.is_none() && v.len() <= 32_768 => {
+                raw_url = Some(v.as_ref());
+            }
+            "_r" if !bypass_cache
+                && !v.is_empty()
+                && v.len() <= 16
+                && v.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                bypass_cache = true;
+            }
+            _ => return Err("图片请求无效".into()),
+        }
+    }
+    let Some(raw_url) = raw_url else {
+        return Err("图片请求无效".into());
+    };
+    let url = Url::parse(raw_url).map_err(|_| "图片地址无效")?;
     if !valid_target(&url) {
         return Err("只支持公开 HTTPS 图片".into());
     }
-    Ok(url)
+    Ok((url, bypass_cache))
+}
+
+pub(crate) fn target_for(
+    request: &http::Request<Vec<u8>>,
+    allowed: bool,
+    scheme: &str,
+) -> Result<Url> {
+    target_with_retry(request, allowed, scheme).map(|(url, _)| url)
 }
 
 fn client(config: Option<&ProxyConfig>, password: &str) -> Result<Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(IMAGE_ACCEPT_HEADER),
+    );
     let mut builder = Client::builder()
         .no_proxy()
         .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .user_agent(BROWSER_USER_AGENT)
+        .default_headers(default_headers)
+        .connect_timeout(Duration::from_secs(7))
+        .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || !valid_target(attempt.url()) {
                 attempt.error("图片重定向无效")
@@ -201,30 +241,122 @@ async fn read_image(response: Response, limit: usize) -> Result<(&'static str, V
     Ok((image_mime(&bytes, &declared)?, bytes))
 }
 
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 425 | 429 | 500 | 502 | 503 | 504
+    )
+}
+
 pub(crate) async fn fetch_resource(url: Url, limit: usize) -> Result<(String, Vec<u8>, Url)> {
     static LIMIT: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let _permit = LIMIT
-        .get_or_init(|| tokio::sync::Semaphore::new(6))
+        .get_or_init(|| tokio::sync::Semaphore::new(16))
         .acquire()
         .await
         .map_err(|_| "图片任务已结束")?;
     // Snapshot only: no database transaction or global lock during the request.
     let (config, password) = crate::proxy::current()?;
-    let request = cached_client(config.as_ref(), &password)?.get(url.clone());
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error)
-            if error.is_connect() && config.as_ref().is_some_and(|p| p.direct_on_failure) =>
-        {
-            cached_client(None, "")?
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| "图片连接失败")?
+    let backoffs = [Duration::from_millis(300), Duration::from_millis(900)];
+    let mut last_err = String::from("图片连接失败");
+    for attempt in 0..=backoffs.len() {
+        let request = cached_client(config.as_ref(), &password)?.get(url.clone());
+        let response = match request.send().await {
+            Ok(response) => Ok(response),
+            Err(error)
+                if (error.is_connect() || error.is_timeout())
+                    && config.as_ref().is_some_and(|p| p.direct_on_failure) =>
+            {
+                cached_client(None, "")?
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .map_err(|_| "图片连接失败".to_string())
+            }
+            Err(_) => Err("图片连接失败".to_string()),
+        };
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    last_err = "图片服务器返回失败".into();
+                    if retryable_status(status) && attempt < backoffs.len() {
+                        tokio::time::sleep(backoffs[attempt]).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                match read_resource(resp, limit).await {
+                    Ok(ok) => return Ok(ok),
+                    Err(e) => {
+                        last_err = e;
+                        if last_err == "图片读取失败" && attempt < backoffs.len() {
+                            tokio::time::sleep(backoffs[attempt]).await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt < backoffs.len() {
+                    tokio::time::sleep(backoffs[attempt]).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
         }
-        Err(_) => return Err("图片连接失败".into()),
+    }
+    Err(last_err)
+}
+
+struct CachedImageBytes {
+    mime: &'static str,
+    bytes: Vec<u8>,
+    stored_at: Instant,
+}
+
+fn image_bytes_cache() -> &'static Mutex<Vec<(String, CachedImageBytes)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, CachedImageBytes)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_cached_image(url: &str) -> Option<(&'static str, Vec<u8>)> {
+    let mut cache = image_bytes_cache().lock().ok()?;
+    let now = Instant::now();
+    let pos = cache.iter().position(|(k, _)| k == url)?;
+    if now.duration_since(cache[pos].1.stored_at) > IMAGE_CACHE_TTL {
+        cache.remove(pos);
+        return None;
+    }
+    let entry = cache.remove(pos);
+    let out = (entry.1.mime, entry.1.bytes.clone());
+    cache.push(entry);
+    Some(out)
+}
+
+fn put_cached_image(url: &str, mime: &'static str, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > IMAGE_CACHE_MAX_BYTES / 4 {
+        return;
+    }
+    let Ok(mut cache) = image_bytes_cache().lock() else {
+        return;
     };
-    read_resource(response, limit).await
+    cache.retain(|(k, _)| k != url);
+    cache.push((
+        url.to_string(),
+        CachedImageBytes {
+            mime,
+            bytes: bytes.to_vec(),
+            stored_at: Instant::now(),
+        },
+    ));
+    let mut total: usize = cache.iter().map(|(_, v)| v.bytes.len()).sum();
+    while cache.len() > IMAGE_CACHE_MAX_ENTRIES || total > IMAGE_CACHE_MAX_BYTES {
+        let removed = cache.remove(0);
+        total = total.saturating_sub(removed.1.bytes.len());
+    }
 }
 
 const MAX_DARK_LOGO_BYTES: usize = 3 * 1024 * 1024;
@@ -456,14 +588,28 @@ fn classify_image_bytes(mime: &str, bytes: &[u8]) -> &'static str {
 }
 
 pub async fn respond(request: http::Request<Vec<u8>>, allowed: bool) -> http::Response<Vec<u8>> {
-    let result = match target(&request, allowed) {
-        Ok(url) => {
+    let result = match target_with_retry(&request, allowed, "anser-image") {
+        Ok((url, bypass_cache)) => {
             let key = url.as_str().to_string();
+            if !bypass_cache {
+                if let Some((mime, bytes)) = get_cached_image(&key) {
+                    return http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cache-Control", "private, max-age=300")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                        .body(bytes)
+                        .unwrap();
+                }
+            }
             tokio::time::timeout(TIMEOUT, async {
                 let (declared, bytes, _) = fetch_resource(url, MAX_BYTES).await?;
                 let mime = image_mime(&bytes, &declared)?;
                 let kind = classify_image_bytes(mime, &bytes);
                 cache_logo_kind(&key, kind);
+                put_cached_image(&key, mime, &bytes);
                 Ok((mime, bytes))
             })
             .await
@@ -471,8 +617,8 @@ pub async fn respond(request: http::Request<Vec<u8>>, allowed: bool) -> http::Re
         }
         Err(error) => Err(error),
     };
-    let (status, mime, body) = match result {
-        Ok((mime, bytes)) => (200, mime, bytes),
+    let (status, mime, cache_control, body) = match result {
+        Ok((mime, bytes)) => (200, mime, "private, max-age=300", bytes),
         // Do not expose source URLs, tracking IDs, proxy credentials or server
         // response bodies to logs or the document on failure.
         Err(error) => {
@@ -493,6 +639,7 @@ pub async fn respond(request: http::Request<Vec<u8>>, allowed: bool) -> http::Re
             (
                 502,
                 "text/plain; charset=utf-8",
+                "no-store",
                 b"Image unavailable".to_vec(),
             )
         }
@@ -501,7 +648,7 @@ pub async fn respond(request: http::Request<Vec<u8>>, allowed: bool) -> http::Re
         .status(status)
         .header("Content-Type", mime)
         .header("Access-Control-Allow-Origin", "*")
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", cache_control)
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", "default-src 'none'; sandbox")
         .body(body)
@@ -550,6 +697,21 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert!(target(&post, true).is_err());
+
+        // Proxy-local `_r` cache-buster is accepted and never forwarded into upstream target URL.
+        let retry_req = http::Request::builder()
+            .uri("anser-image://localhost/fetch?url=https%3A%2F%2Fimages.example%2Fa.png&_r=2")
+            .body(Vec::new())
+            .unwrap();
+        let (parsed_url, bypass) = target_with_retry(&retry_req, true, "anser-image").unwrap();
+        assert_eq!(parsed_url.as_str(), "https://images.example/a.png");
+        assert!(bypass);
+
+        let bad_retry = http::Request::builder()
+            .uri("anser-image://localhost/fetch?url=https%3A%2F%2Fimages.example%2Fa.png&_r=abc")
+            .body(Vec::new())
+            .unwrap();
+        assert!(target_with_retry(&bad_retry, true, "anser-image").is_err());
     }
 
     #[test]

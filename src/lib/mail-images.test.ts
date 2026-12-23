@@ -464,4 +464,73 @@ describe("mail image proxy diagnostics", () => {
     tracker.dispose();
     warn.mockRestore();
   });
+
+  it("ignores unresolvable cid: images instead of slapping a useless reload banner", () => {
+    const f = fixture(),
+      changed = vi.fn();
+    f.slow.setAttribute("src", "cid:missing-signature@example.com");
+    f.slow.removeAttribute("srcset");
+    f.finish(false);
+    const tracker = watchMailImages(f.doc, changed, false, { autoRetries: 2 });
+    expect(changed).toHaveBeenLastCalledWith({
+      waiting: 0,
+      timedOut: 0,
+      failed: 0,
+    });
+    expect(f.slow.hasAttribute("data-anser-image-unavailable")).toBe(true);
+    tracker.dispose();
+  });
+
+  it("silently auto-retries failed proxy images with bumped _r before surfacing an error", () => {
+    const f = fixture(),
+      changed = vi.fn(),
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const target = "https://cdn.example.com/logo.png";
+    f.slow.setAttribute(
+      "src",
+      `anser-image://localhost/fetch?url=${encodeURIComponent(target)}`,
+    );
+    f.slow.removeAttribute("srcset");
+    f.finish(false);
+
+    const tracker = watchMailImages(f.doc, changed, false, { autoRetries: 2 });
+    // 首轮失败应转入后台静默重试，不立刻拍错误提示到用户脸上。
+    expect(changed).toHaveBeenLastCalledWith({
+      waiting: 1,
+      timedOut: 0,
+      failed: 0,
+    });
+    expect(warn).not.toHaveBeenCalled();
+
+    // 1.2s 后触发第 1 次静默重载，且代理 URL 附加本地 _r=1 绕过 WKWebView 缓存。
+    vi.advanceTimersByTime(1200);
+    const afterFirst = new URL(f.slow.getAttribute("src")!);
+    expect(afterFirst.searchParams.get("url")).toBe(target);
+    expect(afterFirst.searchParams.get("_r")).toBe("1");
+    expect(changed).toHaveBeenLastCalledWith({
+      waiting: 1,
+      timedOut: 0,
+      failed: 0,
+    });
+
+    // 3s 后触发第 2 次静默重载，_r=2。
+    vi.advanceTimersByTime(3000);
+    const afterSecond = new URL(f.slow.getAttribute("src")!);
+    expect(afterSecond.searchParams.get("url")).toBe(target);
+    expect(afterSecond.searchParams.get("_r")).toBe("2");
+    // 2 次自动重试仍失败后才呈现错误。
+    expect(changed).toHaveBeenLastCalledWith({
+      waiting: 0,
+      timedOut: 0,
+      failed: 1,
+    });
+
+    // 用户手动点击「重新加载图片」会推进 _r=3，强制 WKWebView 重发真实请求。
+    tracker.retry();
+    const afterManual = new URL(f.slow.getAttribute("src")!);
+    expect(afterManual.searchParams.get("url")).toBe(target);
+    expect(afterManual.searchParams.get("_r")).toBe("3");
+    tracker.dispose();
+    warn.mockRestore();
+  });
 });

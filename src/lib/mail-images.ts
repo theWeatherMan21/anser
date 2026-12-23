@@ -74,19 +74,94 @@ function contentImage(
   );
 }
 
+export interface WatchMailImagesOptions {
+  /** 失败时后台静默自动重载次数（仅对可重试的远程/代理图片生效，兜底期间不弹窗打扰用户）。 */
+  autoRetries?: number;
+}
+
+function isProxyImageUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "anser-image:" ||
+        url.hostname === "anser-image.localhost") &&
+      url.pathname === "/fetch"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function stripProxyRetryParam(value: string | null): string | null {
+  if (!value || !isProxyImageUrl(value)) return value;
+  try {
+    const url = new URL(value);
+    url.searchParams.delete("_r");
+    return url.href;
+  } catch {
+    return value;
+  }
+}
+
+function bumpProxyRetryUrl(value: string, token: number): string {
+  if (!isProxyImageUrl(value)) return value;
+  try {
+    const url = new URL(value);
+    url.searchParams.set("_r", String(token));
+    return url.href;
+  } catch {
+    return value;
+  }
+}
+
+function bumpProxyRetrySrcset(value: string, token: number): string {
+  return value.replace(
+    /(^|[\s,])((?:anser-image:\/\/localhost|https:\/\/anser-image\.localhost)\/fetch\?[^\s]+)/gi,
+    (_, prefix: string, raw: string) => {
+      const clean = raw.replace(/,+$/, "");
+      return prefix + bumpProxyRetryUrl(clean, token) + raw.slice(clean.length);
+    },
+  );
+}
+
+function isUnresolvableInlineCid(image: HTMLImageElement): boolean {
+  const src = (image.getAttribute("src") || "").trim().toLowerCase();
+  const srcset = (image.getAttribute("srcset") || "").trim().toLowerCase();
+  if (!src && !srcset) return false;
+  return src.startsWith("cid:") && !srcset;
+}
+
+function isRetryableNetworkImage(image: HTMLImageElement): boolean {
+  const src = (image.getAttribute("src") || "").trim();
+  const srcset = (image.getAttribute("srcset") || "").trim();
+  if (src) {
+    if (isProxyImageUrl(src)) return true;
+    const lower = src.toLowerCase();
+    return lower.startsWith("https://") || lower.startsWith("http://");
+  }
+  return /(?:https?:\/\/|anser-image:\/\/)/i.test(srcset);
+}
+
 // Each image gets one deadline. Layout observers must not extend it. The
 // browser may still finish a late request; that removes the timeout notice.
 export function watchMailImages(
   doc: Document,
   changed: (status: MailImageStatus) => void,
   domEvents = true,
+  options: WatchMailImagesOptions = {},
 ) {
+  const maxAutoRetries = Math.max(0, options.autoRetries ?? 0);
+  const autoRetryDelays = [1200, 3000];
+  let retryCounter = 0;
   const images = new Map<
     HTMLImageElement,
     {
       source: string;
       expired: boolean;
+      autoAttempts: number;
+      retrying: boolean;
       timer?: ReturnType<typeof setTimeout>;
+      retryTimer?: ReturnType<typeof setTimeout>;
       reported?: "failed" | "timeout";
     }
   >();
@@ -94,7 +169,10 @@ export function watchMailImages(
   let previous = "";
   let poll: ReturnType<typeof setInterval> | undefined;
   const source = (image: HTMLImageElement) =>
-    JSON.stringify([image.getAttribute("src"), image.getAttribute("srcset")]);
+    JSON.stringify([
+      stripProxyRetryParam(image.getAttribute("src")),
+      image.getAttribute("srcset")?.replace(/&_r=\d+/g, "") ?? null,
+    ]);
   // Only the failing resource is printed, exactly as authored so the line can be
   // scanned and pasted as-is. Native frames load images through an in-app proxy
   // whose query carries the authored address, so unwrap it: the proxy URL alone
@@ -102,7 +180,11 @@ export function watchMailImages(
   const authored = (value: string) => {
     try {
       const url = new URL(value);
-      if (url.protocol === "anser-image:" && url.pathname === "/fetch") {
+      if (
+        (url.protocol === "anser-image:" ||
+          url.hostname === "anser-image.localhost") &&
+        url.pathname === "/fetch"
+      ) {
         const target = url.searchParams.get("url");
         if (target) return target;
       }
@@ -127,19 +209,53 @@ export function watchMailImages(
     ].filter(Boolean);
     console.warn(`[anser:mail-image] ${details.join(" ")}`);
   };
+  function reloadImageElement(image: HTMLImageElement) {
+    const src = image.getAttribute("src"),
+      srcset = image.getAttribute("srcset");
+    const nextToken = ++retryCounter;
+    // Reuse the exact sanitized upstream URL; for the local in-app proxy, bump
+    // only the proxy-local `_r` token (never forwarded upstream) so WKWebView
+    // cannot coalesce an identical `src` into a silent no-op.
+    image.removeAttribute("srcset");
+    image.removeAttribute("src");
+    if (src !== null) {
+      image.setAttribute(
+        "src",
+        isProxyImageUrl(src) ? bumpProxyRetryUrl(src, nextToken) : src,
+      );
+    }
+    if (srcset !== null) {
+      image.setAttribute(
+        "srcset",
+        /anser-image/i.test(srcset)
+          ? bumpProxyRetrySrcset(srcset, nextToken)
+          : srcset,
+      );
+    }
+  }
   function refresh() {
     if (disposed) return;
     const styles = new Map<Element, CSSStyleDeclaration>();
+    for (const image of doc.images) {
+      if (isUnresolvableInlineCid(image)) {
+        image.toggleAttribute(
+          "data-anser-image-unavailable",
+          image.complete && image.naturalWidth === 0,
+        );
+      }
+    }
     const current = new Set(
       [...doc.images].filter(
         (image) =>
           (image.getAttribute("src") || image.getAttribute("srcset")) &&
+          !isUnresolvableInlineCid(image) &&
           contentImage(image, styles),
       ),
     );
     for (const [image, entry] of images) {
       if (!current.has(image) || entry.source !== source(image)) {
         clearTimeout(entry.timer);
+        clearTimeout(entry.retryTimer);
         image.removeAttribute("data-anser-image-unavailable");
         images.delete(image);
       }
@@ -148,8 +264,46 @@ export function watchMailImages(
     for (const image of current) {
       let entry = images.get(image);
       if (!entry) {
-        entry = { source: source(image), expired: false };
+        entry = {
+          source: source(image),
+          expired: false,
+          autoAttempts: 0,
+          retrying: false,
+        };
         images.set(image, entry);
+      }
+      const failedNow = image.complete && image.naturalWidth === 0;
+      const canAutoRetry =
+        maxAutoRetries > 0 &&
+        entry.autoAttempts < maxAutoRetries &&
+        isRetryableNetworkImage(image);
+      if (failedNow && canAutoRetry) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+        image.removeAttribute("data-anser-image-unavailable");
+        if (!entry.retrying) {
+          const delay =
+            autoRetryDelays[
+              Math.min(entry.autoAttempts, autoRetryDelays.length - 1)
+            ];
+          entry.autoAttempts += 1;
+          entry.retrying = true;
+          entry.expired = false;
+          const targetEntry = entry;
+          targetEntry.retryTimer = setTimeout(() => {
+            targetEntry.retryTimer = undefined;
+            targetEntry.retrying = false;
+            if (disposed || images.get(image) !== targetEntry) return;
+            reloadImageElement(image);
+            refresh();
+          }, delay);
+        }
+        status.waiting++;
+        continue;
+      }
+      if (entry.retrying) {
+        status.waiting++;
+        continue;
       }
       const unavailable = image.complete
         ? image.naturalWidth === 0
@@ -164,6 +318,10 @@ export function watchMailImages(
             entry.reported = "failed";
             report(image, "failed");
           }
+        } else {
+          clearTimeout(entry.retryTimer);
+          entry.retryTimer = undefined;
+          entry.retrying = false;
         }
       } else if (entry.expired) {
         status.timedOut++;
@@ -205,15 +363,9 @@ export function watchMailImages(
       if (!entry.expired && !(image.complete && image.naturalWidth === 0))
         continue;
       clearTimeout(entry.timer);
+      clearTimeout(entry.retryTimer);
       images.delete(image);
-      const src = image.getAttribute("src"),
-        srcset = image.getAttribute("srcset");
-      // Reuse the exact sanitized sources, including data/CID replacements.
-      // Never append cache-busting parameters or reload successful images.
-      image.removeAttribute("srcset");
-      image.removeAttribute("src");
-      if (src !== null) image.setAttribute("src", src);
-      if (srcset !== null) image.setAttribute("srcset", srcset);
+      reloadImageElement(image);
     }
     refresh();
   }
@@ -230,6 +382,7 @@ export function watchMailImages(
       clearInterval(poll);
       for (const [image, entry] of images) {
         clearTimeout(entry.timer);
+        clearTimeout(entry.retryTimer);
         image.removeAttribute("data-anser-image-unavailable");
       }
       images.clear();
