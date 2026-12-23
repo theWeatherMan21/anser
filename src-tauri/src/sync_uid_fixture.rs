@@ -82,9 +82,22 @@ fn internal_date(uid: u32) -> String {
 }
 
 fn parse_set(set: &str) -> Vec<u32> {
-    set.split(',')
-        .filter_map(|part| part.trim().parse::<u32>().ok())
-        .collect()
+    let mut out = Vec::new();
+    for part in set.split(',') {
+        let trimmed = part.trim();
+        if let Some((a, b)) = trimmed.split_once(':') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if start <= end {
+                    out.extend(start..=end);
+                } else {
+                    out.extend((end..=start).rev());
+                }
+            }
+        } else if let Ok(v) = trimmed.parse::<u32>() {
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Minimal IMAP4rev1 subset used by the receive path. It answers by command
@@ -239,16 +252,23 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
             };
             let items_upper = items.to_uppercase();
             if items_upper.contains("BODY.PEEK[]") || items_upper.contains("BODY[]") {
-                let uid = parse_set(set).first().copied().unwrap_or(0);
-                if folder.reject_fetch == Some(uid) {
-                    out.extend_from_slice(
-                        format!("{tag} NO Fixture fetch rejected\r\n").as_bytes(),
-                    );
-                } else {
+                let req_uids = parse_set(set);
+                let mut rejected = false;
+                let mut seq = 0usize;
+                for uid in req_uids {
+                    if folder.reject_fetch == Some(uid) {
+                        out.clear();
+                        out.extend_from_slice(
+                            format!("{tag} NO Fixture fetch rejected\r\n").as_bytes(),
+                        );
+                        rejected = true;
+                        break;
+                    }
                     let raw = raw_for(&folder.name, uid);
+                    seq += 1;
                     out.extend_from_slice(
                         format!(
-                            "* 1 FETCH (UID {uid} FLAGS () INTERNALDATE \"{}\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            "* {seq} FETCH (UID {uid} FLAGS () INTERNALDATE \"{}\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
                             internal_date(uid),
                             raw.len(),
                             raw.len()
@@ -258,8 +278,6 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
                     out.extend_from_slice(&raw);
                     out.extend_from_slice(b")\r\n");
                     if folder.drop_after_body == Some(uid) {
-                        // 断连故障默认一次性：触发后清除标记，重连会话不再断，
-                        // 同轮有限重连才能走到收敛（persist_fault=true 除外）。
                         if !folder.persist_fault {
                             if let Ok(mut guard) = folders.lock() {
                                 if let Some(f) =
@@ -269,16 +287,12 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
                                 }
                             }
                         }
-                        // Cut BEFORE the tagged OK: the BODY octets were sent,
-                        // but the client never sees the completion for this
-                        // UID, and later UIDs are never transmitted. This is
-                        // the real mid-fetch "Connection Lost" shape: the
-                        // server does NOT say BYE — a polite BYE would make
-                        // the imap crate classify the teardown differently.
                         let _ = peer.get_mut().write_all(&out);
                         std::thread::sleep(Duration::from_millis(100));
                         return;
                     }
+                }
+                if !rejected {
                     out.extend_from_slice(format!("{tag} OK Body\r\n").as_bytes());
                 }
             } else if items_upper.contains("BODY.PEEK[HEADER") {
@@ -1503,5 +1517,99 @@ fn topbar_full_folder_sync_recovers_non_inbox_and_handles_cancel_and_incomplete(
     assert!(
         local_uids(&store, &acc_b, "Archive", 9).contains(&202),
         "此前已收来源必须保留"
+    );
+}
+
+#[test]
+fn sync_batch_and_zero_write_fast_path_perf_verify() {
+    // 1) UID 区间压缩：单封保持原样，180,000 连续 UID 压缩为 36 条短命令。
+    assert_eq!(crate::network::format_uid_ranges(&[12]), "12");
+    assert_eq!(crate::network::format_uid_ranges(&[10, 12]), "10,12");
+    assert_eq!(
+        crate::network::format_uid_ranges(&[15, 13, 14, 10, 11]),
+        "10:11,13:15"
+    );
+    let big_uids: Vec<u32> = (1..=180_000).collect();
+    let chunks = crate::network::pack_uid_chunks(&big_uids, 10_000, 1500);
+    assert_eq!(chunks.len(), 18, "180k UID 应压为 18 批而非 360 批");
+    assert_eq!(chunks[0].0, "1:10000");
+    assert_eq!(chunks[17].0, "170001:180000");
+
+    // 2) 50 封完整正文批量收取：最多 4 次 BODY.PEEK[] 往返（原实现需 50 次），零漏零多。
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().into()).unwrap();
+    let mut acc = crate::tests::account();
+    acc.save_locally = true;
+    store.save_account(&acc).unwrap();
+    let uids: Vec<u32> = (1..=50).collect();
+    let folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 77, &uids)]));
+
+    let t_first = std::time::Instant::now();
+    let (res1, cmds1) = sync_account(&store, &acc, &folders, &|| {}, None);
+    let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res1.unwrap(), 50);
+    assert_read_only(&cmds1, "batch-full-first");
+    let body_fetches = cmds1
+        .iter()
+        .filter(|c| c.contains("UID FETCH") && c.contains("BODY.PEEK[]"))
+        .count();
+    assert!(
+        body_fetches <= 4,
+        "50 封完整正文应走批量 FETCH（≤4 次往返），实测 {body_fetches} 次：{cmds1:?}"
+    );
+    let got1 = local_uids(&store, &acc, "INBOX", 77);
+    assert_eq!(got1.len(), 50);
+
+    // 3) 重复同步（0 新增、0 标记变更）：FLAGS 回读压成 1 条 `1:50` 命令，零写事务快速完成。
+    let t_repeat = std::time::Instant::now();
+    let (res2, cmds2) = sync_account(&store, &acc, &folders, &|| {}, None);
+    let repeat_ms = t_repeat.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res2.unwrap(), 0);
+    assert_read_only(&cmds2, "batch-full-repeat");
+    let flag_cmds: Vec<&String> = cmds2
+        .iter()
+        .filter(|c| c.contains("(UID FLAGS)"))
+        .collect();
+    assert_eq!(
+        flag_cmds.len(),
+        1,
+        "50 封旧邮件 FLAGS 回读应压缩为 1 条区间命令：{flag_cmds:?}"
+    );
+    assert!(
+        flag_cmds[0].contains("1:50"),
+        "FLAGS 命令应包含压缩区间 1:50：{flag_cmds:?}"
+    );
+
+    // 4) DB 零写快路径基准与语义校验：reconcile_folder / merge_remote_flags / unknown_dates / cached_flag_uids
+    let remote_ids: Vec<String> = (1..=50).map(|u| format!("77:{u}")).collect();
+    let same_flags: Vec<(String, bool, bool)> =
+        remote_ids.iter().map(|r| (r.clone(), false, false)).collect();
+    let t_flags_noop = std::time::Instant::now();
+    assert_eq!(
+        store.merge_remote_flags(&acc, "INBOX", &same_flags).unwrap(),
+        0
+    );
+    let flags_noop_ms = t_flags_noop.elapsed().as_secs_f64() * 1000.0;
+
+    let mut changed_flags = same_flags;
+    changed_flags[0].1 = true;
+    changed_flags[1].2 = true;
+    changed_flags[2].1 = true;
+    changed_flags[2].2 = true;
+    assert_eq!(
+        store
+            .merge_remote_flags(&acc, "INBOX", &changed_flags)
+            .unwrap(),
+        3,
+        "仅变更的 3 封必须精确落库"
+    );
+    let t_reconcile_noop = std::time::Instant::now();
+    store.reconcile_folder(&acc.id, "INBOX", &remote_ids).unwrap();
+    let reconcile_noop_ms = t_reconcile_noop.elapsed().as_secs_f64() * 1000.0;
+    assert!(store.unknown_dates(&acc.id, "INBOX").unwrap().is_empty());
+    assert_eq!(store.cached_flag_uids(&acc, "INBOX", 77).unwrap().len(), 50);
+
+    eprintln!(
+        "[sync-perf] 50-full-batch={first_ms:.2}ms (body_rtts={body_fetches}) repeat-noop={repeat_ms:.2}ms flags_noop={flags_noop_ms:.2}ms reconcile_noop={reconcile_noop_ms:.2}ms"
     );
 }

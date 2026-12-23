@@ -309,17 +309,23 @@ impl Store {
         if self.folder_isolated_reason(&account.id, folder)?.is_some() {
             return Ok(Default::default());
         }
+        let should_save = self.should_save_folder(account, folder)?;
         let db = self.db()?;
-        let mut stmt = db.prepare("SELECT s.remote_id FROM sources s JOIN message_listing m ON m.id=s.mail_id AND m.account_id=s.account_id WHERE s.account_id=?1 AND s.folder=?2 AND (?3=0 OR json_extract(m.data,'$.savedLocally')=1)").map_err(err)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    account.id,
-                    folder,
-                    self.should_save_folder(account, folder)?
-                ],
-                |r| r.get::<_, String>(0),
+        // 快路径：仅头部同步夹直接走 sources 覆盖主键，免去 18 万行 JOIN message_listing
+        // 与逐行 json_extract；完整保存夹改用 search_documents 原生整型列 saved_locally。
+        let mut stmt = if should_save {
+            db.prepare(
+                "SELECT s.remote_id FROM sources s \
+                 JOIN search_documents d ON d.mail_id=s.mail_id AND d.account_id=s.account_id \
+                 WHERE s.account_id=?1 AND s.folder=?2 AND d.saved_locally=1",
             )
+            .map_err(err)?
+        } else {
+            db.prepare("SELECT remote_id FROM sources WHERE account_id=?1 AND folder=?2")
+                .map_err(err)?
+        };
+        let rows = stmt
+            .query_map(params![account.id, folder], |r| r.get::<_, String>(0))
             .map_err(err)?;
         let mut uids = std::collections::HashSet::new();
         for row in rows {
@@ -342,7 +348,50 @@ impl Store {
         folder: &str,
         flags: &[(String, bool, bool)],
     ) -> Result<usize> {
+        if flags.is_empty() {
+            return Ok(0);
+        }
         let mut db = self.db()?;
+        // 写前无锁差异比对：37 万封旧邮件里 99.99% 标记未变，先按原生列
+        // search_documents(is_read, starred) 读出当前夹状态过滤，无变化直接零写事务返回，
+        // 彻底消除每次同步对 37 万行跑复杂 CTE UPDATE 导致的写锁长停顿。
+        let diff: Vec<&(String, bool, bool)> = {
+            let mut local = std::collections::HashMap::<String, (bool, bool)>::new();
+            let mut q = db
+                .prepare(
+                    "SELECT s.remote_id, d.is_read, d.starred FROM sources s \
+                     JOIN search_documents d ON d.mail_id=s.mail_id AND d.account_id=s.account_id \
+                     WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1",
+                )
+                .map_err(err)?;
+            let rows = q
+                .query_map(params![account.id, folder], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (remote_id, is_read, starred) = row.map_err(err)?;
+                local.insert(remote_id, (is_read, starred));
+            }
+            let mut touched = std::collections::HashSet::<&str>::new();
+            let mut out = Vec::new();
+            for entry in flags {
+                if touched.contains(entry.0.as_str())
+                    || local.get(entry.0.as_str()) != Some(&(entry.1, entry.2))
+                {
+                    touched.insert(entry.0.as_str());
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        if diff.is_empty() {
+            return Ok(0);
+        }
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
@@ -372,7 +421,7 @@ impl Store {
                 FROM trusted_sources target JOIN messages m ON m.id=target.mail_id AND m.account_id=target.account_id WHERE target.account_id=?1 AND target.folder=?2 AND target.remote_id=?3 AND target.active=1
                 AND ?2=(SELECT s.folder FROM trusted_sources s JOIN message_listing origin ON origin.id=s.mail_id WHERE s.account_id=?1 AND s.mail_id=m.id AND s.active=1 ORDER BY s.folder='INBOX' COLLATE NOCASE DESC,s.folder=json_extract(origin.data,'$.sourceFolder') DESC,s.folder COLLATE NOCASE,s.folder LIMIT 1))
                 UPDATE messages SET data=(SELECT next_data FROM observed WHERE observed.id=messages.id) WHERE id IN (SELECT observed.id FROM observed JOIN messages original ON original.id=observed.id WHERE observed.next_data!=original.data)").map_err(err)?;
-        for (remote, read, star) in flags {
+        for (remote, read, star) in diff {
             // Pending, running and rejected writes protect each flag separately.
             // Completed writes don't suppress later changes from other clients.
             // Only an intention for this exact current account/source applies.
@@ -393,13 +442,63 @@ impl Store {
     }
     pub fn unknown_dates(&self, account: &str, folder: &str) -> Result<Vec<String>> {
         let db = self.db()?;
-        let mut q=db.prepare("SELECT s.remote_id FROM sources s JOIN message_listing m ON m.id=s.mail_id WHERE s.account_id=?1 AND s.folder=?2 AND s.active=1 AND json_extract(m.data,'$.date')=''").map_err(err)?;
+        // 走 search_account_time(account_id, instant DESC, mail_id) 索引直接定位 instant IS NULL，
+        // 避免对 18 万行 message_listing 逐行 json_extract(data,'$.date')。
+        let mut q = db
+            .prepare(
+                "SELECT s.remote_id FROM search_documents d \
+                 JOIN sources s ON s.mail_id=d.mail_id AND s.account_id=d.account_id \
+                 JOIN message_listing m ON m.id=d.mail_id \
+                 WHERE d.account_id=?1 AND d.instant IS NULL \
+                 AND s.folder=?2 AND s.active=1 AND json_extract(m.data,'$.date')=''",
+            )
+            .map_err(err)?;
         let rows = q
             .query_map(params![account, folder], |r| r.get(0))
             .map_err(err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(err);
         rows
+    }
+    pub fn set_server_dates_batch(
+        &self,
+        account: &str,
+        folder: &str,
+        dates: &[(String, String)],
+    ) -> Result<()> {
+        if dates.is_empty() {
+            return Ok(());
+        }
+        let parsed: Vec<(&str, String)> = dates
+            .iter()
+            .filter_map(|(remote, raw_date)| {
+                let norm = archive::parse_date(raw_date).or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(raw_date)
+                        .ok()
+                        .map(|d| d.to_rfc3339())
+                })?;
+                Some((remote.as_str(), norm))
+            })
+            .collect();
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut stmt = tx
+            .prepare(
+                "UPDATE messages SET data=json_set(data,'$.serverDate',?4,'$.date',CASE WHEN json_extract(data,'$.date')='' THEN ?4 ELSE json_extract(data,'$.date') END) \
+                 WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+            )
+            .map_err(err)?;
+        for (remote, date) in parsed {
+            stmt.execute(params![account, folder, remote, date])
+                .map_err(err)?;
+        }
+        drop(stmt);
+        tx.commit().map_err(err)
     }
     pub fn set_server_date(
         &self,

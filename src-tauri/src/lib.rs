@@ -1525,6 +1525,8 @@ where
         };
         rounds += 1;
         errors.clear();
+        // 每轮开始前清零 backlog 标记；本轮任一账号任一文件夹因预算/让出未扫完会写回 "1"。
+        let _ = store.set_setting("sync-backlog", "0");
         let mut round_added = 0u32;
         for account in accounts {
             if network::sync_cancelled() {
@@ -1548,7 +1550,9 @@ where
             .ok()
             .flatten()
             .is_some_and(|v| v == "1");
-        if round_added == 0 && (!has_backlog || !errors.is_empty()) {
+        // 本轮无积压（所有文件夹已完整收完）立即收口，不再白白重扫整库第二轮；
+        // 有积压且无报错才接着下一轮续收。
+        if !has_backlog || (round_added == 0 && !errors.is_empty()) {
             break;
         }
     }
@@ -1603,9 +1607,13 @@ fn sync_all_with_options(
             (saved, error)
         })
     };
-    // 收完一次性写回并截断 WAL：唯一一次大的随机写，放在用户不等的时刻。
-    if let Err(e) = store.checkpoint_wal() {
-        let _ = store.log(&format!("收完写回 WAL 失败：{e}"));
+    // 只有本轮真正有新入库时才做全量 TRUNCATE checkpoint；零新增轮次仅在 WAL > 16MB 时轻摊。
+    if outcome.added > 0 {
+        if let Err(e) = store.checkpoint_wal() {
+            let _ = store.log(&format!("收完写回 WAL 失败：{e}"));
+        }
+    } else {
+        store.maybe_checkpoint_wal(16);
     }
     // 收完主动把对话图建一次：同步期间为了让列表/搜索不被 27 万行的
     // UPDATE 拖住，一直跳过了重建。等用户下一次点列表才建的话，他第一个
@@ -3237,10 +3245,9 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             });
             std::thread::spawn(move || {
-                // 首屏优先：窗口刚出现 6 毫秒就开同步，会把首屏查询和磁盘
-                // 一起堵死（实测冷启动 13 秒，其中 query 5.3 秒）。先静默
-                // 25 秒让界面把列表画出来，用户看到内容以后再开始收信。
-                std::thread::sleep(std::time::Duration::from_secs(25));
+                // 首屏优先：给首屏渲染留出 3 秒窗口（连接池+快路径后冷启动已压到 1 秒内），
+                // 避免以前 25 秒空等让用户感觉打开 App 迟迟不开始收信。
+                std::thread::sleep(std::time::Duration::from_secs(3));
                 let mut schedule = productivity::SyncSchedule::default();
                 loop {
                     let now = chrono::Utc::now().timestamp();

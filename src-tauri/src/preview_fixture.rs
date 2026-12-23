@@ -72,9 +72,22 @@ fn text_mail(uid: u32, content_type: &str, body: &[u8]) -> FixtureMail {
 }
 
 fn parse_set(set: &str) -> Vec<u32> {
-    set.split(',')
-        .filter_map(|part| part.trim().parse::<u32>().ok())
-        .collect()
+    let mut out = Vec::new();
+    for part in set.split(',') {
+        let trimmed = part.trim();
+        if let Some((a, b)) = trimmed.split_once(':') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if start <= end {
+                    out.extend(start..=end);
+                } else {
+                    out.extend((end..=start).rev());
+                }
+            }
+        } else if let Ok(v) = trimmed.parse::<u32>() {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn requested_fields(items: &str) -> Vec<String> {

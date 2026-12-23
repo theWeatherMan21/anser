@@ -163,6 +163,37 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn has_sync_failures(&self, account_id: &str, folder: &str) -> Result<bool> {
+        self.db()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_failures WHERE account_id=?1 AND folder=?2)",
+                params![account_id, folder],
+                |r| r.get(0),
+            )
+            .map_err(err)
+    }
+
+    pub(crate) fn clear_sync_failures_in(
+        tx: &rusqlite::Connection,
+        account_id: &str,
+        folder: &str,
+        remote_ids: &[String],
+    ) -> Result<()> {
+        if remote_ids.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx
+            .prepare(
+                "DELETE FROM sync_failures WHERE account_id=?1 AND folder=?2 AND remote_id=?3",
+            )
+            .map_err(err)?;
+        for remote_id in remote_ids {
+            stmt.execute(params![account_id, folder, remote_id])
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_sync_failure(
         &self,
         account_id: &str,

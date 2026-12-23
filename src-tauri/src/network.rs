@@ -736,6 +736,13 @@ pub(crate) fn examine_verified<T: std::io::Read + Write>(
     session: &mut imap::Session<T>,
     folder: &str,
 ) -> Result<imap::types::Mailbox> {
+    examine_verified_with_modseq(session, folder).map(|(mailbox, _)| mailbox)
+}
+
+pub(crate) fn examine_verified_with_modseq<T: std::io::Read + Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+) -> Result<(imap::types::Mailbox, Option<u64>)> {
     use imap_proto::{MailboxDatum, Response, ResponseCode};
     if folder.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err("文件夹名称无效".into());
@@ -748,6 +755,7 @@ pub(crate) fn examine_verified<T: std::io::Read + Write>(
     crate::imap_trace::record_unknown(session.trace_id());
     let mut remaining = response.as_slice();
     let mut mailbox = imap::types::Mailbox::default();
+    let mut highest_modseq: Option<u64> = None;
     let mut exists = false;
     while !remaining.is_empty() {
         let (rest, parsed) = imap_proto::parse_response(remaining)
@@ -771,6 +779,7 @@ pub(crate) fn examine_verified<T: std::io::Read + Write>(
                 ResponseCode::UidValidity(v) => mailbox.uid_validity = Some(v),
                 ResponseCode::UidNext(v) => mailbox.uid_next = Some(v),
                 ResponseCode::Unseen(v) => mailbox.unseen = Some(v),
+                ResponseCode::HighestModSeq(v) if v > 0 => highest_modseq = Some(v),
                 ResponseCode::PermanentFlags(flags) => mailbox.permanent_flags.extend(
                     flags
                         .into_iter()
@@ -785,7 +794,7 @@ pub(crate) fn examine_verified<T: std::io::Read + Write>(
     if !exists {
         return Err(MISSING_SELECTION.into());
     }
-    Ok(mailbox)
+    Ok((mailbox, highest_modseq))
 }
 
 fn mailbox_uid_validity<T: std::io::Read + Write>(
@@ -981,6 +990,189 @@ fn response_outline(data: &[u8]) -> String {
         }
     }
     out
+}
+
+struct ParsedFullFetch<'a> {
+    raw: &'a [u8],
+    size: Option<u32>,
+    read: bool,
+    star: bool,
+    has_flags: bool,
+    server_date: Option<String>,
+}
+
+/// 单遍解析批量 `UID FETCH ... (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])` 响应。
+fn parse_full_fetch_multi(response: &[u8]) -> Result<std::collections::HashMap<u32, ParsedFullFetch<'_>>> {
+    use imap_proto::{AttributeValue, Response};
+    let mut remaining = response;
+    let mut out = std::collections::HashMap::new();
+    while !remaining.is_empty() {
+        let (rest, parsed) = imap_proto::parse_response(remaining)
+            .map_err(|_| "服务器邮件响应无效或未完整传输".to_string())?;
+        remaining = rest;
+        if let Response::Fetch(_, attributes) = parsed {
+            let mut uid = None;
+            let mut body = None;
+            let mut size = None;
+            let mut read = false;
+            let mut star = false;
+            let mut has_flags = false;
+            let mut server_date = None;
+            for attribute in attributes {
+                match attribute {
+                    AttributeValue::Uid(v) if v > 0 => uid = Some(v),
+                    AttributeValue::BodySection {
+                        section: None,
+                        index: Some(_),
+                        ..
+                    } => {
+                        return Err("服务器仅返回了部分邮件，未标记为完整保存".into());
+                    }
+                    AttributeValue::BodySection {
+                        section: None,
+                        index: None,
+                        data: Some(raw),
+                    }
+                    | AttributeValue::Rfc822(Some(raw)) => body = Some(raw),
+                    AttributeValue::Rfc822Size(v) => size = Some(v),
+                    AttributeValue::Flags(flags) => {
+                        has_flags = true;
+                        read = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+                        star = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"));
+                    }
+                    AttributeValue::InternalDate(date) => {
+                        if let Ok(dt) =
+                            chrono::DateTime::parse_from_str(date, "%d-%b-%Y %H:%M:%S %z")
+                        {
+                            server_date = Some(dt.to_rfc3339());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(uid), Some(raw)) = (uid, body) {
+                out.insert(
+                    uid,
+                    ParsedFullFetch {
+                        raw,
+                        size,
+                        read,
+                        star,
+                        has_flags,
+                        server_date,
+                    },
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 将 UID 列表压缩为 RFC 3501 区间格式（如 `1:500,502:1000`），避免把数千个
+/// 逗号分隔 UID 塞进命令行触发长度上限，单个 UID 仍输出原样（如 `12`）。
+pub(crate) fn format_uid_ranges(uids: &[u32]) -> String {
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = String::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &uid in &sorted[1..] {
+        if uid == prev.saturating_add(1) {
+            prev = uid;
+        } else {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            if start == prev {
+                out.push_str(&start.to_string());
+            } else {
+                out.push_str(&format!("{start}:{prev}"));
+            }
+            start = uid;
+            prev = uid;
+        }
+    }
+    if !out.is_empty() {
+        out.push(',');
+    }
+    if start == prev {
+        out.push_str(&start.to_string());
+    } else {
+        out.push_str(&format!("{start}:{prev}"));
+    }
+    out
+}
+
+/// 按「单批 UID 上限 + 命令字节上限」打包压缩区间批次，供 FLAGS / INTERNALDATE 回读使用。
+pub(crate) fn pack_uid_chunks(
+    uids: &[u32],
+    max_uids: usize,
+    max_bytes: usize,
+) -> Vec<(String, std::collections::HashSet<u32>)> {
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &uid in &sorted[1..] {
+        if uid == prev.saturating_add(1) {
+            prev = uid;
+        } else {
+            runs.push((start, prev));
+            start = uid;
+            prev = uid;
+        }
+    }
+    runs.push((start, prev));
+
+    let mut chunks = Vec::new();
+    let mut cur_cmd = String::new();
+    let mut cur_set = std::collections::HashSet::new();
+    for (mut r_start, r_end) in runs {
+        while r_start <= r_end {
+            let remaining_cap = max_uids.saturating_sub(cur_set.len());
+            if remaining_cap == 0 {
+                chunks.push((std::mem::take(&mut cur_cmd), std::mem::take(&mut cur_set)));
+                continue;
+            }
+            let take_end = r_start
+                .saturating_add((remaining_cap - 1) as u32)
+                .min(r_end);
+            let token = if r_start == take_end {
+                r_start.to_string()
+            } else {
+                format!("{r_start}:{take_end}")
+            };
+            let extra = if cur_cmd.is_empty() { 0 } else { 1 } + token.len();
+            if !cur_cmd.is_empty() && cur_cmd.len() + extra > max_bytes {
+                chunks.push((std::mem::take(&mut cur_cmd), std::mem::take(&mut cur_set)));
+                continue;
+            }
+            if !cur_cmd.is_empty() {
+                cur_cmd.push(',');
+            }
+            cur_cmd.push_str(&token);
+            for u in r_start..=take_end {
+                cur_set.insert(u);
+            }
+            if take_end == u32::MAX {
+                break;
+            }
+            r_start = take_end + 1;
+        }
+    }
+    if !cur_set.is_empty() {
+        chunks.push((cur_cmd, cur_set));
+    }
+    chunks
 }
 
 fn parse_full_fetch(response: &[u8], uid: u32) -> Result<(&[u8], Option<u32>, bool)> {
@@ -1263,7 +1455,49 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
         let mut evidence = crate::folder_health::SelectionEvidence::default();
         let mut active_uid: Option<(u32, String)> = None;
         let mut sync_folder = || -> Result<()> {
-            let mailbox = examine_verified(session, &folder)?;
+            let (mailbox, highest_modseq) = examine_verified_with_modseq(session, &folder)?;
+            let modseq_key = format!("folder-modseq:{}:{}", a.id, folder);
+            let folder_saves_now = store.should_save_folder(&store.account(&a.id)?, &folder)?;
+            let has_sync_failures_now = store.has_sync_failures(&a.id, &folder).unwrap_or(true);
+            // RFC 4551/7162 CONDSTORE 无变更快跳：服务器被动返回有效 HIGHESTMODSEQ 且
+            // (uidvalidity, exists, uidnext, highestmodseq, 保存策略) 与上次完整收齐完全一致、
+            // 且无隔离/无挂起失败时，1 次 EXAMINE RTT（~30–50ms）即确认本夹无新增无删除无标记变化。
+            let current_modseq_sig = match (
+                mailbox.uid_validity.filter(|&v| v > 0),
+                mailbox.uid_next.filter(|&v| v > 0),
+                highest_modseq.filter(|&v| v > 0),
+            ) {
+                (Some(v), Some(next), Some(ms)) => {
+                    Some(format!("{v}:{}:{next}:{ms}:{}", mailbox.exists, u8::from(folder_saves_now)))
+                }
+                _ => None,
+            };
+            if let Some(ref sig) = current_modseq_sig {
+                if !has_sync_failures_now
+                    && store.folder_isolated_reason(&a.id, &folder)?.is_none()
+                    && store.setting(&modseq_key).ok().flatten().as_deref() == Some(sig.as_str())
+                    && store.count_folder_mail(&a.id, &folder).unwrap_or(u32::MAX) == mailbox.exists
+                {
+                    if only.is_none() {
+                        begin_folder_progress(
+                            &crate::remote::display_name(&folder),
+                            folder_index,
+                            folder_count,
+                        );
+                        set_folder_totals(mailbox.exists, mailbox.exists);
+                    }
+                    server_mail_total = server_mail_total.saturating_add(mailbox.exists);
+                    let _ = store.set_setting(
+                        &format!("server-total:{}:{}", a.id, folder),
+                        &mailbox.exists.to_string(),
+                    );
+                    let _ = store.clear_setting(&format!("server-total:{}", folder));
+                    if only.is_none() && server_mail_total > 0 {
+                        let _ = store.set_setting("server-mail-total", &server_mail_total.to_string());
+                    }
+                    return Ok(());
+                }
+            }
             stage = "查询邮件 UID".into();
             let mut ids = session
                 .uid_search("ALL")
@@ -1352,17 +1586,32 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                 Some(v) => store.folder_uids(&a.id, &folder, v)?,
                 None => std::collections::HashSet::new(),
             };
-            // 进度条两个数在这里定格：都是「当前这个文件夹」的服务器数与本地数。
-            set_folder_totals(ids.len() as u32, local_uids.len() as u32);
+            // Only the whole-mailbox sweep drives the sidebar bar. The inbox
+            // has its own fast loop; letting it write here made the numbers
+            // jump between rounds every few seconds.
+            if only.is_none() {
+                // 先初始化当前文件夹进度，再写入本夹 server_total/local_total，避免首夹
+                // SYNC_PROGRESS 仍为 None 时丢掉初始计数。
+                begin_folder_progress(
+                    &crate::remote::display_name(&folder),
+                    folder_index,
+                    folder_count,
+                );
+                set_folder_totals(ids.len() as u32, local_uids.len() as u32);
+            }
+            let missing_estimate = if validity.is_some() {
+                ids.iter().filter(|uid| !local_uids.contains(uid)).count()
+            } else {
+                ids.len()
+            };
             if !local_uids.is_empty() {
-                let missing_now = ids.iter().filter(|uid| !local_uids.contains(uid)).count();
                 let _ = store.log(&format!(
                     "{} 文件夹「{}」目录 {} 个 UID，本地已有 {}，待收 {} 封",
                     a.email,
                     folder,
                     ids.len(),
                     local_uids.len(),
-                    missing_now
+                    missing_estimate
                 ));
             }
             let folder_started = std::time::Instant::now();
@@ -1383,23 +1632,14 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                 // mailbox number minutes after startup, not 50 minutes later.
                 let _ = store.set_setting("server-mail-total", &server_mail_total.to_string());
             }
-            // Only the whole-mailbox sweep drives the sidebar bar. The inbox
-            // has its own fast loop; letting it write here made the numbers
-            // jump between rounds every few seconds.
-            if only.is_none() {
-                // 侧栏显示的是 displayName（「Jevon 组」），进度条也得跟着用它，
-                // 否则/同一个文件夹在两处出现两种名字，其中一种是 &fsQ- 原文。
-                begin_folder_progress(
-                    &crate::remote::display_name(&folder),
-                    folder_index,
-                    folder_count,
-                );
-            }
             let mut partial = false;
-            // Header-only folders (the 24-万-message archives) are downloaded in
-            // batches; full-save folders keep the verified single-message path.
             let folder_saves_bodies = store.should_save_folder(&store.account(&a.id)?, &folder)?;
+            let has_sync_failures = store.has_sync_failures(&a.id, &folder).unwrap_or(true);
+            let use_full_batch = folder_saves_bodies
+                && validity.is_some()
+                && missing_estimate >= FULL_BATCH_MIN_TRIGGER;
             let mut header_batch: Vec<HeaderBatchItem> = Vec::new();
+            let mut full_batch: Vec<FullBatchItem> = Vec::new();
             let mut preview_backfill = 0usize;
             // A batch fetch must register the same preemption as a single-message
             // download: an INBOX notification has to be able to cut it short
@@ -1419,6 +1659,7 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                             &folder,
                             validity,
                             &header_batch,
+                            has_sync_failures,
                             count,
                             updated,
                             &mut remote_ids,
@@ -1426,15 +1667,9 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                         );
                         drop(registration);
                         header_batch.clear();
-                        // 每批写完后看 WAL 体积：涨到 100MB 就摊一次
-                        // PASSIVE checkpoint，别攒成几百 MB 一次性还账。
-                        // 阈值从 100MB 提到 512MB：checkpoint 即便 PASSIVE 也会
-                        // 短暂持写锁，而列表查询正卡在这上面（同一查询命令行
-                        // 95ms、App 里 2600ms）。摊平次数减到 1/5，峰值也就少 5 倍。
+                        // 每批写完后看 WAL 体积：涨到 512MB 就摊一次 PASSIVE checkpoint。
                         store.maybe_checkpoint_wal(512);
                         match result {
-                            // 爹地要全速收完：不做批间限流。收完之后如果还卡，
-                            // 那是别的路径的问题，不该拿收件速度去换。
                             Ok(()) => {}
                             Err(_) if control.is_some_and(|control| control.stopped()) => {
                                 if account_stopped(store, a) {
@@ -1451,13 +1686,186 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     }
                 }};
             }
+            macro_rules! fetch_single_uid_full {
+                ($uid:expr, $stable_remote:expr, $failure_key:expr) => {{
+                    let uid = $uid;
+                    let stable_remote = $stable_remote;
+                    let failure_key = $failure_key;
+                    active_uid = Some((uid, failure_key.clone()));
+                    stage = format!("下载 UID {uid} 的完整邮件");
+                    let (fetched, full, latest) = loop {
+                        let current = store.account(&a.id)?;
+                        let full = store.should_save_folder(&current, &folder)?;
+                        stage = format!(
+                            "下载 UID {uid} 的{}",
+                            if full {
+                                "完整邮件"
+                            } else {
+                                "邮件头与结构"
+                            }
+                        );
+                        let registration = control
+                            .map(|control| {
+                                folder_gate.interruptible_download(observed_activity, control)
+                            })
+                            .transpose()?;
+                        let interrupted = || control.is_some_and(|control| control.stopped());
+                        let fetch_cmd = if full {
+                            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
+                        } else {
+                            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")
+                        };
+                        crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
+                        let fetched = if interrupted() {
+                            None
+                        } else {
+                            Some(session.run_command_and_read_response(fetch_cmd))
+                        };
+                        drop(registration);
+                        if interrupted() {
+                            if account_stopped(store, a) {
+                                return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                            }
+                            store.log(&format!("{} 新实时通知已到达，中断当前只读下载并关闭连接；未完整原件不保存，旧来源与存档保留，剩余邮件下轮继续",a.email))?;
+                            return Ok(());
+                        }
+                        let fetched = fetched.ok_or("只读下载已取消")?.map_err(|e| match e {
+                            imap::error::Error::Parse(imap::error::ParseError::Invalid(data)) => {
+                                let outline = response_outline(&data);
+                                let _ = store.log(&format!("文件夹「{folder}」UID {uid} 协议诊断（正文与地址已隐藏）：{outline}"));
+                                "服务器邮件响应格式不兼容，已保留诊断信息".into()
+                            }
+                            imap::error::Error::Parse(_) => "服务器邮件响应无效或未完整传输".into(),
+                            other => err(other),
+                        })?;
+                        let mut latest = store.account(&a.id)?;
+                        if !latest.enabled || !latest.same_connection(a) {
+                            return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                        }
+                        if store.should_save_folder(&latest, &folder)? && !full {
+                            continue;
+                        }
+                        latest.save_locally = full;
+                        break (fetched, full, latest);
+                    };
+                    let (raw, size, read) = if full {
+                        parse_full_fetch(&fetched, uid)?
+                    } else {
+                        parse_header_fetch(&fetched, uid)?
+                    };
+                    if let Some(size) = size.filter(|_| full) {
+                        if raw.len() != size as usize {
+                            store.log(&format!("文件夹「{folder}」UID {uid}：RFC822.SIZE 为 {size}，完整响应为 {} 字节；按完整响应保存", raw.len()))?;
+                        }
+                    }
+                    let remote = stable_remote
+                        .unwrap_or_else(|| format!("content:{uid}:{}", archive::digest(raw)));
+                    let flags = remote_flags(&fetched)?
+                        .into_iter()
+                        .find(|(v, _, _)| *v == uid);
+                    let star = flags.is_some_and(|(_, _, star)| star);
+                    let read = flags.map_or(read, |(_, read, _)| read);
+                    let is_new = store
+                        .ingest_with_flags(&latest, &folder, &remote, raw, read, star)
+                        .map_err(|e| format!("UID {uid}：{e}"))?;
+                    if is_new {
+                        *count += 1;
+                        if only.is_none() {
+                            increment_folder_local(1);
+                        }
+                        updated();
+                    } else if flags.is_some()
+                        && store.merge_remote_flags(
+                            &latest,
+                            &folder,
+                            &[(remote.clone(), read, star)],
+                        )? > 0
+                    {
+                        updated();
+                    }
+                    if flags.is_some() {
+                        cached_flags.push((remote.clone(), read, star));
+                    }
+                    if !full {
+                        let attachments = header_attachments(&fetched, uid)?;
+                        let (cc, priority, sender_on_behalf_of) =
+                            archive::header_metadata(raw).map_err(err)?;
+                        store.set_remote_metadata(
+                            &a.id,
+                            &folder,
+                            &remote,
+                            size,
+                            attachments,
+                            &cc,
+                            &priority,
+                            &sender_on_behalf_of,
+                        )?;
+                    }
+                    for (_, date) in internal_dates(&fetched)? {
+                        store.set_server_date(&a.id, &folder, &remote, &date)?;
+                    }
+                    if has_sync_failures {
+                        let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
+                    }
+                    active_uid = None;
+                    remote_ids.push(remote);
+                }};
+            }
+            macro_rules! flush_full_batch {
+                () => {{
+                    if !full_batch.is_empty() {
+                        let batch_items = std::mem::take(&mut full_batch);
+                        stage = format!("批量下载 {} 封完整邮件", batch_items.len());
+                        let registration = control
+                            .map(|control| {
+                                folder_gate.interruptible_download(observed_activity, control)
+                            })
+                            .transpose()?;
+                        let outcome = sync_full_batch(
+                            store,
+                            a,
+                            session,
+                            &folder,
+                            &batch_items,
+                            has_sync_failures,
+                            only.is_none(),
+                            control,
+                            count,
+                            updated,
+                            &mut remote_ids,
+                            &mut cached_flags,
+                        );
+                        drop(registration);
+                        store.maybe_checkpoint_wal(512);
+                        match outcome {
+                            Ok(FullBatchOutcome::Done(fallback)) => {
+                                for item in fallback {
+                                    fetch_single_uid_full!(
+                                        item.uid,
+                                        Some(item.stable_remote),
+                                        item.failure_key
+                                    );
+                                }
+                            }
+                            Ok(FullBatchOutcome::Interrupted) => {
+                                if account_stopped(store, a) {
+                                    return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                                }
+                                store.log(&format!(
+                                    "{} 新实时通知已到达，中断本批完整邮件下载；未完整原件未保存，旧来源与存档保留，剩余邮件下轮继续",
+                                    a.email
+                                ))?;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }};
+            }
             for &uid in &ids {
                 // 已有的一律跳过，只把 UID 记进全集（reconcile 需要完整目录）。
                 if let Some(v) = validity {
                     if local_uids.contains(&uid) {
-                        // 不在这里 push：17.8 万封每封 format! 一次是白扔掉
-                        // 一秒多，而且 Vec 会反复扩容。reconcile 之前用 ids
-                        // 一次性重建全集（见下方），这里只需放过。
                         let _ = v;
                         continue;
                     }
@@ -1467,9 +1875,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                 }
                 if should_yield() {
-                    // A partial UID walk is not a complete directory snapshot:
-                    // skip reconciliation (old sources stay) and move on to the
-                    // next folder instead of abandoning the whole sweep.
                     store.log(&format!(
                         "{} 新邮件通知已到达，文件夹「{folder}」让出；本轮继续下一个文件夹，剩余邮件下轮接着收",
                         a.email
@@ -1482,7 +1887,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     break;
                 }
                 if only.is_none() && folder_started.elapsed() > FOLDER_SYNC_BUDGET {
-                    // 大文件夹不能把整轮时间吃光，后面的文件夹否则永远轮不到。
                     store.log(&format!(
                         "{} 文件夹「{folder}」本轮已收满 {} 秒，先去下一个文件夹，剩余下轮接着收",
                         a.email,
@@ -1503,10 +1907,10 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                 }
                 if let Some(ref remote) = stable_remote {
                     if lookup.source_available(&current, &folder, remote)? {
-                        let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
+                        if has_sync_failures {
+                            let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
+                        }
                         remote_ids.push(remote.clone());
-                        // Old records saved before previews existed get their
-                        // snippet filled on a later sweep, no re-ingest needed.
                         if !folder_saves_bodies
                             && preview_backfill < PREVIEW_BACKFILL_PER_FOLDER
                             && lookup.preview_missing(&current, &folder, remote)?
@@ -1537,128 +1941,26 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     }
                     continue;
                 }
-                active_uid = Some((uid, failure_key.clone()));
-                stage = format!("下载 UID {uid} 的完整邮件");
-                let (fetched, full, latest) = loop {
-                    let current = store.account(&a.id)?;
-                    let full = store.should_save_folder(&current, &folder)?;
-                    stage = format!(
-                        "下载 UID {uid} 的{}",
-                        if full {
-                            "完整邮件"
-                        } else {
-                            "邮件头与结构"
+                if use_full_batch {
+                    if let Some(remote) = stable_remote {
+                        full_batch.push(FullBatchItem {
+                            uid,
+                            stable_remote: remote,
+                            failure_key,
+                        });
+                        if full_batch.len() >= FULL_BATCH_MAX_COUNT {
+                            flush_full_batch!();
                         }
-                    );
-                    let registration = control
-                        .map(|control| {
-                            folder_gate.interruptible_download(observed_activity, control)
-                        })
-                        .transpose()?;
-                    let interrupted = || control.is_some_and(|control| control.stopped());
-                    let fetch_cmd = if full { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])") }
-                        else { format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])") };
-                    crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
-                    let fetched = if interrupted() {
-                        None
-                    } else {
-                        Some(session.run_command_and_read_response(
-                        fetch_cmd
-                    ))
-                    };
-                    drop(registration);
-                    if interrupted() {
-                        if account_stopped(store, a) {
-                            return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
-                        }
-                        store.log(&format!("{} 新实时通知已到达，中断当前只读下载并关闭连接；未完整原件不保存，旧来源与存档保留，剩余邮件下轮继续",a.email))?;
-                        return Ok(());
-                    }
-                    let fetched = fetched.ok_or("只读下载已取消")?.map_err(|e| match e {
-                        imap::error::Error::Parse(imap::error::ParseError::Invalid(data)) => {
-                            let outline = response_outline(&data);
-                            let _ = store.log(&format!("文件夹「{folder}」UID {uid} 协议诊断（正文与地址已隐藏）：{outline}"));
-                            "服务器邮件响应格式不兼容，已保留诊断信息".into()
-                        }
-                        imap::error::Error::Parse(_) => "服务器邮件响应无效或未完整传输".into(),
-                        other => err(other),
-                    })?;
-                    let mut latest = store.account(&a.id)?;
-                    if !latest.enabled || !latest.same_connection(a) {
-                        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
-                    }
-                    // Never archive headers as a complete message if retention was
-                    // enabled while this request was in flight; fetch the body first.
-                    if store.should_save_folder(&latest, &folder)? && !full {
                         continue;
                     }
-                    // This payload's completeness is independent of the account
-                    // default. ingest rechecks current folder retention before saving.
-                    latest.save_locally = full;
-                    break (fetched, full, latest);
-                };
-                let (raw, size, read) = if full {
-                    parse_full_fetch(&fetched, uid)?
-                } else {
-                    parse_header_fetch(&fetched, uid)?
-                };
-                if let Some(size) = size.filter(|_| full) {
-                    if raw.len() != size as usize {
-                        store.log(&format!("文件夹「{folder}」UID {uid}：RFC822.SIZE 为 {size}，完整响应为 {} 字节；按完整响应保存", raw.len()))?;
-                    }
                 }
-                let remote = stable_remote
-                    .unwrap_or_else(|| format!("content:{uid}:{}", archive::digest(raw)));
-                let flags = remote_flags(&fetched)?
-                    .into_iter()
-                    .find(|(v, _, _)| *v == uid);
-                let star = flags.is_some_and(|(_, _, star)| star);
-                let read = flags.map_or(read, |(_, read, _)| read);
-                // Only this verified MIME/header identity is eligible. New mail
-                // receives initial flags before rules; existing mail merges after
-                // its source has been (re)published, still under the folder gate.
-                let is_new = store
-                    .ingest_with_flags(&latest, &folder, &remote, raw, read, star)
-                    .map_err(|e| format!("UID {uid}：{e}"))?;
-                if is_new {
-                    *count += 1;
-                    updated();
-                } else if flags.is_some()
-                    && store.merge_remote_flags(
-                        &latest,
-                        &folder,
-                        &[(remote.clone(), read, star)],
-                    )? > 0
-                {
-                    updated();
-                }
-                if flags.is_some() {
-                    cached_flags.push((remote.clone(), read, star));
-                }
-                if !full {
-                    let attachments = header_attachments(&fetched, uid)?;
-                    let (cc, priority, sender_on_behalf_of) =
-                        archive::header_metadata(raw).map_err(err)?;
-                    store.set_remote_metadata(
-                        &a.id,
-                        &folder,
-                        &remote,
-                        size,
-                        attachments,
-                        &cc,
-                        &priority,
-                        &sender_on_behalf_of,
-                    )?;
-                }
-                for (_, date) in internal_dates(&fetched)? {
-                    store.set_server_date(&a.id, &folder, &remote, &date)?;
-                }
-                let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
-                active_uid = None;
-                remote_ids.push(remote);
+                fetch_single_uid_full!(uid, stable_remote, failure_key);
             }
             if !header_batch.is_empty() {
                 flush_header_batch!();
+            }
+            if !full_batch.is_empty() {
+                flush_full_batch!();
             }
             if only.is_some_and(|name| name.eq_ignore_ascii_case("INBOX")) {
                 let _ = store.log(&format!("{} 收件诊断：新邮件检查已完成，新增 {} 封，目录阶段 {} 毫秒；继续回读旧邮件状态", a.email, *count, scope_started.elapsed().as_millis()));
@@ -1669,25 +1971,19 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     .copied()
                     .filter(|uid| prior_cached.contains(uid))
                     .collect::<Vec<_>>();
-                // 20000 个 UID 拼一条 FETCH，阿里云直接 Connection Lost，
-                // 而这里一失败就 `?` 掉整轮——「全部文件夹收取本轮结束，新增 0 封」
-                // 就是这么来的：每轮都死在 Direct 的标记回读，收取永远轮不到。
-                // 现在拆成小批，失败只放弃本文件夹的标记回读，不中断收取。
-                for chunk in cached.chunks(500) {
-                    // 每批之间让出 80ms：回读要写库更新 flags，连续八批会把
-                    // 写锁攥在手里近十秒，用户的列表查询就卡在那里（实测
-                    // 回读期间 query 7,879ms，回读一停立刻回到 215ms）。
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                // 使用 RFC 3501 区间压缩 + 10,000 UID / 1,500 字节分批，移除此前网络循环里
+                // 白等 60+ 秒的 80ms sleep（写库在下方无锁差集过滤后才执行，网络段不占写锁）。
+                for (set, chunk_set) in pack_uid_chunks(&cached, 10_000, 1500) {
+                    if sync_cancelled() {
+                        partial = true;
+                        break;
+                    }
                     stage = "回读已读与星标状态".into();
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
                     }
                     if should_yield() {
-                        // A push means the UID SEARCH snapshot above is no longer
-                        // the complete server directory. Never reconcile against it:
-                        // a message that only appeared in the newer snapshot (or was
-                        // removed between the two) would have its old source erased.
                         partial = true;
                         let _ = store.log(&format!(
                             "{} 新实时通知已到达，文件夹「{folder}」暂停回读旧邮件状态；本轮目录快照已过期，不做对账",
@@ -1695,16 +1991,9 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                         ));
                         break;
                     }
-                    let set = chunk
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
                     let flags_cmd = format!("UID FETCH {set} (UID FLAGS)");
                     crate::imap_trace::record_command(session.trace_id(), &flags_cmd);
-                    let fetched = match session
-                        .run_command_and_read_response(flags_cmd)
-                    {
+                    let fetched = match session.run_command_and_read_response(flags_cmd) {
                         Ok(fetched) => {
                             crate::imap_trace::record_unknown(session.trace_id());
                             fetched
@@ -1714,10 +2003,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」回读已读/星标中断（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
-                            // A transport failure leaves the stream desynchronized;
-                            // reusing it for the date FETCH / reconcile / the next
-                            // folder would send commands into a broken socket. End
-                            // the round so the next one reconnects instead.
                             if is_transport_failure(&e.to_string()) {
                                 return Err(e.to_string());
                             }
@@ -1732,15 +2017,13 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」标记解析失败（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
-                            // Unparseable FLAGS data cannot prove the directory is
-                            // complete; keep the old sources instead of reconciling.
                             partial = true;
                             break;
                         }
                     };
                     let flags = flags
                         .into_iter()
-                        .filter(|(uid, _, _)| chunk.contains(uid))
+                        .filter(|(uid, _, _)| chunk_set.contains(uid))
                         .map(|(uid, read, star)| (format!("{validity}:{uid}"), read, star))
                         .collect::<Vec<_>>();
                     cached_flags.extend(flags);
@@ -1758,9 +2041,11 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                             .and_then(|s| s.parse::<u32>().ok())
                     })
                     .collect::<Vec<_>>();
-                // 与标记回读同理：两万个 UID 一条 FETCH 会被服务器掐断，
-                // 而这里一失败就整轮报废。小批 + 失败只放弃本文件夹的日期补齐。
-                for chunk in missing.chunks(500) {
+                for (set, _) in pack_uid_chunks(&missing, 2000, 1500) {
+                    if sync_cancelled() {
+                        partial = true;
+                        break;
+                    }
                     let current = store.account(&a.id)?;
                     if !current.enabled || !current.same_connection(a) {
                         return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
@@ -1769,9 +2054,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                         partial = true;
                         break;
                     }
-                    // Backfilling dates on a cold 140k mailbox means ~1400 round
-                    // trips, each writing per message. Cap it with the same
-                    // per-folder budget so the WAL writer keeps breathing.
                     if folder_started.elapsed() > FOLDER_SYNC_BUDGET {
                         partial = true;
                         let _ = store.set_setting("sync-backlog", "1");
@@ -1781,11 +2063,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                         ));
                         break;
                     }
-                    let set = chunk
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
                     let response = match session.run_command_and_read_response(format!(
                         "UID FETCH {set} (UID INTERNALDATE)"
                     )) {
@@ -1795,10 +2072,6 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                                 "{} 文件夹「{}」补齐旧邮件日期中断（{}），跳过这一段，收取继续",
                                 a.email, folder, e
                             ));
-                            // Same rule as the FLAGS backfill: a transport error
-                            // leaves the socket unusable, and a tagged rejection
-                            // means the walk is incomplete — never reconcile this
-                            // folder on top of it.
                             if is_transport_failure(&e.to_string()) {
                                 return Err(e.to_string());
                             }
@@ -1806,14 +2079,11 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                             break;
                         }
                     };
-                    for (uid, date) in internal_dates(&response)? {
-                        store.set_server_date(
-                            &a.id,
-                            &folder,
-                            &format!("{validity}:{uid}"),
-                            &date,
-                        )?;
-                    }
+                    let batch_dates: Vec<(String, String)> = internal_dates(&response)?
+                        .into_iter()
+                        .map(|(uid, date)| (format!("{validity}:{uid}"), date))
+                        .collect();
+                    store.set_server_dates_batch(&a.id, &folder, &batch_dates)?;
                 }
             }
             // Only replace the current server locations after every fetch and
@@ -1835,6 +2105,15 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                 store.reconcile_folder(&a.id, &folder, &remote_ids)?;
                 let _ = store.prune_sync_failures(&a.id, &folder, &ids);
                 store.restore_folder_trust(a, &folder)?;
+                if let Some(ref sig) = current_modseq_sig {
+                    if !store.has_sync_failures(&a.id, &folder).unwrap_or(true) {
+                        let _ = store.set_setting(&modseq_key, sig);
+                    }
+                } else {
+                    let _ = store.clear_setting(&modseq_key);
+                }
+            } else {
+                let _ = store.clear_setting(&modseq_key);
             }
             for chunk in cached_flags.chunks(20000) {
                 if account_stopped(store, a) {
@@ -6850,7 +7129,25 @@ struct HeaderBatchItem {
     needs_header: bool,
 }
 
-const HEADER_BATCH_SIZE: usize = 500;
+#[derive(Clone)]
+struct FullBatchItem {
+    uid: u32,
+    stable_remote: String,
+    failure_key: String,
+}
+
+enum FullBatchOutcome {
+    Done(Vec<FullBatchItem>),
+    Interrupted,
+}
+
+/// 头部批次改为 100 封：兼顾冷读吞吐（单批 RTT 占比 <0.5%）与每 ~9 秒实时出信/涨进度，
+/// 同时把断连重传损失缩小 5 倍。
+const HEADER_BATCH_SIZE: usize = 100;
+/// 完整保存文件夹待收 ≥4 封时自动切入批量 `UID FETCH ... BODY.PEEK[]`，每批最多 16 封，
+/// 将网络 RTT 降 10–16×、SQLite 写事务降 40–60×。
+const FULL_BATCH_MIN_TRIGGER: usize = 4;
+const FULL_BATCH_MAX_COUNT: usize = 16;
 
 /// Live sweep progress for the sidebar bar. Written by the sync loop, read by
 /// the UI through the `sync_progress` command.
@@ -6937,6 +7234,17 @@ pub fn set_folder_totals(server_total: u32, local_total: u32) {
     }
 }
 
+fn increment_folder_local(delta: u32) {
+    if delta == 0 {
+        return;
+    }
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        if let Some(state) = slot.as_mut() {
+            state.local_total = state.local_total.saturating_add(delta).min(state.server_total);
+        }
+    }
+}
+
 fn clear_folder_progress() {
     // Keep the last numbers: the sidebar keeps showing how much of a folder is
     // still missing after this round ends.
@@ -6995,6 +7303,242 @@ fn snippet_from_response(response: &[u8], uid: u32) -> Option<String> {
 /// messages, and one IMMEDIATE transaction per batch. The previous per-message
 /// path opened 6-8 connections and 2-3 write transactions per mail, which made
 /// every other writer fail with "database is locked" while a sweep ran.
+/// 完整保存夹批量收取：单次 `UID FETCH <compressed_uids> (... BODY.PEEK[])`，
+/// 事务外并发/顺序完成 MIME 解析与磁盘原件落盘，事务内一次性提交整批记录、
+/// 服务器日期与失败记录清理；遇到非传输级错误自动回退到逐封重试路径，不丢容错边界。
+#[allow(clippy::too_many_arguments)]
+fn sync_full_batch<T: std::io::Read + Write>(
+    store: &Store,
+    account: &Account,
+    session: &mut imap::Session<T>,
+    folder: &str,
+    batch: &[FullBatchItem],
+    has_sync_failures: bool,
+    track_progress: bool,
+    control: Option<&Arc<ConnectionControl>>,
+    count: &mut u32,
+    updated: &impl Fn(),
+    remote_ids: &mut Vec<String>,
+    cached_flags: &mut Vec<(String, bool, bool)>,
+) -> Result<FullBatchOutcome> {
+    if batch.is_empty() {
+        return Ok(FullBatchOutcome::Done(Vec::new()));
+    }
+    let interrupted = || control.is_some_and(|c| c.stopped());
+    let mut latest = store.account(&account.id)?;
+    if !latest.enabled || !latest.same_connection(account) {
+        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+    }
+    if !store.should_save_folder(&latest, folder)? {
+        return Ok(FullBatchOutcome::Done(batch.to_vec()));
+    }
+    latest.save_locally = true;
+
+    let uids: Vec<u32> = batch.iter().map(|item| item.uid).collect();
+    let set = format_uid_ranges(&uids);
+    let fetch_cmd = format!("UID FETCH {set} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])");
+    crate::imap_trace::record_command(session.trace_id(), &fetch_cmd);
+    let batch_started = std::time::Instant::now();
+    let fetched = if interrupted() {
+        return Ok(FullBatchOutcome::Interrupted);
+    } else {
+        session.run_command_and_read_response(fetch_cmd)
+    };
+    if interrupted() {
+        return Ok(FullBatchOutcome::Interrupted);
+    }
+    let fetched = match fetched {
+        Ok(data) => {
+            crate::imap_trace::record_unknown(session.trace_id());
+            data
+        }
+        Err(e) => {
+            let msg = err(e);
+            if is_transport_failure(&msg) {
+                return Err(msg);
+            }
+            // 单封拒收或协议不兼容：回退逐封路径，保留单封 10 次重试与精确故障隔离。
+            return Ok(FullBatchOutcome::Done(batch.to_vec()));
+        }
+    };
+    let parsed = match parse_full_fetch_multi(&fetched) {
+        Ok(map) => map,
+        Err(_) => return Ok(FullBatchOutcome::Done(batch.to_vec())),
+    };
+    let fetch_ms = batch_started.elapsed().as_millis() as u64;
+
+    // 事务外解析 MIME 并写原始 .eml 文件，彻底缩短 SQLite 写锁持有时间。
+    let _archive = store.archive_gate.read().map_err(err)?;
+    let mut latest = store.account(&account.id)?;
+    if !latest.enabled || !latest.same_connection(account) {
+        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+    }
+    if !store.should_save_folder(&latest, folder)? {
+        return Ok(FullBatchOutcome::Done(batch.to_vec()));
+    }
+    latest.save_locally = true;
+
+    struct ReadyFull<'a> {
+        item: &'a FullBatchItem,
+        prepared: crate::store::PreparedIngest,
+        read: bool,
+        star: bool,
+        has_flags: bool,
+        server_date: Option<String>,
+        size_mismatch: Option<(u32, usize)>,
+    }
+    let mut ready = Vec::with_capacity(batch.len());
+    let mut fallback = Vec::new();
+    for item in batch {
+        let Some(fetched_item) = parsed.get(&item.uid) else {
+            fallback.push(item.clone());
+            continue;
+        };
+        match store.prepare_ingest(&latest, folder, fetched_item.raw) {
+            Ok(prepared) => {
+                let size_mismatch = fetched_item
+                    .size
+                    .filter(|&sz| fetched_item.raw.len() != sz as usize)
+                    .map(|sz| (sz, fetched_item.raw.len()));
+                ready.push(ReadyFull {
+                    item,
+                    prepared,
+                    read: fetched_item.read,
+                    star: fetched_item.star,
+                    has_flags: fetched_item.has_flags,
+                    server_date: fetched_item.server_date.clone(),
+                    size_mismatch,
+                });
+            }
+            Err(_) => {
+                fallback.push(item.clone());
+            }
+        }
+    }
+    if ready.is_empty() {
+        return Ok(FullBatchOutcome::Done(fallback));
+    }
+
+    let mut db = store.db()?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    let mut batch_added = 0u32;
+    let mut cleared = Vec::new();
+    let mut warnings = Vec::new();
+    let mut read_cache_cleanups = Vec::new();
+    let mut rule_targets: Vec<(String, bool)> = Vec::new();
+    let mut rule_seen = std::collections::HashSet::<String>::new();
+    let mut pending_flag_merges = Vec::new();
+
+    for entry in ready {
+        if let Some((sz, actual)) = entry.size_mismatch {
+            warnings.push(format!(
+                "文件夹「{folder}」UID {}：RFC822.SIZE 为 {sz}，完整响应为 {actual} 字节；按完整响应保存",
+                entry.item.uid
+            ));
+        }
+        tx.execute_batch("SAVEPOINT per_full").map_err(err)?;
+        let res = (|| -> Result<crate::store::Ingested> {
+            let done = store.ingest_prepared_into(
+                &tx,
+                &latest,
+                folder,
+                &entry.item.stable_remote,
+                entry.prepared,
+                entry.read,
+                entry.star,
+                None,
+            )?;
+            if let Some(ref date) = entry.server_date {
+                tx.execute(
+                    "UPDATE messages SET data=json_set(data,'$.serverDate',?4,'$.date',CASE WHEN json_extract(data,'$.date')='' THEN ?4 ELSE json_extract(data,'$.date') END) \
+                     WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                    rusqlite::params![account.id, folder, entry.item.stable_remote, date],
+                )
+                .map_err(err)?;
+            }
+            Ok(done)
+        })();
+        match res {
+            Ok(done) => {
+                tx.execute_batch("RELEASE per_full").map_err(err)?;
+                for w in done.warnings {
+                    warnings.push(format!(
+                        "文件夹「{folder}」邮件 {} 部分内容编码异常；完整原件将保留：{w}",
+                        entry.item.stable_remote
+                    ));
+                }
+                if done.is_new {
+                    batch_added += 1;
+                } else if entry.has_flags {
+                    pending_flag_merges.push((
+                        entry.item.stable_remote.clone(),
+                        entry.read,
+                        entry.star,
+                    ));
+                }
+                if entry.has_flags {
+                    cached_flags.push((
+                        entry.item.stable_remote.clone(),
+                        entry.read,
+                        entry.star,
+                    ));
+                }
+                remote_ids.push(entry.item.stable_remote.clone());
+                cleared.push(entry.item.failure_key.clone());
+                read_cache_cleanups.push(done.id.clone());
+                if rule_seen.insert(done.id.clone()) {
+                    rule_targets.push((done.id, !(done.is_new || done.upgraded)));
+                }
+            }
+            Err(_) => {
+                tx.execute_batch("ROLLBACK TO per_full; RELEASE per_full")
+                    .map_err(err)?;
+                fallback.push(entry.item.clone());
+            }
+        }
+    }
+    if has_sync_failures && !cleared.is_empty() {
+        crate::store::Store::clear_sync_failures_in(&tx, &account.id, folder, &cleared)?;
+    }
+    tx.commit().map_err(err)?;
+    drop(db);
+    drop(_archive);
+
+    let mut need_notify = batch_added > 0;
+    *count += batch_added;
+    if track_progress && batch_added > 0 {
+        increment_folder_local(batch_added);
+    }
+    if !pending_flag_merges.is_empty()
+        && store.merge_remote_flags(&latest, folder, &pending_flag_merges)? > 0
+    {
+        need_notify = true;
+    }
+    for mail_id in read_cache_cleanups {
+        let _ = crate::read_cache::remove_for_mail(store, &mail_id);
+    }
+    if need_notify {
+        updated();
+    }
+    for w in warnings {
+        let _ = store.log(&w);
+    }
+    for (_, error) in store.apply_rules_batch(&rule_targets)? {
+        let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+    }
+    let total_ms = batch_started.elapsed().as_millis() as u64;
+    let _ = store.log(&format!(
+        "完整邮件批量收取完成：{} 封（新增 {}），网络 {}ms，总计 {}ms",
+        batch.len().saturating_sub(fallback.len()),
+        batch_added,
+        fetch_ms,
+        total_ms
+    ));
+    Ok(FullBatchOutcome::Done(fallback))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_header_batch<T: std::io::Read + Write>(
     store: &Store,
@@ -7003,6 +7547,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
     folder: &str,
     validity: Option<u32>,
     batch: &[HeaderBatchItem],
+    has_sync_failures: bool,
     count: &mut u32,
     updated: &impl Fn(),
     remote_ids: &mut Vec<String>,
@@ -7017,18 +7562,10 @@ fn sync_header_batch<T: std::io::Read + Write>(
     }
     let mut current = current;
     current.save_locally = false;
-    let set = batch
-        .iter()
-        .map(|item| item.uid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    // 一封 93 毫秒全花在这条语句要服务器返回的六样东西上：完整 HEADER（含
-    // Received/DKIM/SPF，动辄几 KB）、BODYSTRUCTURE（服务器得解析整棵 MIME 树）、
-    // 两个 800 字节的分段、4096 正文。500 封一批要 46 秒，先删没用的：
-    //   · HEADER 改成 FIELDS，只留列表和会话要用的 9 个头
-    //   · BODYSTRUCTURE 摘掉，附件图标打开那封时再取
-    //   · [1]、[1.1] 摘掉，它们多数只是 boundary 和 MIME 头
-    // 正文保留 2048（512 时 base64 样式表开头的信列表会空白）。
+    let uids: Vec<u32> = batch.iter().map(|item| item.uid).collect();
+    let set = format_uid_ranges(&uids);
+    let item_by_uid: std::collections::HashMap<u32, &HeaderBatchItem> =
+        batch.iter().map(|item| (item.uid, item)).collect();
     let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)";
     let batch_started = std::time::Instant::now();
     let fetches = {
@@ -7043,24 +7580,22 @@ fn sync_header_batch<T: std::io::Read + Write>(
     };
     let fetch_ms = batch_started.elapsed().as_millis() as u64;
     let mut ingest_ms = 0u64;
+    let mut batch_added = 0u32;
     let mut db = store.db()?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(err)?;
     let mut warnings = Vec::new();
-    let mut rule_ids = Vec::new();
+    let mut rule_targets: Vec<(String, bool)> = Vec::new();
+    let mut rule_seen = std::collections::HashSet::<String>::new();
     let mut cleared: Vec<String> = Vec::new();
     let mut failed: Vec<(String, u32, String)> = Vec::new();
     for fetch in fetches.iter() {
         let Some(uid) = fetch.uid else { continue };
-        let Some(item) = batch.iter().find(|item| item.uid == uid) else {
+        let Some(&item) = item_by_uid.get(&uid) else {
             continue;
         };
-        // Already-stored mail only needs the body snippet, not a second ingest.
         if !item.needs_header {
-            // Same rule as every other write path: a raw MIME part must never
-            // land in the list preview (this branch is what refilled 229 dirty
-            // rows right after the one-time cleanup ran).
             let hint = fetch.header().and_then(charset_from_header);
             let preview = snippet_of_hinted(&fetch, hint)
                 .map(|text| crate::store::Store::tidy_preview(&text))
@@ -7076,8 +7611,6 @@ fn sync_header_batch<T: std::io::Read + Write>(
                         crate::preview_backoff::clear_in(&tx, &account.id, folder, remote)?;
                     }
                 }
-                // 服务端确实给不出可读正文（纯图片/日历/样式表打头）：
-                // 记一次退避，下一轮 sweep 不再为它发 FETCH。
                 None => {
                     if let Some(remote) = item.stable_remote.as_deref() {
                         let now = chrono::Utc::now();
@@ -7114,8 +7647,6 @@ fn sync_header_batch<T: std::io::Read + Write>(
             let attachments = fetch.bodystructure().map(structure_has_attachment);
             let date = fetch.internal_date().map(|date| date.to_rfc3339());
             let hint = fetch.header().and_then(charset_from_header);
-            // tidy 之后再判断：抽出来的片段如果像 MIME 结构会被清空，那就
-            // 等于没有预览，必须走退避，否则下一轮 sweep 还会重取。
             let preview = snippet_of_hinted(&fetch, hint)
                 .map(|text| crate::store::Store::tidy_preview(&text))
                 .filter(|text| !text.is_empty());
@@ -7148,8 +7679,6 @@ fn sync_header_batch<T: std::io::Read + Write>(
             if preview.is_some() {
                 crate::preview_backoff::clear_in(&tx, &account.id, folder, &remote)?;
             } else if done.is_new || done.upgraded {
-                // 新入库/升级的邮件如果这 2048 字节切片里没有可读正文，记一次
-                // 退避：列表轮询下一轮不会再为它发 FETCH，等退避时间到了再试。
                 let kind = if fetch.text().is_some() {
                     "empty"
                 } else {
@@ -7168,16 +7697,16 @@ fn sync_header_batch<T: std::io::Read + Write>(
                 warnings.push(format!("UID {uid}：{warning}"));
             }
             if done.is_new {
-                *count += 1;
-                updated();
-            } else if done.upgraded {
-                rule_ids.push(id.clone());
+                batch_added += 1;
+            }
+            if rule_seen.insert(id.clone()) {
+                rule_targets.push((id.clone(), false));
             }
             Ok(Some((remote, id)))
         })();
         ingest_ms += mail_started.elapsed().as_millis() as u64;
         match outcome {
-            Ok(Some((remote, id))) => {
+            Ok(Some((remote, _id))) => {
                 tx.execute_batch("RELEASE per_mail").map_err(err)?;
                 if let Some(validity) = validity {
                     cached_flags.push((
@@ -7193,12 +7722,6 @@ fn sync_header_batch<T: std::io::Read + Write>(
                     ));
                 }
                 remote_ids.push(remote);
-                if !rule_ids.contains(&id) {
-                    rule_ids.push(id);
-                }
-                // Never write through a second connection while the batch
-                // transaction holds the WAL writer: that self-locks until the
-                // busy timeout expires (60s) and stalls the whole sweep.
                 cleared.push(item.failure_key.clone());
             }
             Err(error) => {
@@ -7212,7 +7735,18 @@ fn sync_header_batch<T: std::io::Read + Write>(
             }
         }
     }
+    // 同步失败清理合进本批同一个事务（无历史失败时零额外写入，消除原来批后 500 次独立写事务）。
+    if has_sync_failures && !cleared.is_empty() {
+        crate::store::Store::clear_sync_failures_in(&tx, &account.id, folder, &cleared)?;
+    }
     tx.commit().map_err(err)?;
+    drop(db);
+    *count += batch_added;
+    if batch_added > 0 {
+        increment_folder_local(batch_added);
+        // 整批提交落盘后再发一次 UI 刷新，消除循环内 500 次提前事件争抢写锁。
+        updated();
+    }
     let total_ms = batch_started.elapsed().as_millis() as u64;
     let _ = store.log(&format!(
         "邮件头批量收取完成：{} 封，网络 {}ms，解析写入 {}ms，提交 {}ms",
@@ -7221,17 +7755,9 @@ fn sync_header_batch<T: std::io::Read + Write>(
         ingest_ms,
         total_ms.saturating_sub(fetch_ms + ingest_ms)
     ));
-    drop(db);
-    // Yield the single WAL writer between batches. Without this gap the inbox
-    // listener and the UI's own writes starve for the whole folder sweep and
-    // fail with "database is locked".
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    for key in cleared {
-        let _ = store.clear_sync_failure(&account.id, folder, &key);
-    }
+    // Yield briefly for UI writes without throttling throughput.
+    std::thread::sleep(std::time::Duration::from_millis(2));
     for (key, uid, error) in failed {
-        // 传输级失败不进异常名单：整条连接断了，换连接重试即可；记进冷却名单
-        // 只会把这批 UID 从下一轮 sweep 剔除，拖慢补收（与单封路径同一问题）。
         if !is_transport_failure(&error) {
             let _ = store.record_sync_failure(
                 &account.id,
@@ -7247,10 +7773,8 @@ fn sync_header_batch<T: std::io::Read + Write>(
     for warning in warnings {
         let _ = store.log(&format!("文件夹「{folder}」{warning}"));
     }
-    for id in rule_ids {
-        if let Err(error) = store.apply_rules(&id) {
-            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
-        }
+    for (_, error) in store.apply_rules_batch(&rule_targets)? {
+        let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
     }
     Ok(())
 }

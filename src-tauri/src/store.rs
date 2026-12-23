@@ -1474,29 +1474,39 @@ impl Store {
         }
         Ok(is_new)
     }
-    /// Write one message into an already-open IMMEDIATE transaction. Shared by
-    /// the single-message path and the folder sweep's batch path so the writer
-    /// lock is taken once per batch instead of two-to-three times per message.
+    /// Pre-parse MIME and persist raw bytes to disk OUTSIDE any SQLite write
+    /// transaction so batched full-body sync holds the WAL writer lock only for
+    /// the fast SQLite upsert itself.
+    pub(crate) fn prepare_ingest(
+        &self,
+        a: &Account,
+        folder: &str,
+        raw: &[u8],
+    ) -> Result<PreparedIngest> {
+        let (mail, _, _) = archive::parse(raw, a, folder)?;
+        let hash = if a.save_locally {
+            archive::store_raw(&self.root, raw)?
+        } else {
+            archive::digest(raw)
+        };
+        Ok(PreparedIngest { mail, hash })
+    }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ingest_into(
+    pub(crate) fn ingest_prepared_into(
         &self,
         tx: &rusqlite::Connection,
         a: &Account,
         folder: &str,
         remote: &str,
-        raw: &[u8],
+        prepared: PreparedIngest,
         read: bool,
         starred: bool,
         extra: Option<&HeaderExtra>,
     ) -> Result<Ingested> {
-        let (mut mail, _, _) = archive::parse(raw, a, folder)?;
+        let mut mail = prepared.mail;
         let warnings = mail.parse_warnings.clone();
         let save = a.save_locally;
-        let hash = if save {
-            archive::store_raw(&self.root, raw)?
-        } else {
-            archive::digest(raw)
-        };
+        let hash = prepared.hash;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT id FROM messages WHERE account_id=?1 AND hash=?2",
@@ -1594,8 +1604,53 @@ impl Store {
             warnings,
         })
     }
+    /// Write one message into an already-open IMMEDIATE transaction. Shared by
+    /// the single-message path and the folder sweep's batch path so the writer
+    /// lock is taken once per batch instead of two-to-three times per message.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ingest_into(
+        &self,
+        tx: &rusqlite::Connection,
+        a: &Account,
+        folder: &str,
+        remote: &str,
+        raw: &[u8],
+        read: bool,
+        starred: bool,
+        extra: Option<&HeaderExtra>,
+    ) -> Result<Ingested> {
+        let prepared = self.prepare_ingest(a, folder, raw)?;
+        self.ingest_prepared_into(tx, a, folder, remote, prepared, read, starred, extra)
+    }
     pub fn apply_rules(&self, id: &str) -> Result<u32> {
         self.apply_rules_inner(id, false)
+    }
+    /// 批量规则执行：整批只读一次规则配置；无启用规则时直接返回 0，
+    /// 避免每批 500 封逐封开连接查 rules 表。
+    pub(crate) fn apply_rules_batch(&self, ids: &[(String, bool)]) -> Result<Vec<(String, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let configured = self.rules()?;
+        let expanded = rules::expand(&configured);
+        let any_enabled = expanded.iter().any(|r| r.enabled);
+        if !any_enabled {
+            return Ok(Vec::new());
+        }
+        let any_remote = expanded.iter().any(|r| r.enabled && rules::remote(r));
+        let mut errors = Vec::new();
+        for (id, remote_only) in ids {
+            if *remote_only && !any_remote {
+                continue;
+            }
+            let result = self
+                .mail(id)
+                .and_then(|mail| self.apply_configured_rules(mail, &configured, *remote_only));
+            if let Err(error) = result {
+                errors.push((id.clone(), error));
+            }
+        }
+        Ok(errors)
     }
     fn apply_rules_inner(&self, id: &str, remote_only: bool) -> Result<u32> {
         let configured = self.rules()?;
@@ -1777,62 +1832,116 @@ impl Store {
         remote_ids: &[String],
     ) -> Result<()> {
         let mut db = self.db()?;
-        let remote_ids: HashSet<&str> = remote_ids.iter().map(String::as_str).collect();
-        // Chunked, set-based passes instead of one giant transaction: a 140k
-        // message folder used to hold the single WAL writer for 10-30 seconds
-        // here, and every other writer (translation, read cache, the inbox
-        // UIDVALIDITY query) timed out with "database is locked". Each chunk
-        // commits on its own so the lock window stays under a second.
+        let remote_set: HashSet<&str> = remote_ids.iter().map(String::as_str).collect();
+        // 写前无锁集合差集：一次只读扫 sources(account_id, folder)，在内存精确算
+        // to_activate / to_deactivate；无变化时不再拆 90 轮写事务、不再序列化 2.5MB JSON。
+        let (to_activate, to_deactivate, deactivate_null): (Vec<String>, Vec<String>, bool) = {
+            let mut stmt = db
+                .prepare("SELECT remote_id, active FROM sources WHERE account_id=?1 AND folder=?2")
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![account, folder], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(err)?;
+            let mut activate = Vec::new();
+            let mut deactivate = Vec::new();
+            let mut has_null = false;
+            for row in rows {
+                let (remote_id, active) = row.map_err(err)?;
+                match remote_id {
+                    Some(rid) => {
+                        let present = remote_set.contains(rid.as_str());
+                        if present && active != 1 {
+                            activate.push(rid);
+                        } else if !present && active != 0 {
+                            deactivate.push(rid);
+                        }
+                    }
+                    None => {
+                        if active != 0 {
+                            has_null = true;
+                        }
+                    }
+                }
+            }
+            (activate, deactivate, has_null)
+        };
         const RECONCILE_CHUNK: usize = 2000;
-        let ids: Vec<&str> = remote_ids.iter().copied().collect();
-        for chunk in ids.chunks(RECONCILE_CHUNK) {
-            let ids_json = serde_json::to_string(chunk).map_err(|error| error.to_string())?;
+        for chunk in to_activate.chunks(RECONCILE_CHUNK) {
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE sources SET active=1 WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND active<>1",
+                )
+                .map_err(err)?;
+            for rid in chunk {
+                stmt.execute(params![account, folder, rid]).map_err(err)?;
+            }
+            drop(stmt);
+            tx.commit().map_err(err)?;
+        }
+        for chunk in to_deactivate.chunks(RECONCILE_CHUNK) {
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE sources SET active=0 WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND active<>0",
+                )
+                .map_err(err)?;
+            for rid in chunk {
+                stmt.execute(params![account, folder, rid]).map_err(err)?;
+            }
+            drop(stmt);
+            tx.commit().map_err(err)?;
+        }
+        if deactivate_null {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(err)?;
             tx.execute(
-                "UPDATE sources SET active=1 WHERE account_id=?1 AND folder=?2 AND active<>1
-                 AND remote_id IN (SELECT value FROM json_each(?3))",
-                params![account, folder, ids_json],
+                "UPDATE sources SET active=0 WHERE account_id=?1 AND folder=?2 AND remote_id IS NULL AND active<>0",
+                params![account, folder],
             )
             .map_err(err)?;
             tx.commit().map_err(err)?;
         }
-        let ids_json = serde_json::to_string(&remote_ids).map_err(|error| error.to_string())?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
-        tx.execute(
-            "UPDATE sources SET active=0 WHERE account_id=?1 AND folder=?2 AND active<>0
-             AND (remote_id IS NULL OR remote_id NOT IN (SELECT value FROM json_each(?3)))",
-            params![account, folder, ids_json],
-        )
-        .map_err(err)?;
-        // Recheck previously unreferenced online mail too. A pending rule or
-        // directory operation may have stopped protecting it since the last sync.
-        let orphans = {
-            let mut query = tx.prepare(
-                "SELECT l.id FROM message_listing l
-                 WHERE l.account_id=?1 AND json_extract(l.data,'$.savedLocally')=0
-                 AND NOT EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=l.id AND s.active=1)
-                 AND NOT EXISTS(SELECT 1 FROM rule_runs r WHERE r.mail_id=l.id AND r.status NOT IN ('completed','cancelled'))
-                 AND NOT EXISTS(SELECT 1 FROM directory_operations d WHERE d.account_id=l.account_id
-                    AND json_extract(d.data,'$.mailId')=l.id AND d.status NOT IN ('completed','cancelled'))",
-            ).map_err(err)?;
+        // 孤立在线元数据回收：走 sources_active(active=0, mail_id) 索引 + search_documents.saved_locally=0，
+        // 仅检查真正存在失活来源的极少量记录，彻底避免每个夹扫全库 37 万行 message_listing + json_extract。
+        let orphans: Vec<String> = {
+            let mut query = db
+                .prepare(
+                    "SELECT DISTINCT s.mail_id FROM sources s \
+                     JOIN search_documents d ON d.mail_id=s.mail_id AND d.account_id=s.account_id \
+                     WHERE s.active=0 AND s.account_id=?1 AND d.saved_locally=0 \
+                     AND NOT EXISTS(SELECT 1 FROM sources s2 WHERE s2.mail_id=s.mail_id AND s2.active=1) \
+                     AND NOT EXISTS(SELECT 1 FROM rule_runs r WHERE r.mail_id=s.mail_id AND r.status NOT IN ('completed','cancelled')) \
+                     AND NOT EXISTS(SELECT 1 FROM directory_operations op WHERE op.account_id=s.account_id \
+                        AND json_extract(op.data,'$.mailId')=s.mail_id AND op.status NOT IN ('completed','cancelled'))",
+                )
+                .map_err(err)?;
             let rows = query
                 .query_map([account], |row| row.get::<_, String>(0))
                 .map_err(err)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
         if !orphans.is_empty() {
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
             let mut delete = tx
                 .prepare("DELETE FROM messages WHERE id=?1")
                 .map_err(err)?;
             for id in orphans {
                 delete.execute([id]).map_err(err)?;
             }
+            drop(delete);
+            tx.commit().map_err(err)?;
         }
-        tx.commit().map_err(err)
+        Ok(())
     }
     pub fn preview_rule(&self, rule: &Rule) -> Result<Vec<String>> {
         rules::validate(rule)?;
@@ -2793,6 +2902,11 @@ impl Store {
         ))?;
         Ok(count)
     }
+}
+
+pub(crate) struct PreparedIngest {
+    pub mail: Mail,
+    pub hash: String,
 }
 
 pub(crate) struct Ingested {

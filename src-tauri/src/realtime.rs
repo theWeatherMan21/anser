@@ -272,10 +272,8 @@ fn spawn_worker(
 
 pub fn start(store: Store, app: tauri::AppHandle, control: Arc<RealtimeControl>) {
     thread::spawn(move || {
-        // 首屏优先：IDLE 一挂上就立刻做一次收件箱补查，和首屏列表查询抢
-        // 同一条 IMAP 连接、同一把写锁（实测启动第 0 秒就开跑，首屏 47 秒
-        // 里有一大半耗在这）。先让界面把列表画出来再连。
-        std::thread::sleep(std::time::Duration::from_secs(25));
+        // 首屏优先：给首屏渲染留出 3 秒窗口（不再空等 25 秒），让实时监听更快上线。
+        std::thread::sleep(std::time::Duration::from_secs(3));
         let mut workers = HashMap::<String, Worker>::new();
         let mut retired = Vec::<JoinHandle<()>>::new();
         let mut revision = control.revision.load(Ordering::Acquire);
