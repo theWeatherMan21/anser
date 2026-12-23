@@ -98,9 +98,13 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     place: "before" | "after";
   } | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
-  const pending = useRef<{ path: string; parent: string; x: number; y: number } | null>(
-    null,
-  );
+  const pending = useRef<{
+    path: string;
+    parent: string;
+    x: number;
+    y: number;
+    pointerId: number;
+  } | null>(null);
   const active = useRef<string | null>(null);
   const dropAtRef = useRef<{ path: string; place: "before" | "after" } | null>(
     null,
@@ -113,37 +117,40 @@ export const RemoteFolderList = memo(function RemoteFolderList({
     const target = event.target as HTMLElement | null;
     if (!target || target.closest("[data-no-drag]")) return;
     const row = target.closest<HTMLElement>(".remote-folder-row");
-    // 以前这里要求 dataset.folderReorder === "true"，但全项目没有任何地方
-    // 设置过这个属性——所以 beginDrag 永远在第一行就 return，爹地点了三次
-    // 都说「拖不动」。要不要拖只看有没有 onReorder（第 112 行已判断）。
-    if (!row) return;
+    const path = row?.dataset.folderPath ?? "";
+    // 跳过虚拟「星标邮件」等无 folderPath 的行。
+    if (!row || !path) return;
     pending.current = {
-      path: row.dataset.folderPath ?? "",
+      path,
       parent: row.dataset.folderParent ?? "",
       x: event.clientX,
       y: event.clientY,
+      pointerId: event.pointerId ?? 0,
     };
   };
 
   useEffect(() => {
     const move = (event: PointerEvent) => {
       const start = pending.current;
-      if (!start) return;
+      if (!start || (event.pointerId ?? 0) !== start.pointerId) return;
       if (!active.current) {
         // 4px 阈值要算平面距离：侧栏里横向拖也一样常见，只看 clientY 会让
         // 「斜着往左拖」一直进不了拖拽态，手感就是拖不动。
-        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
+        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4)
+          return;
         active.current = start.path;
         setDragPath(start.path);
       }
       const host = hostRef.current;
       if (!host) return;
-      const rows = [...host.querySelectorAll<HTMLElement>(".remote-folder-row")]
-        .filter(
-          (row) =>
-            (row.dataset.folderParent ?? "") === start.parent &&
-            row.dataset.folderPath !== start.path,
-        );
+      const rows = [
+        ...host.querySelectorAll<HTMLElement>(".remote-folder-row"),
+      ].filter(
+        (row) =>
+          Boolean(row.dataset.folderPath) &&
+          (row.dataset.folderParent ?? "") === start.parent &&
+          row.dataset.folderPath !== start.path,
+      );
       let hit: { path: string; place: "before" | "after" } | null = null;
       for (const row of rows) {
         const box = row.getBoundingClientRect();
@@ -156,8 +163,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
       dropAtRef.current = hit;
       setDropAt(hit);
     };
-    const up = () => {
+    const up = (event: PointerEvent) => {
       const start = pending.current;
+      if (!start || (event.pointerId ?? 0) !== start.pointerId) return;
       const dragged = active.current;
       const drop = dropAtRef.current;
       pending.current = null;
@@ -165,7 +173,6 @@ export const RemoteFolderList = memo(function RemoteFolderList({
       dropAtRef.current = null;
       setDragPath(null);
       setDropAt(null);
-      if (!start) return;
       // 拖过一次就不再当成点击，避免松手顺带切到别的文件夹。
       suppressClick.current = !!dragged;
       if (!dragged || !drop || !onReorder) return;
@@ -222,6 +229,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
       className={`remote-folder-tree${dragPath ? " is-dragging" : ""}`}
       ref={hostRef}
       onPointerDown={beginDrag}
+      onDragStart={(event) => {
+        if (onReorder) event.preventDefault();
+      }}
       onClickCapture={(event) => {
         if (!suppressClick.current) return;
         suppressClick.current = false;
@@ -345,7 +355,7 @@ function FolderBranch({
       className={`remote-folder-row${dragPath === node.path ? " is-dragging" : ""}${dropClass}`}
       data-folder-path={node.path}
       data-folder-parent={parentPath}
-      data-folder-reorder={node.folder ? "true" : undefined}
+      data-folder-reorder={node.folder || hasChildren ? "true" : undefined}
     >
       {hasChildren ? (
         <CollapsibleTrigger asChild>

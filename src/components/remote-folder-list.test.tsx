@@ -402,3 +402,107 @@ it("给了自定义顺序就按顺序渲染，不被角色优先级和名称排�
   await act(async () => root.unmount());
   host.remove();
 });
+
+it("R26：带子夹的父目录斜向拖动到同层后面，整棵子树一起移动且重建树保持新顺序", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onReorder = vi.fn();
+  const folders: RemoteFolder[] = [
+    {
+      accountId: "a",
+      name: "Work",
+      displayName: "Work",
+      delimiter: "/",
+      selectable: true,
+    },
+    {
+      accountId: "a",
+      name: "Work/Alpha",
+      displayName: "Work/Alpha",
+      delimiter: "/",
+      selectable: true,
+    },
+    {
+      accountId: "a",
+      name: "Work/Beta",
+      displayName: "Work/Beta",
+      delimiter: "/",
+      selectable: true,
+    },
+    {
+      accountId: "a",
+      name: "Personal",
+      displayName: "Personal",
+      delimiter: "/",
+      selectable: true,
+    },
+  ];
+  await act(async () =>
+    root.render(
+      <RemoteFolderList
+        folders={folders}
+        selected=""
+        onSelect={() => {}}
+        order={["Work", "Work/Alpha", "Work/Beta", "Personal"]}
+        onReorder={onReorder}
+      />,
+    ),
+  );
+  const topRows = [
+    ...host.querySelectorAll<HTMLElement>(
+      '.remote-folder-row[data-folder-parent=""]',
+    ),
+  ];
+  expect(topRows.map((r) => r.dataset.folderPath)).toEqual([
+    "Work",
+    "Personal",
+  ]);
+  topRows.forEach((row, index) => {
+    row.getBoundingClientRect = () =>
+      ({ top: index * 24, height: 24, bottom: index * 24 + 24 }) as DOMRect;
+  });
+  const fire = (type: string, node: Element, clientX: number, clientY: number) =>
+    act(async () => {
+      node.dispatchEvent(
+        new MouseEvent(type, { bubbles: true, button: 0, clientX, clientY }),
+      );
+    });
+  // 斜向拖动 Work（横向偏移 +6px，纵向拖到 Personal 下半部）→ Work 整棵子树移到 Personal 之后。
+  await fire("pointerdown", topRows[0].querySelector(".folder-item")!, 20, 12);
+  await fire("pointermove", topRows[0], 26, 44);
+  await fire("pointerup", topRows[0], 26, 44);
+
+  expect(onReorder).toHaveBeenCalledWith([
+    "Personal",
+    "Work",
+    "Work/Alpha",
+    "Work/Beta",
+  ]);
+
+  // 用持久化后的新顺序重渲染：Personal 必须在 Work 前面（不回弹）。
+  const nextOrder = onReorder.mock.calls[0][0] as string[];
+  await act(async () =>
+    root.render(
+      <RemoteFolderList
+        folders={folders}
+        selected=""
+        onSelect={() => {}}
+        order={nextOrder}
+        onReorder={onReorder}
+      />,
+    ),
+  );
+  const afterTopRows = [
+    ...host.querySelectorAll<HTMLElement>(
+      '.remote-folder-row[data-folder-parent=""]',
+    ),
+  ];
+  expect(afterTopRows.map((r) => r.dataset.folderPath)).toEqual([
+    "Personal",
+    "Work",
+  ]);
+  await act(async () => root.unmount());
+  host.remove();
+});

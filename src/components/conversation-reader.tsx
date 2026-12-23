@@ -180,7 +180,6 @@ function Turn({
   subjectContainer?: HTMLElement | null;
   onAddWorkItem?: (item: WorkItem) => void;
 }) {
-  const [localActions, setLocalActions] = useState<HTMLDivElement | null>(null);
   const [detail, setDetail] = useState<Detail | null>(selected);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -328,7 +327,6 @@ function Turn({
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
-        {!selected && <div className="shrink-0" ref={setLocalActions} />}
       </div>
       <Card className={`conversation-bubble ${detail?.html ? "has-html" : ""}`}>
         <TurnRecipients
@@ -378,7 +376,7 @@ function Turn({
               body={detail.mail.body}
               encrypted={!!detail.pgp?.encrypted}
               title={t("reader.conversation.messageBody", { value0: mail.id })}
-              actionsContainer={selected ? translationActions : localActions}
+              actionsContainer={translationActions}
               onOpenLink={onLink}
             />
           </>
@@ -459,15 +457,20 @@ function QuickReply({
           ? signatureContent(account.id, signature)
           : undefined;
         setDraft(
-          existing || {
-            ...newDraft(account.id),
-            format: "plain",
-            signature: signatureField,
-            replyAnchorId: target.mail.id,
-            ...replyHeaders(target.mail),
-            ...recipients,
-            subject: `Re: ${target.mail.subject.replace(/^(Re|Fwd):\s*/i, "")}`,
-          },
+          existing
+            ? {
+                ...existing,
+                signature: existing.signature ?? signatureField,
+              }
+            : {
+                ...newDraft(account.id),
+                format: "plain",
+                signature: signatureField,
+                replyAnchorId: target.mail.id,
+                ...replyHeaders(target.mail),
+                ...recipients,
+                subject: `Re: ${target.mail.subject.replace(/^(Re|Fwd):\s*/i, "")}`,
+              },
         );
         setReady(true);
       })
@@ -545,6 +548,7 @@ function QuickReply({
       setDraft({
         ...newDraft(draft.accountId),
         format: "plain",
+        signature: draft.signature,
         replyAnchorId: target.mail.id,
         ...replyHeaders(target.mail),
         to: draft.to,
@@ -1155,32 +1159,7 @@ export function ConversationReader({
       !selected.mail.references?.length);
   useEffect(() => {
     const root = scrollRef.current;
-    if (!root || showSingle || typeof IntersectionObserver === "undefined")
-      return;
-    const turns = Array.from(
-      root.querySelectorAll<HTMLElement>("article[data-mail-id]"),
-    );
-    if (!turns.length) return;
-    const ratios = new Map<string, number>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.mailId;
-          if (id) ratios.set(id, entry.intersectionRatio);
-        }
-        let best = "";
-        let bestRatio = 0;
-        for (const [id, ratio] of ratios) {
-          if (ratio > bestRatio) {
-            best = id;
-            bestRatio = ratio;
-          }
-        }
-        if (best) setReadingId(best);
-      },
-      { root, threshold: [0, 0.15, 0.35, 0.55, 0.75, 1] },
-    );
-    turns.forEach((turn) => observer.observe(turn));
+    if (!root || showSingle) return;
     const clicked = (event: Event) => {
       const target = event.target as HTMLElement | null;
       const turn = target?.closest<HTMLElement>("article[data-mail-id]");
@@ -1188,8 +1167,36 @@ export function ConversationReader({
       if (id) setReadingId(id);
     };
     root.addEventListener("pointerdown", clicked, true);
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      const turns = Array.from(
+        root.querySelectorAll<HTMLElement>("article[data-mail-id]"),
+      );
+      if (turns.length) {
+        const ratios = new Map<string, number>();
+        observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const id = (entry.target as HTMLElement).dataset.mailId;
+              if (id) ratios.set(id, entry.intersectionRatio);
+            }
+            let best = "";
+            let bestRatio = 0;
+            for (const [id, ratio] of ratios) {
+              if (ratio > bestRatio) {
+                best = id;
+                bestRatio = ratio;
+              }
+            }
+            if (best) setReadingId(best);
+          },
+          { root, threshold: [0, 0.15, 0.35, 0.55, 0.75, 1] },
+        );
+        turns.forEach((turn) => observer!.observe(turn));
+      }
+    }
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       root.removeEventListener("pointerdown", clicked, true);
     };
   }, [messages, showSingle, scrollRef, selected.mail.id]);

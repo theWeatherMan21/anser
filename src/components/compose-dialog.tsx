@@ -684,18 +684,27 @@ export function ComposeDialog({
     }
     const plain = richMode
       ? htmlToText(value.html || "") || value.body
-      : value.body;
+      : format === "html"
+        ? htmlToText(value.source || value.html || "") || value.body
+        : format === "markdown"
+          ? value.source || value.body
+          : value.body;
     const text = plain.trim();
     if (!text) {
-      setTranslateError(t("compose.translateEmptyBody"));
+      const message = t("compose.translateEmptyBody");
+      setTranslateError(message);
+      toast.error(message);
       return;
     }
+    const requestDraftId = value.id;
+    const requestFormat = format;
     setTranslating(true);
     setTranslateError("");
     try {
       const config = await call<{ revision: string } | null>(
         "get_translation_settings",
       );
+      if (latest.current?.id !== requestDraftId) return;
       if (!config)
         throw new Error(t("reader.translation.saveModelConfigurationSettings"));
       const paragraphs = text.split(/\n\s*\n/);
@@ -717,18 +726,27 @@ export function ComposeDialog({
             translationLanguages[translateTarget] ?? translateTarget,
         },
       );
+      // 防止异步翻译返回时草稿已切换或关闭，误覆盖另一封邮件正文。
+      if (latest.current?.id !== requestDraftId) return;
       const merged = parts
         .map(
           (part) =>
             translated.find((item) => item.id === part.id)?.text ?? part.text,
         )
         .join("\n\n");
-      update({
-        body: merged,
-        html: format === "html" ? value.html : textToHtml(merged),
-      });
+      if (requestFormat === "markdown") {
+        update({ source: merged, ...compileSource(merged, "markdown") });
+      } else if (requestFormat === "html") {
+        const translatedHtml = textToHtml(merged);
+        update({ source: translatedHtml, body: merged, html: translatedHtml });
+      } else if (requestFormat === "plain") {
+        update({ body: merged, html: "" });
+      } else {
+        update({ body: merged, html: textToHtml(merged) });
+      }
       setEditorRevision((revision) => revision + 1);
     } catch (error) {
+      if (latest.current?.id !== requestDraftId) return;
       // A failed translation used to only set the tooltip text of the toolbar
       // button, which reads as "nothing happened" when the button is a glyph.
       setTranslateError(String(error));

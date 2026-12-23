@@ -471,16 +471,17 @@ export default function App({
     [savingQuotePreference, setSavingQuotePreference] = useState(false);
   const aiPreference = useAiPreference(demo);
   const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>({});
+  const folderOrderSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const showWorkbenchRef = useRef(showWorkbench);
   const taskPanelExpansion = useRef(new Map<string, boolean>());
   showWorkbenchRef.current = showWorkbench;
   const theme = useTheme();
   const dark = theme.dark;
-  // 侧边栏文件夹顺序：拖完立刻生效，再异步落盘到 preferences。
+  // 侧边栏文件夹顺序：拖完立刻生效，再按顺序串行落盘到 preferences，防止连续拖拽竞态覆盖。
   const saveFolderOrder = (accountId: string, names: string[]) => {
     setFolderOrder((current) => ({ ...current, [accountId]: names }));
-    void (async () => {
-      try {
+    folderOrderSaveQueue.current = folderOrderSaveQueue.current
+      .then(async () => {
         const preferences = await call<Preferences>("get_preferences");
         await call("save_preferences", {
           preferences: {
@@ -491,10 +492,10 @@ export default function App({
             },
           },
         });
-      } catch (error) {
+      })
+      .catch((error) => {
         toast.error(String(error));
-      }
-    })();
+      });
   };
   useEffect(() => {
     let live = true;

@@ -212,19 +212,28 @@ function sameParentList(
   return null;
 }
 
-function folderNameOf(tree: FolderNode[], path: string): string | null {
-  const walk = (nodes: FolderNode[]): string | null => {
-    for (const node of nodes) {
-      if (node.path === path) return node.folder?.name ?? null;
-      const found = walk(node.children);
-      if (found) return found;
-    }
-    return null;
+function findNode(tree: FolderNode[], path: string): FolderNode | null {
+  for (const node of tree) {
+    if (node.path === path) return node;
+    const found = findNode(node.children, path);
+    if (found) return found;
+  }
+  return null;
+}
+
+function subtreeFolderNames(node: FolderNode): string[] {
+  const names: string[] = [];
+  const walk = (current: FolderNode) => {
+    if (current.folder) names.push(current.folder.name);
+    for (const child of current.children) walk(child);
   };
-  return walk(tree);
+  walk(node);
+  return names;
 }
 
 // 把 from 挪到 to 的前面/后面，返回完整的文件夹名序列（同父才允许，跨层不动）。
+// 带子夹的父节点（含虚拟容器）连同整棵子树一起移动，避免子夹仍排在前面导致
+// remoteFolderTree 重建时把父节点拉回原位。
 export function moveFolderInOrder(
   tree: FolderNode[],
   from: string,
@@ -233,20 +242,28 @@ export function moveFolderInOrder(
 ): string[] | null {
   if (from === to) return null;
   if (!sameParentList(tree, from, to)) return null;
-  const names: string[] = [];
+  const fromNode = findNode(tree, from);
+  const toNode = findNode(tree, to);
+  if (!fromNode || !toNode) return null;
+  const fromNames = subtreeFolderNames(fromNode);
+  const toNames = subtreeFolderNames(toNode);
+  if (!fromNames.length || !toNames.length) return null;
+
+  const allNames: string[] = [];
   const walk = (nodes: FolderNode[]) => {
     for (const node of nodes) {
-      if (node.folder) names.push(node.folder.name);
+      if (node.folder) allNames.push(node.folder.name);
       walk(node.children);
     }
   };
   walk(tree);
-  const fromName = folderNameOf(tree, from);
-  const toName = folderNameOf(tree, to);
-  if (!fromName || !toName) return null;
-  const rest = names.filter((name) => name !== fromName);
-  const index = rest.indexOf(toName);
+
+  const moving = new Set(fromNames);
+  const rest = allNames.filter((name) => !moving.has(name));
+  const targetAnchor =
+    place === "before" ? toNames[0] : toNames[toNames.length - 1];
+  const index = rest.indexOf(targetAnchor);
   if (index < 0) return null;
-  rest.splice(place === "before" ? index : index + 1, 0, fromName);
+  rest.splice(place === "before" ? index : index + 1, 0, ...fromNames);
   return rest;
 }

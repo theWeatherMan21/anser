@@ -89,7 +89,9 @@ export function replyRecipients(
   const to = unique(reply, true);
   // Replying to your own sent message targets its original recipients.
   if (all || !to.length) to.push(...unique(originalTo, !all));
-  const cc = all ? unique(detail.cc ?? []) : [];
+  const cc = all
+    ? unique(detail.cc ?? parseAddresses(detail.mail.cc || ""))
+    : [];
   return {
     to: to.map(formatAddress).join(", "),
     cc: cc.map(formatAddress).join(", "),
