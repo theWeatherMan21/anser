@@ -51,23 +51,35 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
     }
     i
 }
+/// RFC 5322 Message-ID 域名部分大小写不敏感；统一折叠域名为小写，避免
+/// Foxmail / Exmail / Exchange 转发改写域名大小写导致同一会话断链。
+pub(crate) fn normalize_msg_id_token(token: &str) -> String {
+    if let Some((local, domain)) = token.rsplit_once('@') {
+        if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+            return format!("{local}@{}", domain.to_ascii_lowercase());
+        }
+    }
+    token.to_string()
+}
+
+/// 正常业务长会话（如 40 封往来邮件）的 `References` 常含 10–50 个 Message-ID；
+/// 只有超过 50 个的异常系统邮件才截断到最近 12 个直接祖先，既不把 40 封长线程
+/// 在中间缺封时拆成孤立单封，又防止几百个无关历史 ID 合并成巨型线程。
+pub(crate) fn reference_tokens(references: &[String]) -> &[String] {
+    const MAX_FULL_REFERENCES: usize = 50;
+    const TAIL_FALLBACK_REFERENCES: usize = 12;
+    if references.len() > MAX_FULL_REFERENCES {
+        &references[references.len() - TAIL_FALLBACK_REFERENCES..]
+    } else {
+        references
+    }
+}
+
 fn index(links: &[Link]) -> Index {
     let mut parents: Vec<_> = (0..links.len()).collect();
     let mut owners = HashMap::new();
     for (i, link) in links.iter().enumerate() {
-        // A normal reply chain is short. Some system-generated mail carries the
-        // whole mailbox history in References; honouring every token there
-        // merged thousands of unrelated messages into one giant "conversation",
-        // so for those oversized headers only the direct parent counts.
-        let long_references = link.references.len() > 3;
-        let parent_tokens: &[String] = if long_references {
-            link.references
-                .last()
-                .map(std::slice::from_ref)
-                .unwrap_or(&[])
-        } else {
-            &link.references
-        };
+        let parent_tokens = reference_tokens(&link.references);
         for token in std::iter::once(&link.message_id)
             .chain(std::iter::once(&link.server_message_id))
             .chain(&link.in_reply_to)
@@ -76,7 +88,7 @@ fn index(links: &[Link]) -> Index {
         {
             // Missing ancestors are still valid shared links. Account IDs form
             // part of the key, even when two mailboxes receive the same MIME.
-            let key = (link.account_id.clone(), token.clone());
+            let key = (link.account_id.clone(), normalize_msg_id_token(token));
             if let Some(&other) = owners.get(&key) {
                 let a = root(&mut parents, i);
                 let b = root(&mut parents, other);
@@ -433,7 +445,10 @@ impl Store {
 
     fn conversation_inner(&self, id: &str, include_body: bool) -> Result<Vec<Mail>> {
         let selected = self.mail(id)?;
-        self.ensure_conversation_graph_for(Some(id))?;
+        let rebuilt = self.ensure_conversation_graph_for(Some(id))?;
+        if !rebuilt {
+            let _ = self.heal_live_thread_for(&selected);
+        }
         let db = self.db()?;
         let group = db
             .query_row(
@@ -498,6 +513,286 @@ impl Store {
         out.sort_by(chronological);
         Ok(out)
     }
+
+    /// 点击会话时若后台正在同步/启动预热跳过全库重算，对目标邮件做一次亚毫秒级增量合并：
+    /// 先只读检查是否存在匹配的已有会话根，仅在确实需要合并（如历史遗留孤立单封）时才短锁落库。
+    pub(crate) fn heal_live_thread_for(&self, mail: &Mail) -> Result<bool> {
+        let needs_heal = {
+            let db = self.db()?;
+            let current_root: Option<String> = db
+                .query_row(
+                    "SELECT root FROM conversation_members WHERE mail_id=?1",
+                    [&mail.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            let roots = matched_roots_for_mail(&db, mail)?;
+            current_root.is_none()
+                || roots
+                    .iter()
+                    .any(|r| Some(r.as_str()) != current_root.as_deref())
+        };
+        if !needs_heal {
+            return Ok(false);
+        }
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let merged = link_message_live_in(&tx, mail)?.is_some();
+        tx.commit().map_err(err)?;
+        if merged {
+            self.clear_live_graph_caches();
+        }
+        Ok(merged)
+    }
+
+    /// 列表在启动预热期或全夹同步期间跳过 37 万行全库重算时，对最近 120 封 `count=1`
+    /// 且带有 `In-Reply-To`/`References` 的孤立单封做一次按修订号去重的快速自愈，
+    /// 让刚收到的回信与旧版遗留的孤立单封在列表首屏即刻显示真实会话数与附件标记。
+    pub(crate) fn heal_recent_unlinked_singletons(&self, revision: i64) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        if self.healed_graph_revision.load(Ordering::Acquire) == revision {
+            return Ok(false);
+        }
+        let to_heal: Vec<Mail> = {
+            let db = self.db()?;
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT ml.data, cm.root
+                     FROM conversation_counts cc
+                     JOIN conversation_members cm ON cm.root=cc.root AND cm.trashed=cc.trashed
+                     JOIN message_listing ml ON ml.id=cm.mail_id
+                     WHERE cc.trashed=0 AND cc.count=1
+                     ORDER BY cc.last_instant DESC
+                     LIMIT 120",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?;
+            let mut candidates = Vec::new();
+            for row in rows {
+                let (data, current_root) = row.map_err(err)?;
+                let Ok(mail) = serde_json::from_str::<Mail>(&data) else {
+                    continue;
+                };
+                if mail.in_reply_to.is_empty() && mail.references.is_empty() {
+                    continue;
+                }
+                let roots = matched_roots_for_mail(&db, &mail)?;
+                if roots.iter().any(|r| r != &current_root) {
+                    candidates.push(mail);
+                }
+            }
+            candidates
+        };
+        if !to_heal.is_empty() {
+            let mut db = self.db()?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            for mail in &to_heal {
+                let _ = link_message_live_in(&tx, mail);
+            }
+            tx.commit().map_err(err)?;
+            self.clear_live_graph_caches();
+        }
+        self.healed_graph_revision.store(revision, Ordering::Release);
+        Ok(!to_heal.is_empty())
+    }
+
+    fn clear_live_graph_caches(&self) {
+        if let Ok(mut c) = self.folder_candidates_cache.lock() {
+            *c = None;
+        }
+        if let Ok(mut c) = self.conv_total_cache.lock() {
+            *c = None;
+        }
+    }
+}
+
+fn collect_mail_tokens(mail: &Mail) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in std::iter::once(&mail.message_id)
+        .chain(std::iter::once(&mail.server_message_id))
+        .chain(&mail.in_reply_to)
+        .chain(reference_tokens(&mail.references))
+        .filter(|t| !t.is_empty())
+    {
+        if seen.insert(raw.clone()) {
+            out.push(raw.clone());
+        }
+        let norm = normalize_msg_id_token(raw);
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn matched_roots_for_mail(db: &rusqlite::Connection, mail: &Mail) -> Result<Vec<String>> {
+    let mut roots = HashSet::new();
+    if let Some(current) = db
+        .prepare_cached("SELECT root FROM conversation_members WHERE mail_id=?1")
+        .map_err(err)?
+        .query_row([&mail.id], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(err)?
+    {
+        roots.insert(current);
+    }
+    let tokens = collect_mail_tokens(mail);
+    if tokens.is_empty() {
+        let mut sorted: Vec<String> = roots.into_iter().collect();
+        sorted.sort();
+        return Ok(sorted);
+    }
+    let mut by_mid = db
+        .prepare_cached(
+            "SELECT DISTINCT cm.root
+             FROM message_listing ml
+             JOIN conversation_members cm ON cm.mail_id=ml.id
+             WHERE ml.account_id=?1 AND json_extract(ml.data,'$.messageId')=?2",
+        )
+        .map_err(err)?;
+    let mut by_smid = db
+        .prepare_cached(
+            "SELECT DISTINCT cm.root
+             FROM message_listing ml
+             JOIN conversation_members cm ON cm.mail_id=ml.id
+             WHERE ml.account_id=?1
+               AND COALESCE(NULLIF(json_extract(ml.data,'$.serverMessageId'),''),json_extract(ml.data,'$.messageId'))=?2",
+        )
+        .map_err(err)?;
+    for token in &tokens {
+        for r in by_mid
+            .query_map(rusqlite::params![&mail.account_id, token], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(err)?
+        {
+            roots.insert(r.map_err(err)?);
+        }
+        for r in by_smid
+            .query_map(rusqlite::params![&mail.account_id, token], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(err)?
+        {
+            roots.insert(r.map_err(err)?);
+        }
+    }
+    let mut sorted: Vec<String> = roots.into_iter().collect();
+    sorted.sort();
+    Ok(sorted)
+}
+
+/// 在单封入库或增量修复事务内 O(1) 索引关联现有会话：
+/// 1) 尊重 `readable_listing`（隔离目录不进入会话表）；
+/// 2) 走 `listing_message_id` / `listing_server_message_id` 索引把新回信并入已有 `root`（含跨碎片合并）；
+/// 3) 精确重算该 `root` 的 `conversation_counts` 与 `conversation_folder_index`，保证同步期间列表与阅读区立即可见完整 40 封会话。
+pub(crate) fn link_message_live_in(
+    tx: &rusqlite::Connection,
+    mail: &Mail,
+) -> Result<Option<String>> {
+    let readable: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM readable_listing WHERE id=?1)")
+        .map_err(err)?
+        .query_row([&mail.id], |r| r.get(0))
+        .map_err(err)?;
+    if !readable {
+        return Ok(None);
+    }
+    let doc: Option<(i64, String, String, Option<f64>)> = tx
+        .prepare_cached(
+            "SELECT trashed,account_id,source_folder,instant FROM search_documents WHERE mail_id=?1",
+        )
+        .map_err(err)?
+        .query_row([&mail.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .map_err(err)?;
+    let Some((trashed, account_id, source_folder, instant)) = doc else {
+        return Ok(None);
+    };
+    let roots = matched_roots_for_mail(tx, mail)?;
+    let target_root = roots.first().cloned().unwrap_or_else(|| mail.id.clone());
+    tx.prepare_cached(
+        "INSERT INTO conversation_members(mail_id,root,trashed,account_id,source_folder,instant)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(mail_id) DO UPDATE SET
+           root=excluded.root,
+           trashed=excluded.trashed,
+           account_id=excluded.account_id,
+           source_folder=excluded.source_folder,
+           instant=excluded.instant",
+    )
+    .map_err(err)?
+    .execute(rusqlite::params![
+        mail.id,
+        target_root,
+        trashed,
+        account_id,
+        source_folder,
+        instant
+    ])
+    .map_err(err)?;
+    for old_root in &roots {
+        if old_root == &target_root {
+            continue;
+        }
+        tx.prepare_cached("UPDATE conversation_members SET root=?1 WHERE root=?2")
+            .map_err(err)?
+            .execute(rusqlite::params![target_root, old_root])
+            .map_err(err)?;
+        tx.prepare_cached("DELETE FROM conversation_counts WHERE root=?1")
+            .map_err(err)?
+            .execute([old_root])
+            .map_err(err)?;
+        tx.prepare_cached("DELETE FROM conversation_folder_index WHERE root=?1")
+            .map_err(err)?
+            .execute([old_root])
+            .map_err(err)?;
+    }
+    tx.prepare_cached("DELETE FROM conversation_counts WHERE root=?1")
+        .map_err(err)?
+        .execute([&target_root])
+        .map_err(err)?;
+    tx.prepare_cached(
+        "INSERT INTO conversation_counts(root,trashed,count,last_instant,source_folder)
+         SELECT cm.root,cm.trashed,COUNT(*),MAX(d.instant),
+           COALESCE((SELECT d2.source_folder FROM conversation_members cm2
+                     JOIN search_documents d2 ON d2.mail_id=cm2.mail_id
+                     WHERE cm2.root=cm.root AND cm2.trashed=cm.trashed
+                     ORDER BY d2.instant DESC LIMIT 1),'')
+         FROM conversation_members cm
+         JOIN search_documents d ON d.mail_id=cm.mail_id
+         WHERE cm.root=?1
+         GROUP BY cm.root,cm.trashed",
+    )
+    .map_err(err)?
+    .execute([&target_root])
+    .map_err(err)?;
+    tx.prepare_cached("DELETE FROM conversation_folder_index WHERE root=?1")
+        .map_err(err)?
+        .execute([&target_root])
+        .map_err(err)?;
+    tx.prepare_cached(
+        "INSERT INTO conversation_folder_index(root,account_id,source_folder,last_instant)
+         SELECT DISTINCT cm.root,d.account_id,d.source_folder,
+           MAX(d.instant) OVER (PARTITION BY cm.root,d.account_id,d.source_folder)
+         FROM conversation_members cm
+         JOIN search_documents d ON d.mail_id=cm.mail_id
+         WHERE cm.root=?1",
+    )
+    .map_err(err)?
+    .execute([&target_root])
+    .map_err(err)?;
+    Ok(Some(target_root))
 }
 
 #[cfg(test)]
@@ -532,5 +827,120 @@ mod tests {
         assert_eq!(graph.counts[&(graph.roots["a"].clone(), false)], 3);
         assert_ne!(graph.roots["a"], graph.roots["foreign"]);
         assert_ne!(graph.roots["a"], graph.roots["unrelated"]);
+    }
+
+    #[test]
+    fn forty_message_chain_with_missing_immediate_parent_still_links_to_conversation() {
+        let mut links = Vec::new();
+        let mut refs: Vec<String> = Vec::new();
+        for i in 1..=38 {
+            let mid = format!("<m{i}@winpax.cn>");
+            let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
+            let mut item = link(&format!("id-{i:02}"), &mid, &ref_slices);
+            if let Some(prev) = refs.last() {
+                item.in_reply_to = vec![prev.clone()];
+            }
+            links.push(item);
+            refs.push(mid);
+        }
+        // 第 39 封缺失（未同步或网关改写），第 40 封 References 含全部 39 个 ID（>3），
+        // 且域名大小写混合；必须仍归入原 38 封会话（总计 39 封），绝不拆成孤立单封。
+        refs.push("<missing-39@winpax.cn>".into());
+        let ref_slices: Vec<&str> = refs.iter().map(String::as_str).collect();
+        let mut latest = link("id-40", "<m40@WINPAX.CN>", &ref_slices);
+        latest.in_reply_to = vec!["<missing-39@winpax.cn>".into()];
+        links.push(latest);
+
+        let graph = index(&links);
+        assert_eq!(graph.roots["id-40"], graph.roots["id-01"]);
+        assert_eq!(graph.counts[&(graph.roots["id-01"].clone(), false)], 39);
+    }
+
+    #[test]
+    fn live_ingest_during_sweep_links_reply_and_heals_legacy_singleton() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf()).unwrap();
+        let a = crate::tests::account();
+        store.save_account(&a).unwrap();
+
+        let mut refs: Vec<String> = Vec::new();
+        for i in 1..=10 {
+            let mid = format!("<chain-{i}@winpax.cn>");
+            let mut raw = format!(
+                "From: sender{i}@winpax.cn\r\nTo: me@example.com\r\nSubject: Re: MR2616-SF021\r\nDate: Wed, 23 Dec 2026 16:{i:02}:00 +0800\r\nMessage-ID: {mid}\r\n"
+            );
+            if let Some(prev) = refs.last() {
+                raw.push_str(&format!("In-Reply-To: {prev}\r\n"));
+                raw.push_str(&format!("References: {}\r\n", refs.join(" ")));
+            }
+            raw.push_str(&format!("\r\nBody {i}\r\n"));
+            store
+                .ingest(&a, "INBOX", &format!("7:{i}"), raw.as_bytes(), false)
+                .unwrap();
+            refs.push(mid);
+        }
+        crate::paging::materialize_graph(&store.db().unwrap()).unwrap();
+
+        // 1) 同步活跃期间（sweep_active=true，不触发全库 materialize_graph）新到第 11 封回信，
+        //    哪怕中间隔了一封缺失的 <missing-parent@winpax.cn>，也必须立刻并入 11 封会话。
+        crate::network::set_sweep_active(true);
+        let reply11 = format!(
+            "From: jared@winpax.cn\r\nTo: me@example.com\r\nSubject: Re: Re: MR2616-SF021\r\nDate: Wed, 23 Dec 2026 17:14:00 +0800\r\nMessage-ID: <chain-11@winpax.cn>\r\nIn-Reply-To: <missing-parent@winpax.cn>\r\nReferences: {} <missing-parent@winpax.cn>\r\n\r\n发票请查收\r\n",
+            refs.join(" ")
+        );
+        store
+            .ingest(&a, "INBOX", "7:11", reply11.as_bytes(), false)
+            .unwrap();
+        let id11: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND folder='INBOX' AND remote_id='7:11'",
+                [&a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let conv11 = store.conversation_listing(&id11).unwrap();
+        assert_eq!(conv11.len(), 11, "同步期新到回信应立刻并入完整 11 封会话");
+        assert_eq!(conv11.last().unwrap().id, id11);
+
+        // 2) 模拟旧版遗留在库里的孤立单封（conversation_members 把它写成 root=mail_id, count=1），
+        //    验证列表首屏与点击打开都能亚毫秒级自愈回完整会话。
+        {
+            let db = store.db().unwrap();
+            db.execute(
+                "UPDATE conversation_members SET root=mail_id WHERE mail_id=?1",
+                [&id11],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO conversation_counts(root,trashed,count,last_instant,source_folder)
+                 SELECT mail_id,trashed,1,instant,source_folder FROM search_documents WHERE mail_id=?1",
+                [&id11],
+            )
+            .unwrap();
+            store
+                .healed_graph_revision
+                .store(-1, std::sync::atomic::Ordering::Release);
+        }
+        let mut q = crate::tests::query();
+        q.account_id = a.id.clone();
+        q.remote_folder = "INBOX".into();
+        let page = store
+            .mail_page(&crate::paging::PageRequest {
+                query: q,
+                cursor: String::new(),
+                date_from: String::new(),
+                date_before: String::new(),
+            })
+            .unwrap();
+        crate::network::set_sweep_active(false);
+        assert_eq!(page.snapshot.messages.len(), 1);
+        assert_eq!(page.snapshot.messages[0].id, id11);
+        assert_eq!(
+            page.snapshot.messages[0].conversation_count, 11,
+            "历史遗留孤立单封应在首屏列表自愈并显示真实会话数 11"
+        );
+        assert_eq!(store.conversation_listing(&id11).unwrap().len(), 11);
     }
 }

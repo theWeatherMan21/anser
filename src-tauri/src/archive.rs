@@ -691,14 +691,14 @@ pub fn parse(
         in_reply_to: message_ids(
             &parsed
                 .headers
-                .get_first_value("In-Reply-To")
-                .unwrap_or_default(),
+                .get_all_values("In-Reply-To")
+                .join(" "),
         ),
         references: message_ids(
             &parsed
                 .headers
-                .get_first_value("References")
-                .unwrap_or_default(),
+                .get_all_values("References")
+                .join(" "),
         ),
         conversation_id: String::new(),
         conversation_count: 0,

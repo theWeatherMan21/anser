@@ -244,19 +244,28 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
     }
     tx.commit().map_err(err)
 }
+fn startup_warm() -> bool {
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        < 90
+}
+
 impl Store {
     pub(crate) fn ensure_conversation_graph(&self) -> Result<()> {
-        self.ensure_conversation_graph_for(None)
+        self.ensure_conversation_graph_for(None).map(|_| ())
     }
 
-    pub(crate) fn ensure_conversation_graph_for(&self, mail_id: Option<&str>) -> Result<()> {
+    /// 返回 `true` 表示刚刚执行了全库重建，`false` 表示复用了现有投影（需要调用方按需做单封增量自愈）。
+    pub(crate) fn ensure_conversation_graph_for(&self, mail_id: Option<&str>) -> Result<bool> {
         let db = self.db()?;
         if graph_revision(&db)? != projection_revision(&db)? {
-            // 同步活跃期间（大库 >5000 封）绝不在点击邮件时触发全库 37 万行
+            // 同步活跃期间或启动 90s 预热期内（大库 >5000 封）绝不在点击邮件时触发全库 37 万行
             // materialize_graph（曾导致点击任意邮件卡死 15–30 秒抢写锁）：
-            // 若目标邮件已在实时写入的 conversation_members 中，直接复用现有投影，
-            // 同步结束统一合并。
-            if crate::network::sweep_active() {
+            // 由 conversation_inner 在返回前对目标邮件执行亚毫秒级增量合并，同步结束再统一核对。
+            if crate::network::sweep_active() || startup_warm() {
                 let has_member = match mail_id {
                     Some(id) => db
                         .query_row(
@@ -272,13 +281,14 @@ impl Store {
                         .query_row("SELECT COUNT(*)<=5000 FROM messages", [], |r| r.get(0))
                         .unwrap_or(false);
                     if !small {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
             materialize_graph(&db)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 fn date_bound(input: &str) -> Result<Option<f64>> {
@@ -1686,26 +1696,33 @@ impl Store {
             // 于是 27 万行删了重插，用户面对 29 秒空白窗口（实测
             // boot.first-refresh 到 mail_page 之间整整 29 秒没有任何输出）。
             // 首屏先用现有投影渲染，重建交给同步结束后的后台。
-            static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let warm = STARTED
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs()
-                < 90;
-            if !skip_graph_rebuild
-                && !crate::network::sweep_active()
-                && mode == ListMode::Conversations
-                && graph_revision(&tx)? != projection_revision(&tx)?
-            {
-                // 预热窗口只对大库让路（27 万行重建 = 29 秒空白）。小库重建是
-                // 毫秒级，禁掉它反而让隔离/删除后的投影长期不更新。
-                let small: bool = tx
-                    .query_row("SELECT COUNT(*)<=5000 FROM messages", [], |r| r.get(0))
-                    .unwrap_or(false);
-                if !(warm && !small) {
+            let warm = startup_warm();
+            let graph_rev = graph_revision(&tx)?;
+            let proj_rev = projection_revision(&tx)?;
+            if !skip_graph_rebuild && mode == ListMode::Conversations {
+                if graph_rev != proj_rev {
+                    let small: bool = tx
+                        .query_row("SELECT COUNT(*)<=5000 FROM messages", [], |r| r.get(0))
+                        .unwrap_or(false);
+                    if !crate::network::sweep_active() && !(warm && !small) {
+                        drop(tx);
+                        materialize_graph(&db)?;
+                        continue;
+                    }
+                }
+                // 即使处于启动预热期、全夹同步期，或旧版曾因 long_references>3 把某封回信
+                // 存成孤立单封，每个修订号做一次亚毫秒级自愈，确保列表立刻显示真实会话数。
+                if self
+                    .healed_graph_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != proj_rev
+                {
                     drop(tx);
-                    materialize_graph(&db)?;
-                    continue;
+                    if self.heal_recent_unlinked_singletons(proj_rev)? {
+                        continue;
+                    }
+                    let tx = db.transaction().map_err(err)?;
+                    return read(&tx, revision);
                 }
             }
             return read(&tx, revision);

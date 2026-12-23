@@ -97,6 +97,8 @@ pub struct Store {
     /// 文件夹专用分页路径的「次级来源」候选集：(修订号, 键, 已排序候选)。
     pub(crate) folder_candidates_cache:
         Arc<Mutex<Option<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
+    /// 启动预热/同步期间已完成孤立单封增量自愈的投影修订号。
+    pub(crate) healed_graph_revision: Arc<std::sync::atomic::AtomicI64>,
 }
 
 /// server-total 键的两种形态：
@@ -389,6 +391,7 @@ impl Store {
             conv_total_cache: Arc::new(Mutex::new(None)),
             conv_total_inflight: Arc::new(Mutex::new(None)),
             folder_candidates_cache: Arc::new(Mutex::new(None)),
+            healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
         };
         let db = s.db()?;
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
@@ -1597,36 +1600,12 @@ impl Store {
         if let Some(extra) = extra {
             apply_header_extra(tx, a, folder, remote, extra)?;
         }
-        // 同步期间跳过全库 27 万行 materialize_graph，但新入库邮件必须立刻写入临时会话投影，
-        // 否则用户在「按对话」模式下直到整轮全夹扫描结束前完全看不到刚收下来的新邮件。
-        // 不更新 graph_projection.revision，同步收尾后仍会统一合并线程关系。
+        // 同步期间跳过全库 37 万行 materialize_graph，但新入库邮件必须立刻按
+        // In-Reply-To / References 索引归入已有会话（而非写死成孤立单封），
+        // 保证用户收到新回信后 1 秒内在列表与阅读区都能看到完整会话记录。
+        // 不更新 graph_projection.revision，同步收尾后仍会做全库兜底核对。
         if is_new || upgraded {
-            let _ = tx.execute(
-                "INSERT OR IGNORE INTO conversation_members(mail_id,root,trashed,account_id,source_folder,instant)
-                 SELECT mail_id,mail_id,trashed,account_id,source_folder,instant
-                 FROM search_documents WHERE mail_id=?1",
-                params![mail.id],
-            );
-            let _ = tx.execute(
-                "INSERT OR IGNORE INTO conversation_counts(root,trashed,count,last_instant,source_folder)
-                 SELECT mail_id,trashed,1,instant,source_folder
-                 FROM search_documents WHERE mail_id=?1",
-                params![mail.id],
-            );
-            let _ = tx.execute(
-                "INSERT INTO conversation_folder_index(root,account_id,source_folder,last_instant)
-                 SELECT cm.root,d.account_id,d.source_folder,d.instant
-                 FROM conversation_members cm
-                 JOIN search_documents d ON d.mail_id=cm.mail_id
-                 WHERE cm.mail_id=?1
-                 ON CONFLICT(root,account_id,source_folder) DO UPDATE SET
-                   last_instant=CASE
-                     WHEN excluded.last_instant IS NULL THEN conversation_folder_index.last_instant
-                     WHEN conversation_folder_index.last_instant IS NULL OR excluded.last_instant > conversation_folder_index.last_instant THEN excluded.last_instant
-                     ELSE conversation_folder_index.last_instant
-                   END",
-                params![mail.id],
-            );
+            let _ = crate::conversation::link_message_live_in(tx, &mail);
         }
         Ok(Ingested {
             is_new,
