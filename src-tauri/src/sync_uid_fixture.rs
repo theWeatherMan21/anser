@@ -109,24 +109,27 @@ fn serve(
     commands: Arc<Mutex<Vec<String>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    // 同轮有限重连（DoD③）：服务器必须能接受重连后的新会话。这里循环
-    // accept 直到测试方给出停止信号；每个会话独立处理，断连故障默认只
-    // 发生一次（触发后自动清除，模拟服务器恢复）。
     let _ = listener.set_nonblocking(true);
+    let mut workers = Vec::new();
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
+            break;
         }
         match listener.accept() {
             Ok((socket, _)) => {
                 let _ = socket.set_nonblocking(false);
-                handle_session(socket, folders.clone(), commands.clone());
+                let f = folders.clone();
+                let c = commands.clone();
+                workers.push(std::thread::spawn(move || handle_session(socket, f, c)));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => return,
+            Err(_) => break,
         }
+    }
+    for w in workers {
+        let _ = w.join();
     }
 }
 
@@ -306,6 +309,8 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
                         .map(|p| p + 4)
                         .unwrap_or(raw.len());
                     let header = &raw[..end];
+                    let body_text = &raw[end..];
+                    let wants_text = items_upper.contains("BODY.PEEK[TEXT]");
                     seq += 1;
                     out.extend_from_slice(
                         format!(
@@ -317,6 +322,12 @@ fn handle_session(socket: TcpStream, folders: FolderState, commands: Arc<Mutex<V
                         .as_bytes(),
                     );
                     out.extend_from_slice(header);
+                    if wants_text {
+                        out.extend_from_slice(
+                            format!(" BODY[TEXT]<0> {{{}}}\r\n", body_text.len()).as_bytes(),
+                        );
+                        out.extend_from_slice(body_text);
+                    }
                     out.extend_from_slice(b")\r\n");
                     if folder.drop_after_header == Some(uid) {
                         // 与 BODY 断连同款的一次性语义：触发后清除标记。
@@ -1611,5 +1622,163 @@ fn sync_batch_and_zero_write_fast_path_perf_verify() {
 
     eprintln!(
         "[sync-perf] 50-full-batch={first_ms:.2}ms (body_rtts={body_fetches}) repeat-noop={repeat_ms:.2}ms flags_noop={flags_noop_ms:.2}ms reconcile_noop={reconcile_noop_ms:.2}ms"
+    );
+}
+
+fn sync_account_parallel(
+    store: &Store,
+    account: &Account,
+    folders: &FolderState,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    allow_workers: bool,
+) -> (crate::models::Result<u32>, Vec<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_folders = folders.clone();
+    let server_commands = commands.clone();
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        serve(listener, server_folders, server_commands, server_stop)
+    });
+    let connect_session = move |attempts: u32| -> crate::models::Result<imap::Session<TcpStream>> {
+        let mut last = String::from("未知错误");
+        for _ in 0..=attempts {
+            match TcpStream::connect(address) {
+                Ok(socket) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let client = imap::Client::new(socket);
+                    return client
+                        .login("fixture", "fixture-only")
+                        .map_err(|(error, _)| error.to_string());
+                }
+                Err(e) => last = e.to_string(),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(last)
+    };
+    let mut session = connect_session(10).unwrap();
+    let mut reconnect = || connect_session(10);
+    let worker_factory =
+        |_ctrl: &Arc<crate::idle::ConnectionControl>| -> crate::models::Result<imap::Session<TcpStream>> {
+            if !allow_workers {
+                return Err("NO Too many concurrent connections".into());
+            }
+            connect_session(5)
+        };
+    let result = crate::network::sync_with_same_round_reconnect_parallel(
+        store,
+        account,
+        &mut session,
+        updated,
+        only,
+        None,
+        &mut reconnect,
+        Some(&worker_factory),
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(session);
+    let _ = server.join();
+    let written = commands.lock().unwrap().clone();
+    (result, written)
+}
+
+#[test]
+fn parallel_multi_connection_full_and_header_sync_verify() {
+    // 1) 完整正文夹：120 封经多连接并行流水线同步（零漏零多、严格只读、真实多连接并发）。
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().into()).unwrap();
+    let mut acc = fixture_account("parallel-full");
+    acc.save_locally = true;
+    store.save_account(&acc).unwrap();
+    let full_uids: Vec<u32> = (1..=120).collect();
+    let full_folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 88, &full_uids)]));
+    let t_full = std::time::Instant::now();
+    let (res_full, cmds_full) = sync_account_parallel(&store, &acc, &full_folders, &|| {}, None, true);
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res_full.unwrap(), 120);
+    assert_read_only(&cmds_full, "parallel-full");
+    let full_logins = cmds_full.iter().filter(|c| c.contains("LOGIN")).count();
+    assert!(
+        full_logins >= 3,
+        "120 封完整正文应启动多条并发工作连接（实际 LOGIN={full_logins}）"
+    );
+    assert_folder_matches(
+        &acc,
+        &full_folders.lock().unwrap()[0],
+        &local_uids(&store, &acc, "INBOX", 88),
+        "parallel-full",
+    );
+
+    // 2) 头部归档夹：320 封经多连接并行同步，最新 250 封带正文预览，更早 70 封走纯 HEADER.FIELDS
+    //    跳过 BODY.PEEK[TEXT]，且不得写进 preview_backoff（保留按需补全能力）。
+    let mut header_acc = fixture_account("parallel-header");
+    header_acc.save_locally = false;
+    store.save_account(&header_acc).unwrap();
+    let header_uids: Vec<u32> = (1..=320).collect();
+    let header_folders: FolderState = Arc::new(Mutex::new(vec![FixtureFolder::new(
+        "Archive",
+        99,
+        &header_uids,
+    )]));
+    let t_hdr = std::time::Instant::now();
+    let (res_hdr, cmds_hdr) =
+        sync_account_parallel(&store, &header_acc, &header_folders, &|| {}, None, true);
+    let hdr_ms = t_hdr.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res_hdr.unwrap(), 320);
+    assert_read_only(&cmds_hdr, "parallel-header");
+    let hdr_logins = cmds_hdr.iter().filter(|c| c.contains("LOGIN")).count();
+    assert!(
+        hdr_logins >= 3,
+        "320 封头部夹应启动多条并发工作连接（实际 LOGIN={hdr_logins}）"
+    );
+    let with_text_cmds = cmds_hdr
+        .iter()
+        .filter(|c| c.contains("HEADER.FIELDS") && c.contains("BODY.PEEK[TEXT]"))
+        .count();
+    let header_only_cmds = cmds_hdr
+        .iter()
+        .filter(|c| c.contains("HEADER.FIELDS") && !c.contains("BODY.PEEK[TEXT]"))
+        .count();
+    assert!(
+        with_text_cmds >= 1 && header_only_cmds >= 1,
+        "前 250 封应带预览、更早 70 封应走纯 HEADER.FIELDS（with_text={with_text_cmds}, header_only={header_only_cmds}）"
+    );
+    assert_folder_matches(
+        &header_acc,
+        &header_folders.lock().unwrap()[0],
+        &local_uids(&store, &header_acc, "Archive", 99),
+        "parallel-header",
+    );
+
+    // 3) 自适应降级：服务端拒绝全部额外并发连接时，自动无缝回退主连接完成 100% 同步。
+    let mut fallback_acc = fixture_account("parallel-fallback");
+    fallback_acc.save_locally = true;
+    store.save_account(&fallback_acc).unwrap();
+    let fb_uids: Vec<u32> = (1..=30).collect();
+    let fb_folders: FolderState =
+        Arc::new(Mutex::new(vec![FixtureFolder::new("INBOX", 66, &fb_uids)]));
+    let (res_fb, cmds_fb) =
+        sync_account_parallel(&store, &fallback_acc, &fb_folders, &|| {}, None, false);
+    assert_eq!(res_fb.unwrap(), 30);
+    assert_read_only(&cmds_fb, "parallel-fallback");
+    assert_folder_matches(
+        &fallback_acc,
+        &fb_folders.lock().unwrap()[0],
+        &local_uids(&store, &fallback_acc, "INBOX", 66),
+        "parallel-fallback",
+    );
+
+    eprintln!(
+        "[parallel-sync-perf] 120-full={full_ms:.2}ms (conns={full_logins}) 320-header={hdr_ms:.2}ms (conns={hdr_logins} preview_batches={with_text_cmds} header_only_batches={header_only_cmds})"
     );
 }

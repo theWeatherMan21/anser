@@ -1060,6 +1060,7 @@ export default function App({
     window.addEventListener(mailAiSettingsEvent, open);
     return () => window.removeEventListener(mailAiSettingsEvent, open);
   }, []);
+  const syncProgressTickRef = useRef<() => void>(() => {});
   useEffect(() => {
     if (!native) return;
     let live = true;
@@ -1078,11 +1079,11 @@ export default function App({
       }>("sync_progress")
         .then((next) => {
           if (!live) return;
-          // 浅比较：后端每 2 秒回一个全新对象，直接 set 会让 App 顶层状态
-          // 每 2 秒变一次，整棵界面树（200 行列表）跟着重算，WebKit 渲染
-          // 进程就是这么被打满的。值没变就沿用旧对象，React 直接跳过。
+          // 浅比较：补齐 folder/index 字段，值没变沿用旧对象跳过重渲。
           setSyncProgress((prev) =>
             prev.active === next.active &&
+            prev.folder === next.folder &&
+            prev.index === next.index &&
             prev.round === next.round &&
             prev.folders === next.folders &&
             prev.server_total === next.server_total &&
@@ -1096,13 +1097,14 @@ export default function App({
         })
         .catch(() => {});
     };
+    syncProgressTickRef.current = tick;
     tick();
-    const timer = setInterval(tick, 5000);
+    const timer = setInterval(tick, syncProgress.active ? 1000 : 5000);
     return () => {
       live = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [syncProgress.active]);
   // Keep the bar on screen between rounds: hiding it the instant `active`
   // drops made it flash at every folder boundary.
   useEffect(() => {
@@ -1120,7 +1122,10 @@ export default function App({
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
       const a = await listen<{ accountEmail: string }>(
         "sync-progress",
-        ({ payload }) => setSyncEmail(payload.accountEmail),
+        ({ payload }) => {
+          setSyncEmail(payload.accountEmail);
+          syncProgressTickRef.current();
+        },
       );
       const b = await listen("mail-updated", () => {
         setSyncEmail("");
@@ -3216,7 +3221,8 @@ export default function App({
                   </TooltipTrigger>
                   <TooltipContent>{t("app.alphaPreview")}</TooltipContent>
                 </Tooltip>
-                {syncVisible && syncProgress.folders > 0 && (
+                {syncVisible &&
+                  (syncProgress.active || syncProgress.folders > 0) && (
                   <div
                     key={syncProgress.round}
                     className="sync-overlay"
@@ -3227,14 +3233,46 @@ export default function App({
                       <div
                         className="sync-overlay-fill"
                         style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round(
-                              (syncProgress.index /
-                                Math.max(1, syncProgress.folders)) *
-                                100,
-                            ),
-                          )}%`,
+                          width: `${
+                            !syncProgress.totals_pending &&
+                            syncProgress.all_server_total > 0
+                              ? Math.min(
+                                  100,
+                                  Math.max(
+                                    4,
+                                    Math.round(
+                                      (syncProgress.all_local_total /
+                                        syncProgress.all_server_total) *
+                                        100,
+                                    ),
+                                  ),
+                                )
+                              : syncProgress.server_total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.max(
+                                      4,
+                                      Math.round(
+                                        (syncProgress.local_total /
+                                          syncProgress.server_total) *
+                                          100,
+                                      ),
+                                    ),
+                                  )
+                                : syncProgress.folders > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.max(
+                                        6,
+                                        Math.round(
+                                          (syncProgress.index /
+                                            Math.max(1, syncProgress.folders)) *
+                                            100,
+                                        ),
+                                      ),
+                                    )
+                                  : 12
+                          }%`,
                         }}
                       />
                     </div>
@@ -3246,11 +3284,15 @@ export default function App({
                         {t("app.syncingMessages")}
                         {syncProgress.folder ? ` · ${syncProgress.folder}` : ""}
                       </span>
-                      <span>
-                        {syncProgress.index} / {syncProgress.folders}
-                      </span>
+                      {syncProgress.folders > 0 && (
+                        <span>
+                          {syncProgress.index} / {syncProgress.folders}
+                        </span>
+                      )}
                     </div>
-                    {syncProgress.server_total > 0 && (
+                    {(syncProgress.server_total > 0 ||
+                      syncProgress.all_server_total > 0 ||
+                      syncProgress.totals_pending) && (
                       <div
                         className="sync-overlay-totals"
                         title={

@@ -1351,11 +1351,15 @@ fn sync_scope(
         let now = std::time::Instant::now();
         if last_update
             .get()
-            .is_none_or(|last: std::time::Instant| now.duration_since(last).as_millis() >= 1000)
+            .is_none_or(|last: std::time::Instant| now.duration_since(last).as_millis() >= 500)
         {
             last_update.set(Some(now));
             notifications::received(store, app, &prior, checkpoint.get());
             checkpoint.set(notifications::checkpoint(store));
+            let _ = app.emit(
+                "sync-progress",
+                serde_json::json!({ "accountEmail": prior.email }),
+            );
             let _ = app.emit("mail-updated", ());
         }
     };
@@ -1574,14 +1578,138 @@ where
     }
 }
 
+fn run_sync_all_loop_parallel<F>(
+    store: &Store,
+    max_rounds: u32,
+    sync_account: F,
+) -> SyncAllOutcome
+where
+    F: Fn(Account) -> (u32, Option<String>) + Sync,
+{
+    let mut added = 0u32;
+    let mut rounds = 0u32;
+    let mut errors = Vec::new();
+    let mut cancelled = network::sync_cancelled();
+    let mut budget_exhausted = false;
+
+    if cancelled {
+        return SyncAllOutcome {
+            added,
+            rounds,
+            status: "cancelled".into(),
+            errors,
+            totals_pending: sync_totals_pending(store),
+        };
+    }
+
+    loop {
+        if rounds >= max_rounds {
+            budget_exhausted = true;
+            break;
+        }
+        let accounts = match store.accounts() {
+            Ok(list) => list.into_iter().filter(|a| a.enabled).collect::<Vec<_>>(),
+            Err(error) => {
+                errors.push(error);
+                break;
+            }
+        };
+        rounds += 1;
+        errors.clear();
+        let _ = store.set_setting("sync-backlog", "0");
+        let mut round_added = 0u32;
+        if accounts.len() <= 1 {
+            for account in accounts {
+                if network::sync_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let email = account.email.clone();
+                let (saved, error) = sync_account(account);
+                round_added = round_added.saturating_add(saved);
+                if let Some(err_msg) = error {
+                    errors.push(format!("{email}：{err_msg}"));
+                }
+            }
+        } else {
+            // 多账号并行同步（同时推进，不再等第一个账号全部跑完才开始第二个账号）。
+            let results: Vec<(String, u32, Option<String>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = accounts
+                    .into_iter()
+                    .map(|account| {
+                        let email = account.email.clone();
+                        let f = &sync_account;
+                        scope.spawn(move || {
+                            if network::sync_cancelled() {
+                                return (email, 0u32, None);
+                            }
+                            let (saved, error) = f(account);
+                            (email, saved, error)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (String::new(), 0, Some("账号同步线程异常".into())))
+                    })
+                    .collect()
+            });
+            for (email, saved, error) in results {
+                round_added = round_added.saturating_add(saved);
+                if let Some(err_msg) = error {
+                    if email.is_empty() {
+                        errors.push(err_msg);
+                    } else {
+                        errors.push(format!("{email}：{err_msg}"));
+                    }
+                }
+            }
+        }
+        log_sync_round(store, rounds, round_added, &mut added);
+        if network::sync_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let has_backlog = store
+            .setting("sync-backlog")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if !has_backlog || (round_added == 0 && !errors.is_empty()) {
+            break;
+        }
+    }
+
+    let totals_pending = sync_totals_pending(store);
+    let status = if cancelled {
+        "cancelled"
+    } else if !errors.is_empty() || budget_exhausted {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    SyncAllOutcome {
+        added,
+        rounds,
+        status: status.into(),
+        errors,
+        totals_pending,
+    }
+}
+
 fn sync_all_with_options(
     store: &Store,
     app: &tauri::AppHandle,
     include_watched_inbox: bool,
 ) -> SyncAllOutcome {
+    // 进入同步即刻点亮进度状态，避免建连/LIST 期间侧栏空白让用户以为没在同步。
+    network::begin_sync_connecting();
+    let _ = app.emit("sync-progress", serde_json::json!({ "accountEmail": "" }));
     let outcome = {
         let _sweep_guard = SweepActiveGuard::enter();
-        run_sync_all_loop(store, MAX_SYNC_ALL_ROUNDS, |account| {
+        let outcome = run_sync_all_loop_parallel(store, MAX_SYNC_ALL_ROUNDS, |account| {
             let watched_inbox = include_watched_inbox
                 && account.protocol == "imap"
                 && realtime::inbox_watched(&account.id);
@@ -1605,8 +1733,11 @@ fn sync_all_with_options(
                 Some(account_errors.join("；"))
             };
             (saved, error)
-        })
+        });
+        network::clear_sync_progress();
+        outcome
     };
+    let _ = app.emit("sync-progress", serde_json::json!({ "accountEmail": "" }));
     // 只有本轮真正有新入库时才做全量 TRUNCATE checkpoint；零新增轮次仅在 WAL > 16MB 时轻摊。
     if outcome.added > 0 {
         if let Err(e) = store.checkpoint_wal() {
@@ -3245,9 +3376,8 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             });
             std::thread::spawn(move || {
-                // 首屏优先：给首屏渲染留出 3 秒窗口（连接池+快路径后冷启动已压到 1 秒内），
-                // 避免以前 25 秒空等让用户感觉打开 App 迟迟不开始收信。
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                // 打开 App 即刻开始同步（0 延迟）：连接池与快路径已让首屏渲染 <1s，
+                // TLS 建连在后台线程并行跑不占本地 SQLite 锁，不再空等。
                 let mut schedule = productivity::SyncSchedule::default();
                 loop {
                     let now = chrono::Utc::now().timestamp();
@@ -3257,22 +3387,37 @@ pub fn run() {
                         .sync_interval_minutes as i64
                         * 60;
                     // 还有历史邮件没下完（上轮有文件夹到点让出）：不歇，立刻接着收。
-                    if store
+                    let has_backlog = store
                         .setting("sync-backlog")
                         .ok()
                         .flatten()
-                        .is_some_and(|v| v == "1")
-                    {
+                        .is_some_and(|v| v == "1");
+                    if has_backlog {
                         interval = 0;
                     }
                     // A clock gap during sleep triggers an immediate catch-up round.
+                    let mut had_error = false;
                     if schedule.due(now, interval) {
                         if let Ok(_guard) = gate.try_lock() {
-                            let _ = sync_all(&store, &handle);
+                            if sync_all(&store, &handle).is_err() {
+                                had_error = true;
+                            }
                             schedule.completed(chrono::Utc::now().timestamp());
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    let still_backlog = !network::sync_cancelled()
+                        && store
+                            .setting("sync-backlog")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v == "1");
+                    if still_backlog {
+                        if had_error {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                    }
                 }
             });
             Ok(())

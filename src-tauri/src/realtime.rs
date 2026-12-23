@@ -272,8 +272,8 @@ fn spawn_worker(
 
 pub fn start(store: Store, app: tauri::AppHandle, control: Arc<RealtimeControl>) {
     thread::spawn(move || {
-        // 首屏优先：给首屏渲染留出 3 秒窗口（不再空等 25 秒），让实时监听更快上线。
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        // 留出 500ms 让启动即跑的 sync_all 先进入 SweepActiveGuard，避免首轮抢连。
+        std::thread::sleep(std::time::Duration::from_millis(500));
         let mut workers = HashMap::<String, Worker>::new();
         let mut retired = Vec::<JoinHandle<()>>::new();
         let mut revision = control.revision.load(Ordering::Acquire);
@@ -287,7 +287,7 @@ pub fn start(store: Store, app: tauri::AppHandle, control: Arc<RealtimeControl>)
                     retired.push(worker.thread);
                 }
                 retired.retain(|handle| !handle.is_finished());
-                thread::sleep(Duration::from_secs(30));
+                thread::sleep(Duration::from_secs(2));
                 continue;
             }
             let restarted = control.revision.load(Ordering::Acquire);

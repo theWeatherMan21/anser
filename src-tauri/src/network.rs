@@ -1280,6 +1280,9 @@ pub(crate) fn sync_imap_scope<T: std::io::Read + Write>(
         Err("夹具未提供重连闭包".into())
     })
 }
+pub(crate) type ParallelWorkerFactory<'a, T> =
+    &'a (dyn Fn(&Arc<ConnectionControl>) -> Result<imap::Session<T>> + Sync);
+
 /// 同轮有限重连：传输中断后不再弃轮，重建会话并重扫全部文件夹补齐断点——
 /// 已收文件夹按 sources 幂等跳过，不会重复下载；重连前清游标，保证断点
 /// 文件夹一定在重扫范围内；额度（3 次）用尽必须显式报「本轮收取未完成」，
@@ -1347,6 +1350,78 @@ pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
     }
 }
 
+/// 同轮有限重连 + 多连接并行拉取流水线入口：供生产全夹同步、单夹刷新与并发夹具共用。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_with_same_round_reconnect_parallel<T: std::io::Read + Write + Send + 'static>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    control: Option<&Arc<ConnectionControl>>,
+    mut reconnect: impl FnMut() -> Result<imap::Session<T>>,
+    worker_factory: Option<ParallelWorkerFactory<'_, T>>,
+) -> Result<u32> {
+    const SAME_ROUND_RECONNECTS: usize = 3;
+    let mut reconnects = 0usize;
+    let mut count = 0u32;
+    let cursor_key = format!("sync-cursor:{}", a.id);
+    loop {
+        let attempt = sync_imap_scope_controlled_accumulated_parallel(
+            store,
+            a,
+            session,
+            updated,
+            only,
+            control,
+            &mut count,
+            worker_factory,
+        );
+        match attempt {
+            Ok(()) => return Ok(count),
+            Err(reason)
+                if is_transport_failure(&reason)
+                    && reconnects < SAME_ROUND_RECONNECTS
+                    && !sync_cancelled()
+                    && !account_stopped(store, a) =>
+            {
+                reconnects += 1;
+                let _ = store.set_setting(&cursor_key, "");
+                store.log(&format!(
+                    "{} 传输中断（{reason}）；同轮有限重连 {reconnects}/{SAME_ROUND_RECONNECTS}，重连后重扫全部文件夹补齐断点",
+                    a.email
+                ))?;
+                match reconnect() {
+                    Ok(fresh) => {
+                        *session = fresh;
+                        continue;
+                    }
+                    Err(e) => {
+                        store.log(&format!("{} 同轮重连失败：{e}", a.email))?;
+                        return Err(format!(
+                            "{} 本轮收取未完成：同轮重连失败（{e}）；已收邮件已保留，缺项待下一轮补齐",
+                            a.email
+                        ));
+                    }
+                }
+            }
+            Err(_) if account_stopped(store, a) => {
+                return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+            }
+            Err(_) if sync_cancelled() => {
+                return Ok(count);
+            }
+            Err(reason) if is_transport_failure(&reason) => {
+                return Err(format!(
+                    "{} 本轮收取未完成：同轮重连额度用尽（{SAME_ROUND_RECONNECTS} 次后仍中断：{reason}）；已收邮件已保留，缺项待下一轮补齐",
+                    a.email
+                ));
+            }
+            other => return other.map(|()| count),
+        }
+    }
+}
+
 fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     store: &Store,
     a: &Account,
@@ -1360,6 +1435,7 @@ fn sync_imap_scope_controlled<T: std::io::Read + Write>(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
     store: &Store,
     a: &Account,
@@ -1368,6 +1444,77 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
     only: Option<&str>,
     control: Option<&Arc<ConnectionControl>>,
     count: &mut u32,
+) -> Result<()> {
+    sync_imap_scope_core(
+        store,
+        a,
+        session,
+        updated,
+        only,
+        control,
+        count,
+        None::<&dyn Fn(ParallelDispatch<'_>) -> Result<ParallelOutcome>>,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_imap_scope_controlled_accumulated_parallel<T: std::io::Read + Write + Send + 'static>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    control: Option<&Arc<ConnectionControl>>,
+    count: &mut u32,
+    worker_factory: Option<ParallelWorkerFactory<'_, T>>,
+) -> Result<()> {
+    let runner = worker_factory.map(|factory| {
+        move |req: ParallelDispatch<'_>| run_parallel_folder_pool(req, factory)
+    });
+    let runner_ref: Option<&dyn Fn(ParallelDispatch<'_>) -> Result<ParallelOutcome>> =
+        runner.as_ref().map(|f| f as &dyn Fn(ParallelDispatch<'_>) -> Result<ParallelOutcome>);
+    sync_imap_scope_core(store, a, session, updated, only, control, count, runner_ref)
+}
+
+enum ParallelWorkKind {
+    Headers(Vec<HeaderBatchItem>),
+    Full(Vec<FullBatchItem>),
+}
+
+struct ParallelDispatch<'a> {
+    store: &'a Store,
+    account: &'a Account,
+    folder: &'a str,
+    validity: u32,
+    work: ParallelWorkKind,
+    has_sync_failures: bool,
+    track_progress: bool,
+    control: Option<&'a Arc<ConnectionControl>>,
+    should_yield: &'a dyn Fn() -> bool,
+    folder_started: std::time::Instant,
+    count: &'a mut u32,
+    updated: &'a dyn Fn(),
+    remote_ids: &'a mut Vec<String>,
+    cached_flags: &'a mut Vec<(String, bool, bool)>,
+}
+
+struct ParallelOutcome {
+    partial: bool,
+    interrupted: bool,
+    fallback_headers: Vec<HeaderBatchItem>,
+    fallback_full: Vec<FullBatchItem>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_imap_scope_core<T: std::io::Read + Write>(
+    store: &Store,
+    a: &Account,
+    session: &mut imap::Session<T>,
+    updated: &impl Fn(),
+    only: Option<&str>,
+    control: Option<&Arc<ConnectionControl>>,
+    count: &mut u32,
+    parallel_runner: Option<&dyn Fn(ParallelDispatch<'_>) -> Result<ParallelOutcome>>,
 ) -> Result<()> {
     let scope_started = std::time::Instant::now();
     let mut selection_errors = Vec::new();
@@ -1415,6 +1562,9 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
     let mut any_partial = false;
     let mut server_mail_total: u32 = 0;
     let folder_count = folders.len() as u32;
+    if only.is_none() && folder_count > 0 {
+        begin_folder_progress("", 0, folder_count);
+    }
     for (position, folder) in folders.into_iter().enumerate() {
         let folder_index = position as u32 + 1;
         if only.is_some_and(|name| name != folder) {
@@ -1645,7 +1795,7 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
             // download: an INBOX notification has to be able to cut it short
             // without publishing a half-written batch.
             macro_rules! flush_header_batch {
-                () => {{
+                ($with_preview:expr) => {{
                     if !header_batch.is_empty() {
                         let registration = control
                             .map(|control| {
@@ -1660,6 +1810,7 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                             validity,
                             &header_batch,
                             has_sync_failures,
+                            $with_preview,
                             count,
                             updated,
                             &mut remote_ids,
@@ -1862,6 +2013,143 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     }
                 }};
             }
+            let mut header_new_seen = 0usize;
+            let mut ran_parallel = false;
+            if let (Some(v), Some(run_parallel)) = (validity, parallel_runner) {
+                let threshold = if folder_saves_bodies {
+                    FULL_PARALLEL_MIN_UIDS
+                } else {
+                    HEADER_PARALLEL_MIN_UIDS
+                };
+                if missing_estimate >= threshold {
+                    let current_acc = lookup.account(&a.id)?;
+                    if !current_acc.enabled || !current_acc.same_connection(a) {
+                        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                    }
+                    let mut p_headers = Vec::new();
+                    let mut p_full = Vec::new();
+                    for &uid in &ids {
+                        if local_uids.contains(&uid) {
+                            continue;
+                        }
+                        let stable_remote = format!("{v}:{uid}");
+                        let failure_key = stable_remote.clone();
+                        if bypassed.contains(&failure_key) || cooling.contains(&failure_key) {
+                            remote_ids.push(stable_remote);
+                            continue;
+                        }
+                        if lookup.source_available(&current_acc, &folder, &stable_remote)? {
+                            if has_sync_failures {
+                                let _ = store.clear_sync_failure(&a.id, &folder, &failure_key);
+                            }
+                            remote_ids.push(stable_remote.clone());
+                            if !folder_saves_bodies
+                                && preview_backfill < PREVIEW_BACKFILL_PER_FOLDER
+                                && lookup.preview_missing(&current_acc, &folder, &stable_remote)?
+                            {
+                                preview_backfill += 1;
+                                p_headers.push(HeaderBatchItem {
+                                    uid,
+                                    stable_remote: Some(stable_remote),
+                                    failure_key,
+                                    needs_header: false,
+                                    with_preview: true,
+                                });
+                            }
+                            continue;
+                        }
+                        if folder_saves_bodies {
+                            p_full.push(FullBatchItem {
+                                uid,
+                                stable_remote,
+                                failure_key,
+                            });
+                        } else {
+                            let with_preview = header_new_seen < HEADER_PREVIEW_NEWEST_LIMIT;
+                            header_new_seen += 1;
+                            p_headers.push(HeaderBatchItem {
+                                uid,
+                                stable_remote: Some(stable_remote),
+                                failure_key,
+                                needs_header: true,
+                                with_preview,
+                            });
+                        }
+                    }
+                    let ready_count = if folder_saves_bodies {
+                        p_full.len()
+                    } else {
+                        p_headers.len()
+                    };
+                    if ready_count >= threshold {
+                        ran_parallel = true;
+                        let work = if folder_saves_bodies {
+                            ParallelWorkKind::Full(p_full)
+                        } else {
+                            ParallelWorkKind::Headers(p_headers)
+                        };
+                        let outcome = run_parallel(ParallelDispatch {
+                            store,
+                            account: a,
+                            folder: &folder,
+                            validity: v,
+                            work,
+                            has_sync_failures,
+                            track_progress: only.is_none(),
+                            control,
+                            should_yield: &should_yield,
+                            folder_started,
+                            count,
+                            updated,
+                            remote_ids: &mut remote_ids,
+                            cached_flags: &mut cached_flags,
+                        })?;
+                        if outcome.interrupted {
+                            if account_stopped(store, a) {
+                                return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                            }
+                            store.log(&format!(
+                                "{} 新实时通知已到达，中断并行只读下载；未完整数据未保存，下轮继续",
+                                a.email
+                            ))?;
+                            return Ok(());
+                        }
+                        if outcome.partial {
+                            partial = true;
+                        }
+                        if !partial {
+                            for item in outcome.fallback_full {
+                                fetch_single_uid_full!(
+                                    item.uid,
+                                    Some(item.stable_remote),
+                                    item.failure_key
+                                );
+                            }
+                            if !outcome.fallback_headers.is_empty() {
+                                let mut with_prev = Vec::new();
+                                let mut without_prev = Vec::new();
+                                for item in outcome.fallback_headers {
+                                    if item.with_preview || !item.needs_header {
+                                        with_prev.push(item);
+                                    } else {
+                                        without_prev.push(item);
+                                    }
+                                }
+                                for chunk in with_prev.chunks(HEADER_BATCH_SIZE) {
+                                    header_batch.extend_from_slice(chunk);
+                                    flush_header_batch!(true);
+                                }
+                                for chunk in without_prev.chunks(HEADER_BATCH_SIZE) {
+                                    header_batch.extend_from_slice(chunk);
+                                    flush_header_batch!(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut header_batch_with_preview = true;
+            if !ran_parallel {
             for &uid in &ids {
                 // 已有的一律跳过，只把 UID 记进全集（reconcile 需要完整目录）。
                 if let Some(v) = validity {
@@ -1916,28 +2204,40 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                             && lookup.preview_missing(&current, &folder, remote)?
                         {
                             preview_backfill += 1;
+                            if !header_batch.is_empty() && !header_batch_with_preview {
+                                flush_header_batch!(header_batch_with_preview);
+                            }
+                            header_batch_with_preview = true;
                             header_batch.push(HeaderBatchItem {
                                 uid,
                                 stable_remote: Some(remote.clone()),
                                 failure_key: failure_key.clone(),
                                 needs_header: false,
+                                with_preview: true,
                             });
                             if header_batch.len() >= HEADER_BATCH_SIZE {
-                                flush_header_batch!();
+                                flush_header_batch!(header_batch_with_preview);
                             }
                         }
                         continue;
                     }
                 }
                 if !folder_saves_bodies {
+                    let want_preview = header_new_seen < HEADER_PREVIEW_NEWEST_LIMIT;
+                    header_new_seen += 1;
+                    if !header_batch.is_empty() && header_batch_with_preview != want_preview {
+                        flush_header_batch!(header_batch_with_preview);
+                    }
+                    header_batch_with_preview = want_preview;
                     header_batch.push(HeaderBatchItem {
                         uid,
                         stable_remote: stable_remote.clone(),
                         failure_key: failure_key.clone(),
                         needs_header: true,
+                        with_preview: want_preview,
                     });
                     if header_batch.len() >= HEADER_BATCH_SIZE {
-                        flush_header_batch!();
+                        flush_header_batch!(header_batch_with_preview);
                     }
                     continue;
                 }
@@ -1956,8 +2256,9 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                 }
                 fetch_single_uid_full!(uid, stable_remote, failure_key);
             }
+            }
             if !header_batch.is_empty() {
-                flush_header_batch!();
+                flush_header_batch!(header_batch_with_preview);
             }
             if !full_batch.is_empty() {
                 flush_full_batch!();
@@ -1965,6 +2266,9 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
             if only.is_some_and(|name| name.eq_ignore_ascii_case("INBOX")) {
                 let _ = store.log(&format!("{} 收件诊断：新邮件检查已完成，新增 {} 封，目录阶段 {} 毫秒；继续回读旧邮件状态", a.email, *count, scope_started.elapsed().as_millis()));
             }
+            // 未收完（取消 / 让出 / 本夹预算到点）的半轮跳过旧邮件 FLAGS 与日期回读，
+            // 避免大夹首次从 0 同步时每 5 分钟重复回读刚入库的数万封旧标记。
+            if !partial {
             if let Some(validity) = validity {
                 let cached = ids
                     .iter()
@@ -2086,6 +2390,7 @@ fn sync_imap_scope_controlled_accumulated<T: std::io::Read + Write>(
                     store.set_server_dates_batch(&a.id, &folder, &batch_dates)?;
                 }
             }
+            } // end if !partial
             // Only replace the current server locations after every fetch and
             // archive write succeeds. Prior local MIME files always remain.
             let current = store.account(&a.id)?;
@@ -2268,7 +2573,10 @@ fn sync_inner(store: &Store, a: &Account, updated: &impl Fn()) -> Result<u32> {
         let mut reconnect = || -> Result<imap::Session<TlsStream<TcpStream>>> {
             imap_session_using(a, &secret, Some(&control), |stream| stream)
         };
-        let result = sync_with_same_round_reconnect(
+        let worker_factory = |w_ctrl: &Arc<ConnectionControl>| -> Result<imap::Session<TlsStream<TcpStream>>> {
+            imap_session_using(a, &secret, Some(w_ctrl), |stream| stream)
+        };
+        let result = sync_with_same_round_reconnect_parallel(
             store,
             a,
             &mut session,
@@ -2276,6 +2584,7 @@ fn sync_inner(store: &Store, a: &Account, updated: &impl Fn()) -> Result<u32> {
             None,
             Some(&control),
             &mut reconnect,
+            Some(&worker_factory),
         );
         count = finish_readonly_sync(&mut session, &control, result)?;
     } else {
@@ -5999,9 +6308,9 @@ pub fn sync_folder_with_updates(
         return sync_with_updates(store, a, updated);
     }
     let started = std::time::Instant::now();
+    let secret = auth::credentials(a)?;
     let control = Arc::new(ConnectionControl::default());
-    let mut session =
-        imap_session_using(a, &auth::credentials(a)?, Some(&control), |stream| stream)?;
+    let mut session = imap_session_using(a, &secret, Some(&control), |stream| stream)?;
     if folder.eq_ignore_ascii_case("INBOX") {
         let _ = store.log(&format!(
             "{} 收件诊断：连接与认证 {} 毫秒",
@@ -6009,15 +6318,23 @@ pub fn sync_folder_with_updates(
             started.elapsed().as_millis()
         ));
     }
+    let worker_factory =
+        |w_ctrl: &Arc<ConnectionControl>| -> Result<imap::Session<TlsStream<TcpStream>>> {
+            imap_session_using(a, &secret, Some(w_ctrl), |stream| stream)
+        };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        sync_imap_scope_controlled(
+        let mut count = 0u32;
+        sync_imap_scope_controlled_accumulated_parallel(
             store,
             a,
             &mut session,
             &updated,
             Some(folder),
             Some(&control),
-        )
+            &mut count,
+            Some(&worker_factory),
+        )?;
+        Ok(count)
     }))
     .unwrap_or_else(|_| Err("邮件协议库处理响应异常；已下载的本地存档已保留".into()));
     clear_folder_progress();
@@ -7122,11 +7439,13 @@ fn decode_entities(text: &str) -> String {
         .replace("&ndash;", "–")
 }
 
+#[derive(Clone)]
 struct HeaderBatchItem {
     uid: u32,
     stable_remote: Option<String>,
     failure_key: String,
     needs_header: bool,
+    with_preview: bool,
 }
 
 #[derive(Clone)]
@@ -7141,13 +7460,18 @@ enum FullBatchOutcome {
     Interrupted,
 }
 
-/// 头部批次改为 100 封：兼顾冷读吞吐（单批 RTT 占比 <0.5%）与每 ~9 秒实时出信/涨进度，
-/// 同时把断连重传损失缩小 5 倍。
+/// 头部批次 100 封：兼顾吞吐与实时出信/涨进度；每夹最新 250 封附带正文预览，
+/// 更早的历史归档走纯 HEADER.FIELDS 省去服务器冷存储正文切片开销。
 const HEADER_BATCH_SIZE: usize = 100;
-/// 完整保存文件夹待收 ≥4 封时自动切入批量 `UID FETCH ... BODY.PEEK[]`，每批最多 16 封，
-/// 将网络 RTT 降 10–16×、SQLite 写事务降 40–60×。
+const HEADER_PREVIEW_NEWEST_LIMIT: usize = 250;
+const HEADER_PARALLEL_MIN_UIDS: usize = 120;
+const HEADER_PARALLEL_MAX_CONNS: usize = 6;
+/// 完整保存文件夹待收 ≥4 封走批量 `UID FETCH ... BODY.PEEK[]`（每批 16 封），
+/// ≥24 封自动启动多连接并行拉取（最多 8 条连接，事务外解析与落盘，单线程顺序提交 SQLite）。
 const FULL_BATCH_MIN_TRIGGER: usize = 4;
 const FULL_BATCH_MAX_COUNT: usize = 16;
+const FULL_PARALLEL_MIN_UIDS: usize = 24;
+const FULL_PARALLEL_MAX_CONNS: usize = 8;
 
 /// Live sweep progress for the sidebar bar. Written by the sync loop, read by
 /// the UI through the `sync_progress` command.
@@ -7196,6 +7520,30 @@ pub fn sync_progress() -> SyncProgress {
             totals_pending: false,
         });
     progress
+}
+
+pub fn begin_sync_connecting() {
+    use std::sync::atomic::Ordering;
+    let round = SYNC_ROUND.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        let previous = slot.clone();
+        *slot = Some(SyncProgress {
+            active: true,
+            folder: String::new(),
+            index: 0,
+            folders: 0,
+            round,
+            server_total: 0,
+            local_total: 0,
+            all_server_total: previous.as_ref().map_or(0, |p| p.all_server_total),
+            all_local_total: previous.as_ref().map_or(0, |p| p.all_local_total),
+            totals_pending: previous.as_ref().map_or(false, |p| p.totals_pending),
+        });
+    }
+}
+
+pub fn clear_sync_progress() {
+    clear_folder_progress();
 }
 
 fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
@@ -7303,6 +7651,990 @@ fn snippet_from_response(response: &[u8], uid: u32) -> Option<String> {
 /// messages, and one IMMEDIATE transaction per batch. The previous per-message
 /// path opened 6-8 connections and 2-3 write transactions per mail, which made
 /// every other writer fail with "database is locked" while a sweep ran.
+/// 多连接并行拉取 + 事务外多核解析/落盘 + 单写者流水线提交引擎。
+/// 1. 完整正文夹最多 8 条并发 IMAP 连接（每批 16 封），头部夹最多 6 条并发连接（每批 100 封）。
+/// 2. 自适应服务端连接上限：若部分工作连接建连/登录被拒，自动退让由存活连接吃完全部队列；
+///    若全部工作连接均建连失败，自动回退主连接单线完成，零掉信。
+/// 3. 单封/单批非传输异常自动收集为 fallback，由主连接走既有的单封 10 次重试与故障隔离。
+fn run_parallel_folder_pool<T: std::io::Read + Write + Send + 'static>(
+    req: ParallelDispatch<'_>,
+    open_worker: ParallelWorkerFactory<'_, T>,
+) -> Result<ParallelOutcome> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Mutex,
+    };
+    use std::time::Duration;
+
+    enum WorkChunk {
+        Headers {
+            items: Vec<HeaderBatchItem>,
+            with_preview: bool,
+            attempts: u8,
+        },
+        Full {
+            items: Vec<FullBatchItem>,
+            attempts: u8,
+        },
+    }
+
+    struct PreparedHeaderRow {
+        uid: u32,
+        failure_key: String,
+        remote: String,
+        needs_header: bool,
+        with_preview: bool,
+        preview: Option<String>,
+        had_text: bool,
+        prepared: Option<crate::store::PreparedIngest>,
+        read: bool,
+        star: bool,
+        size: Option<u32>,
+        attachments: Option<bool>,
+        cc: String,
+        priority: String,
+        sender_on_behalf_of: String,
+        server_date: Option<String>,
+        parse_error: Option<String>,
+    }
+
+    struct PreparedFullRow {
+        item: FullBatchItem,
+        prepared: crate::store::PreparedIngest,
+        read: bool,
+        star: bool,
+        has_flags: bool,
+        server_date: Option<String>,
+        size_mismatch: Option<(u32, usize)>,
+    }
+
+    enum WorkerMsg {
+        HeaderBatch {
+            rows: Vec<PreparedHeaderRow>,
+            fetch_ms: u64,
+        },
+        FullBatch {
+            rows: Vec<PreparedFullRow>,
+            fallback: Vec<FullBatchItem>,
+            fetch_ms: u64,
+        },
+        FallbackHeaders(Vec<HeaderBatchItem>),
+        FallbackFull(Vec<FullBatchItem>),
+    }
+
+    let store = req.store;
+    let account = req.account;
+    let folder = req.folder;
+    let validity = req.validity;
+    let has_sync_failures = req.has_sync_failures;
+    let track_progress = req.track_progress;
+    let parent_control = req.control;
+    let should_yield = req.should_yield;
+    let folder_started = req.folder_started;
+
+    let mut chunks = VecDeque::new();
+    let max_conns = match req.work {
+        ParallelWorkKind::Full(items) => {
+            for slice in items.chunks(FULL_BATCH_MAX_COUNT) {
+                chunks.push_back(WorkChunk::Full {
+                    items: slice.to_vec(),
+                    attempts: 0,
+                });
+            }
+            FULL_PARALLEL_MAX_CONNS
+        }
+        ParallelWorkKind::Headers(items) => {
+            let mut cur: Vec<HeaderBatchItem> = Vec::with_capacity(HEADER_BATCH_SIZE);
+            let mut cur_preview = true;
+            for item in items {
+                let want_prev = item.with_preview || !item.needs_header;
+                if !cur.is_empty() && (cur_preview != want_prev || cur.len() >= HEADER_BATCH_SIZE)
+                {
+                    chunks.push_back(WorkChunk::Headers {
+                        items: std::mem::take(&mut cur),
+                        with_preview: cur_preview,
+                        attempts: 0,
+                    });
+                }
+                cur_preview = want_prev;
+                cur.push(item);
+            }
+            if !cur.is_empty() {
+                chunks.push_back(WorkChunk::Headers {
+                    items: cur,
+                    with_preview: cur_preview,
+                    attempts: 0,
+                });
+            }
+            HEADER_PARALLEL_MAX_CONNS
+        }
+    };
+    if chunks.is_empty() {
+        return Ok(ParallelOutcome {
+            partial: false,
+            interrupted: false,
+            fallback_headers: Vec::new(),
+            fallback_full: Vec::new(),
+        });
+    }
+
+    let worker_count = max_conns.min(chunks.len()).max(1);
+    let total_chunks = chunks.len();
+    let queue = Mutex::new(chunks);
+    let stop_flag = AtomicBool::new(false);
+    let connected_workers = AtomicUsize::new(0);
+    let worker_controls: Mutex<Vec<Arc<ConnectionControl>>> = Mutex::new(Vec::new());
+    let last_transport_err: Mutex<Option<String>> = Mutex::new(None);
+    let account_template = store.account(&account.id)?;
+    if !account_template.enabled || !account_template.same_connection(account) {
+        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+    }
+    let mut header_account = account_template.clone();
+    header_account.save_locally = false;
+    let mut full_account = account_template.clone();
+    full_account.save_locally = true;
+
+    let shutdown_workers = || {
+        stop_flag.store(true, Ordering::Release);
+        if let Ok(list) = worker_controls.lock() {
+            for ctrl in list.iter() {
+                ctrl.stop();
+            }
+        }
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(worker_count * 2);
+    let mut fallback_headers: Vec<HeaderBatchItem> = Vec::new();
+    let mut fallback_full: Vec<FullBatchItem> = Vec::new();
+    let mut stopped_by_account = false;
+    let mut stopped_by_interrupt = false;
+    let mut stopped_by_partial = false;
+    let mut db_error: Option<String> = None;
+
+    let _ = store.log(&format!(
+        "{} 文件夹「{folder}」启动多连接并行同步：{worker_count} 路并发，共 {total_chunks} 批",
+        account.email
+    ));
+
+    let count = req.count;
+    let updated = req.updated;
+    let remote_ids = req.remote_ids;
+    let cached_flags = req.cached_flags;
+
+    std::thread::scope(|scope| {
+        for idx in 0..worker_count {
+            let tx = tx.clone();
+            let queue = &queue;
+            let stop_flag = &stop_flag;
+            let connected_workers = &connected_workers;
+            let worker_controls = &worker_controls;
+            let last_transport_err = &last_transport_err;
+            let header_account = &header_account;
+            let full_account = &full_account;
+            scope.spawn(move || {
+                // 轻微错峰建连（每路 40ms），避免瞬间并发登录触发服务端突发限流。
+                if idx > 0 {
+                    let delay_ms = (idx as u64) * 40;
+                    let mut slept = 0u64;
+                    while slept < delay_ms {
+                        if stop_flag.load(Ordering::Acquire) || sync_cancelled() {
+                            return;
+                        }
+                        let step = 20u64.min(delay_ms - slept);
+                        std::thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
+                }
+                let open_and_examine = |w_ctrl: &Arc<ConnectionControl>| -> Result<imap::Session<T>> {
+                    let mut sess = open_worker(w_ctrl)?;
+                    let mb = examine_verified(&mut sess, folder)?;
+                    if mb.uid_validity != Some(validity) {
+                        return Err("文件夹 UIDVALIDITY 已变更".into());
+                    }
+                    Ok(sess)
+                };
+                let mut w_ctrl = Arc::new(ConnectionControl::default());
+                if let Ok(mut list) = worker_controls.lock() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    list.push(w_ctrl.clone());
+                }
+                let mut sess = match open_and_examine(&w_ctrl) {
+                    Ok(s) => {
+                        connected_workers.fetch_add(1, Ordering::Relaxed);
+                        s
+                    }
+                    Err(e) => {
+                        if let Ok(mut slot) = last_transport_err.lock() {
+                            if slot.is_none() {
+                                *slot = Some(e.clone());
+                            }
+                        }
+                        let _ = store.log(&format!(
+                            "{} 文件夹「{folder}」并发连接 #{} 退让（{e}），由其余连接继续",
+                            account.email,
+                            idx + 1
+                        ));
+                        return;
+                    }
+                };
+                let mut reconnects_used = 0u8;
+                loop {
+                    if stop_flag.load(Ordering::Acquire) || sync_cancelled() || w_ctrl.stopped() {
+                        break;
+                    }
+                    let chunk = match queue.lock() {
+                        Ok(mut q) => q.pop_front(),
+                        Err(_) => break,
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    match chunk {
+                        WorkChunk::Headers {
+                            items,
+                            with_preview,
+                            attempts,
+                        } => {
+                            let uids: Vec<u32> = items.iter().map(|i| i.uid).collect();
+                            let set = format_uid_ranges(&uids);
+                            let query = if with_preview {
+                                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)"
+                            } else {
+                                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)])"
+                            };
+                            let t0 = std::time::Instant::now();
+                            crate::imap_trace::record_command(
+                                sess.trace_id(),
+                                &format!("UID FETCH {set} (headers)"),
+                            );
+                            let fetches = match sess.uid_fetch(set, query) {
+                                Ok(f) => {
+                                    crate::imap_trace::record_status(sess.trace_id(), "OK");
+                                    f
+                                }
+                                Err(e) => {
+                                    let msg = err(e);
+                                    if stop_flag.load(Ordering::Acquire) || w_ctrl.stopped() {
+                                        if let Ok(mut q) = queue.lock() {
+                                            q.push_front(WorkChunk::Headers {
+                                                items,
+                                                with_preview,
+                                                attempts,
+                                            });
+                                        }
+                                        break;
+                                    }
+                                    if is_transport_failure(&msg) {
+                                        if let Ok(mut slot) = last_transport_err.lock() {
+                                            *slot = Some(msg.clone());
+                                        }
+                                        if attempts < 2 {
+                                            if let Ok(mut q) = queue.lock() {
+                                                q.push_back(WorkChunk::Headers {
+                                                    items,
+                                                    with_preview,
+                                                    attempts: attempts + 1,
+                                                });
+                                            }
+                                        } else {
+                                            let _ = tx.send(WorkerMsg::FallbackHeaders(items));
+                                        }
+                                        if reconnects_used < 1
+                                            && !stop_flag.load(Ordering::Acquire)
+                                        {
+                                            reconnects_used += 1;
+                                            w_ctrl = Arc::new(ConnectionControl::default());
+                                            if let Ok(mut list) = worker_controls.lock() {
+                                                list.push(w_ctrl.clone());
+                                            }
+                                            match open_and_examine(&w_ctrl) {
+                                                Ok(fresh) => {
+                                                    sess = fresh;
+                                                    continue;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    let _ = tx.send(WorkerMsg::FallbackHeaders(items));
+                                    continue;
+                                }
+                            };
+                            let fetch_ms = t0.elapsed().as_millis() as u64;
+                            let by_uid: HashMap<u32, &HeaderBatchItem> =
+                                items.iter().map(|i| (i.uid, i)).collect();
+                            let mut rows = Vec::with_capacity(fetches.len());
+                            for fetch in fetches.iter() {
+                                let Some(uid) = fetch.uid else { continue };
+                                let Some(&item) = by_uid.get(&uid) else {
+                                    continue;
+                                };
+                                let hint = fetch.header().and_then(charset_from_header);
+                                let preview = if with_preview {
+                                    snippet_of_hinted(&fetch, hint)
+                                        .map(|text| crate::store::Store::tidy_preview(&text))
+                                        .filter(|text| !text.is_empty())
+                                } else {
+                                    None
+                                };
+                                let had_text = fetch.text().is_some();
+                                let remote = item
+                                    .stable_remote
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{validity}:{uid}"));
+                                if !item.needs_header {
+                                    rows.push(PreparedHeaderRow {
+                                        uid,
+                                        failure_key: item.failure_key.clone(),
+                                        remote,
+                                        needs_header: false,
+                                        with_preview,
+                                        preview,
+                                        had_text,
+                                        prepared: None,
+                                        read: false,
+                                        star: false,
+                                        size: fetch.size,
+                                        attachments: None,
+                                        cc: String::new(),
+                                        priority: String::new(),
+                                        sender_on_behalf_of: String::new(),
+                                        server_date: None,
+                                        parse_error: None,
+                                    });
+                                    continue;
+                                }
+                                let read = fetch
+                                    .flags()
+                                    .iter()
+                                    .any(|flag| matches!(flag, imap::types::Flag::Seen));
+                                let star = fetch
+                                    .flags()
+                                    .iter()
+                                    .any(|flag| matches!(flag, imap::types::Flag::Flagged));
+                                let attachments =
+                                    fetch.bodystructure().map(structure_has_attachment);
+                                let server_date =
+                                    fetch.internal_date().map(|date| date.to_rfc3339());
+                                match fetch.header() {
+                                    Some(header) => {
+                                        match (
+                                            store.prepare_ingest(header_account, folder, header),
+                                            archive::header_metadata(header).map_err(err),
+                                        ) {
+                                            (
+                                                Ok(prepared),
+                                                Ok((cc, priority, sender_on_behalf_of)),
+                                            ) => {
+                                                rows.push(PreparedHeaderRow {
+                                                    uid,
+                                                    failure_key: item.failure_key.clone(),
+                                                    remote,
+                                                    needs_header: true,
+                                                    with_preview,
+                                                    preview,
+                                                    had_text,
+                                                    prepared: Some(prepared),
+                                                    read,
+                                                    star,
+                                                    size: fetch.size,
+                                                    attachments,
+                                                    cc,
+                                                    priority,
+                                                    sender_on_behalf_of,
+                                                    server_date,
+                                                    parse_error: None,
+                                                });
+                                            }
+                                            (Err(e), _) | (_, Err(e)) => {
+                                                rows.push(PreparedHeaderRow {
+                                                    uid,
+                                                    failure_key: item.failure_key.clone(),
+                                                    remote,
+                                                    needs_header: true,
+                                                    with_preview,
+                                                    preview: None,
+                                                    had_text,
+                                                    prepared: None,
+                                                    read,
+                                                    star,
+                                                    size: fetch.size,
+                                                    attachments,
+                                                    cc: String::new(),
+                                                    priority: String::new(),
+                                                    sender_on_behalf_of: String::new(),
+                                                    server_date,
+                                                    parse_error: Some(e),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        rows.push(PreparedHeaderRow {
+                                            uid,
+                                            failure_key: item.failure_key.clone(),
+                                            remote,
+                                            needs_header: true,
+                                            with_preview,
+                                            preview: None,
+                                            had_text,
+                                            prepared: None,
+                                            read,
+                                            star,
+                                            size: fetch.size,
+                                            attachments,
+                                            cc: String::new(),
+                                            priority: String::new(),
+                                            sender_on_behalf_of: String::new(),
+                                            server_date,
+                                            parse_error: Some("服务器未返回邮件头".into()),
+                                        });
+                                    }
+                                }
+                            }
+                            if tx
+                                .send(WorkerMsg::HeaderBatch { rows, fetch_ms })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkChunk::Full { items, attempts } => {
+                            let uids: Vec<u32> = items.iter().map(|i| i.uid).collect();
+                            let set = format_uid_ranges(&uids);
+                            let fetch_cmd = format!(
+                                "UID FETCH {set} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])"
+                            );
+                            crate::imap_trace::record_command(sess.trace_id(), &fetch_cmd);
+                            let t0 = std::time::Instant::now();
+                            let fetched = match sess.run_command_and_read_response(fetch_cmd) {
+                                Ok(data) => {
+                                    crate::imap_trace::record_unknown(sess.trace_id());
+                                    data
+                                }
+                                Err(e) => {
+                                    let msg = err(e);
+                                    if stop_flag.load(Ordering::Acquire) || w_ctrl.stopped() {
+                                        if let Ok(mut q) = queue.lock() {
+                                            q.push_front(WorkChunk::Full { items, attempts });
+                                        }
+                                        break;
+                                    }
+                                    if is_transport_failure(&msg) {
+                                        if let Ok(mut slot) = last_transport_err.lock() {
+                                            *slot = Some(msg.clone());
+                                        }
+                                        if attempts < 2 {
+                                            if let Ok(mut q) = queue.lock() {
+                                                q.push_back(WorkChunk::Full {
+                                                    items,
+                                                    attempts: attempts + 1,
+                                                });
+                                            }
+                                        } else {
+                                            let _ = tx.send(WorkerMsg::FallbackFull(items));
+                                        }
+                                        if reconnects_used < 1
+                                            && !stop_flag.load(Ordering::Acquire)
+                                        {
+                                            reconnects_used += 1;
+                                            w_ctrl = Arc::new(ConnectionControl::default());
+                                            if let Ok(mut list) = worker_controls.lock() {
+                                                list.push(w_ctrl.clone());
+                                            }
+                                            match open_and_examine(&w_ctrl) {
+                                                Ok(fresh) => {
+                                                    sess = fresh;
+                                                    continue;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    let _ = tx.send(WorkerMsg::FallbackFull(items));
+                                    continue;
+                                }
+                            };
+                            let fetch_ms = t0.elapsed().as_millis() as u64;
+                            let parsed = match parse_full_fetch_multi(&fetched) {
+                                Ok(map) => map,
+                                Err(_) => {
+                                    let _ = tx.send(WorkerMsg::FallbackFull(items));
+                                    continue;
+                                }
+                            };
+                            // 事务外并发解析 MIME 并原子写入 .eml 原件，彻底解放 SQLite 写锁。
+                            let archive_guard = match store.archive_gate.read() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    let _ = tx.send(WorkerMsg::FallbackFull(items));
+                                    continue;
+                                }
+                            };
+                            let mut rows = Vec::with_capacity(items.len());
+                            let mut fb = Vec::new();
+                            for item in items {
+                                let Some(fetched_item) = parsed.get(&item.uid) else {
+                                    fb.push(item);
+                                    continue;
+                                };
+                                match store.prepare_ingest(full_account, folder, fetched_item.raw) {
+                                    Ok(prepared) => {
+                                        let size_mismatch = fetched_item
+                                            .size
+                                            .filter(|&sz| fetched_item.raw.len() != sz as usize)
+                                            .map(|sz| (sz, fetched_item.raw.len()));
+                                        rows.push(PreparedFullRow {
+                                            item,
+                                            prepared,
+                                            read: fetched_item.read,
+                                            star: fetched_item.star,
+                                            has_flags: fetched_item.has_flags,
+                                            server_date: fetched_item.server_date.clone(),
+                                            size_mismatch,
+                                        });
+                                    }
+                                    Err(_) => fb.push(item),
+                                }
+                            }
+                            drop(archive_guard);
+                            if tx
+                                .send(WorkerMsg::FullBatch {
+                                    rows,
+                                    fallback: fb,
+                                    fetch_ms,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !w_ctrl.stopped() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| sess.logout()));
+                }
+            });
+        }
+        // 释放主线程发送端，所有 worker 退出后 rx 自动关闭。
+        drop(tx);
+
+        loop {
+            if parent_control.is_some_and(|c| c.stopped()) {
+                stopped_by_interrupt = true;
+                shutdown_workers();
+                break;
+            }
+            if account_stopped(store, account) {
+                stopped_by_account = true;
+                shutdown_workers();
+                break;
+            }
+            if sync_cancelled() || should_yield() {
+                stopped_by_partial = true;
+                shutdown_workers();
+                break;
+            }
+            if track_progress && folder_started.elapsed() > FOLDER_SYNC_BUDGET {
+                let _ = store.log(&format!(
+                    "{} 文件夹「{folder}」本轮已收满 {} 秒，先去下一个文件夹，剩余下轮接着收",
+                    account.email,
+                    FOLDER_SYNC_BUDGET.as_secs()
+                ));
+                stopped_by_partial = true;
+                shutdown_workers();
+                break;
+            }
+            let msg = match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match msg {
+                WorkerMsg::FallbackHeaders(items) => fallback_headers.extend(items),
+                WorkerMsg::FallbackFull(items) => fallback_full.extend(items),
+                WorkerMsg::HeaderBatch { rows, fetch_ms } => {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let commit_started = std::time::Instant::now();
+                    let row_count = rows.len();
+                    let res: Result<()> = (|| {
+                        let mut db = store.db()?;
+                        let tx_db = db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                            .map_err(err)?;
+                        let mut batch_added = 0u32;
+                        let mut cleared = Vec::new();
+                        let mut failed: Vec<(String, u32, String)> = Vec::new();
+                        let mut warnings = Vec::new();
+                        let mut rule_targets: Vec<(String, bool)> = Vec::new();
+                        let mut rule_seen = HashSet::<String>::new();
+
+                        for row in rows {
+                            if !row.needs_header {
+                                match row.preview {
+                                    Some(preview) => {
+                                        tx_db
+                                            .execute(
+                                                "UPDATE messages SET data=json_set(data,'$.preview',?4) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                                                rusqlite::params![account.id, folder, row.remote, preview],
+                                            )
+                                            .map_err(err)?;
+                                        crate::preview_backoff::clear_in(
+                                            &tx_db,
+                                            &account.id,
+                                            folder,
+                                            &row.remote,
+                                        )?;
+                                    }
+                                    None if row.with_preview => {
+                                        let kind = if row.had_text { "empty" } else { "error" };
+                                        crate::preview_backoff::record_miss_in(
+                                            &tx_db,
+                                            &account.id,
+                                            folder,
+                                            &row.remote,
+                                            kind,
+                                            chrono::Utc::now(),
+                                        )?;
+                                    }
+                                    None => {}
+                                }
+                                continue;
+                            }
+                            if let Some(error) = row.parse_error {
+                                failed.push((row.failure_key, row.uid, error.clone()));
+                                warnings.push(format!("UID {}：{error}", row.uid));
+                                continue;
+                            }
+                            let Some(prepared) = row.prepared else {
+                                continue;
+                            };
+                            tx_db.execute_batch("SAVEPOINT per_mail").map_err(err)?;
+                            let extra = crate::store::HeaderExtra {
+                                size: row.size,
+                                attachments: row.attachments,
+                                cc: Some(&row.cc),
+                                priority: Some(&row.priority),
+                                sender_on_behalf_of: Some(&row.sender_on_behalf_of),
+                                server_date: row.server_date.as_deref(),
+                                preview: row.preview.as_deref(),
+                            };
+                            let outcome = store.ingest_prepared_into(
+                                &tx_db,
+                                &header_account,
+                                folder,
+                                &row.remote,
+                                prepared,
+                                row.read,
+                                row.star,
+                                Some(&extra),
+                            );
+                            match outcome {
+                                Ok(done) => {
+                                    if row.preview.is_some() {
+                                        crate::preview_backoff::clear_in(
+                                            &tx_db,
+                                            &account.id,
+                                            folder,
+                                            &row.remote,
+                                        )?;
+                                    } else if row.with_preview && (done.is_new || done.upgraded) {
+                                        let kind = if row.had_text { "empty" } else { "error" };
+                                        crate::preview_backoff::record_miss_in(
+                                            &tx_db,
+                                            &account.id,
+                                            folder,
+                                            &row.remote,
+                                            kind,
+                                            chrono::Utc::now(),
+                                        )?;
+                                    }
+                                    tx_db.execute_batch("RELEASE per_mail").map_err(err)?;
+                                    for w in done.warnings {
+                                        warnings.push(format!("UID {}：{w}", row.uid));
+                                    }
+                                    if done.is_new {
+                                        batch_added += 1;
+                                    }
+                                    cached_flags.push((row.remote.clone(), row.read, row.star));
+                                    remote_ids.push(row.remote);
+                                    cleared.push(row.failure_key);
+                                    if rule_seen.insert(done.id.clone()) {
+                                        rule_targets.push((done.id, false));
+                                    }
+                                }
+                                Err(error) => {
+                                    tx_db
+                                        .execute_batch("ROLLBACK TO per_mail; RELEASE per_mail")
+                                        .map_err(err)?;
+                                    failed.push((row.failure_key, row.uid, error.clone()));
+                                    warnings.push(format!("UID {}：{error}", row.uid));
+                                }
+                            }
+                        }
+                        if has_sync_failures && !cleared.is_empty() {
+                            crate::store::Store::clear_sync_failures_in(
+                                &tx_db,
+                                &account.id,
+                                folder,
+                                &cleared,
+                            )?;
+                        }
+                        tx_db.commit().map_err(err)?;
+                        drop(db);
+                        *count += batch_added;
+                        if batch_added > 0 {
+                            if track_progress {
+                                increment_folder_local(batch_added);
+                            }
+                            updated();
+                        }
+                        store.maybe_checkpoint_wal(512);
+                        let commit_ms = commit_started.elapsed().as_millis() as u64;
+                        let _ = store.log(&format!(
+                            "邮件头并行批次入库：{row_count} 封（新增 {batch_added}），网络 {fetch_ms}ms，入库 {commit_ms}ms"
+                        ));
+                        for (key, uid, error) in failed {
+                            if !is_transport_failure(&error) {
+                                let _ = store.record_sync_failure(
+                                    &account.id,
+                                    folder,
+                                    &key,
+                                    uid,
+                                    "下载邮件头",
+                                    &error,
+                                    None,
+                                );
+                            }
+                        }
+                        for w in warnings {
+                            let _ = store.log(&format!("文件夹「{folder}」{w}"));
+                        }
+                        for (_, error) in store.apply_rules_batch(&rule_targets)? {
+                            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        db_error = Some(e);
+                        shutdown_workers();
+                        break;
+                    }
+                }
+                WorkerMsg::FullBatch {
+                    rows,
+                    fallback,
+                    fetch_ms,
+                } => {
+                    fallback_full.extend(fallback);
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let commit_started = std::time::Instant::now();
+                    let row_count = rows.len();
+                    let res: Result<()> = (|| {
+                        let mut latest = store.account(&account.id)?;
+                        if !latest.enabled || !latest.same_connection(account) {
+                            return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+                        }
+                        if !store.should_save_folder(&latest, folder)? {
+                            for entry in rows {
+                                fallback_full.push(entry.item);
+                            }
+                            return Ok(());
+                        }
+                        latest.save_locally = true;
+                        let mut db = store.db()?;
+                        let tx_db = db
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                            .map_err(err)?;
+                        let mut batch_added = 0u32;
+                        let mut cleared = Vec::new();
+                        let mut warnings = Vec::new();
+                        let mut read_cache_cleanups = Vec::new();
+                        let mut rule_targets: Vec<(String, bool)> = Vec::new();
+                        let mut rule_seen = HashSet::<String>::new();
+                        let mut pending_flag_merges = Vec::new();
+
+                        for entry in rows {
+                            if let Some((sz, actual)) = entry.size_mismatch {
+                                warnings.push(format!(
+                                    "文件夹「{folder}」UID {}：RFC822.SIZE 为 {sz}，完整响应为 {actual} 字节；按完整响应保存",
+                                    entry.item.uid
+                                ));
+                            }
+                            tx_db.execute_batch("SAVEPOINT per_full").map_err(err)?;
+                            let step = (|| -> Result<crate::store::Ingested> {
+                                let done = store.ingest_prepared_into(
+                                    &tx_db,
+                                    &latest,
+                                    folder,
+                                    &entry.item.stable_remote,
+                                    entry.prepared,
+                                    entry.read,
+                                    entry.star,
+                                    None,
+                                )?;
+                                if let Some(ref date) = entry.server_date {
+                                    tx_db
+                                        .execute(
+                                            "UPDATE messages SET data=json_set(data,'$.serverDate',?4,'$.date',CASE WHEN json_extract(data,'$.date')='' THEN ?4 ELSE json_extract(data,'$.date') END) WHERE id IN (SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",
+                                            rusqlite::params![account.id, folder, entry.item.stable_remote, date],
+                                        )
+                                        .map_err(err)?;
+                                }
+                                Ok(done)
+                            })();
+                            match step {
+                                Ok(done) => {
+                                    tx_db.execute_batch("RELEASE per_full").map_err(err)?;
+                                    for w in done.warnings {
+                                        warnings.push(format!(
+                                            "文件夹「{folder}」邮件 {} 部分内容编码异常；完整原件将保留：{w}",
+                                            entry.item.stable_remote
+                                        ));
+                                    }
+                                    if done.is_new {
+                                        batch_added += 1;
+                                    } else if entry.has_flags {
+                                        pending_flag_merges.push((
+                                            entry.item.stable_remote.clone(),
+                                            entry.read,
+                                            entry.star,
+                                        ));
+                                    }
+                                    if entry.has_flags {
+                                        cached_flags.push((
+                                            entry.item.stable_remote.clone(),
+                                            entry.read,
+                                            entry.star,
+                                        ));
+                                    }
+                                    remote_ids.push(entry.item.stable_remote.clone());
+                                    cleared.push(entry.item.failure_key.clone());
+                                    read_cache_cleanups.push(done.id.clone());
+                                    if rule_seen.insert(done.id.clone()) {
+                                        rule_targets
+                                            .push((done.id, !(done.is_new || done.upgraded)));
+                                    }
+                                }
+                                Err(_) => {
+                                    tx_db
+                                        .execute_batch("ROLLBACK TO per_full; RELEASE per_full")
+                                        .map_err(err)?;
+                                    fallback_full.push(entry.item);
+                                }
+                            }
+                        }
+                        if has_sync_failures && !cleared.is_empty() {
+                            crate::store::Store::clear_sync_failures_in(
+                                &tx_db,
+                                &account.id,
+                                folder,
+                                &cleared,
+                            )?;
+                        }
+                        tx_db.commit().map_err(err)?;
+                        drop(db);
+                        let mut need_notify = batch_added > 0;
+                        *count += batch_added;
+                        if track_progress && batch_added > 0 {
+                            increment_folder_local(batch_added);
+                        }
+                        if !pending_flag_merges.is_empty()
+                            && store.merge_remote_flags(&latest, folder, &pending_flag_merges)? > 0
+                        {
+                            need_notify = true;
+                        }
+                        for mail_id in read_cache_cleanups {
+                            let _ = crate::read_cache::remove_for_mail(store, &mail_id);
+                        }
+                        if need_notify {
+                            updated();
+                        }
+                        store.maybe_checkpoint_wal(512);
+                        let commit_ms = commit_started.elapsed().as_millis() as u64;
+                        let _ = store.log(&format!(
+                            "完整邮件并行批次入库：{row_count} 封（新增 {batch_added}），网络 {fetch_ms}ms，入库 {commit_ms}ms"
+                        ));
+                        for w in warnings {
+                            let _ = store.log(&w);
+                        }
+                        for (_, error) in store.apply_rules_batch(&rule_targets)? {
+                            let _ = store.log(&format!("文件夹「{folder}」规则执行失败：{error}"));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        db_error = Some(e);
+                        shutdown_workers();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err_msg) = db_error {
+        return Err(err_msg);
+    }
+    if stopped_by_account {
+        return Err(SYNC_STOPPED_BY_ACCOUNT_CHANGE.into());
+    }
+    if stopped_by_interrupt {
+        return Ok(ParallelOutcome {
+            partial: true,
+            interrupted: true,
+            fallback_headers: Vec::new(),
+            fallback_full: Vec::new(),
+        });
+    }
+    if stopped_by_partial {
+        return Ok(ParallelOutcome {
+            partial: true,
+            interrupted: false,
+            fallback_headers: Vec::new(),
+            fallback_full: Vec::new(),
+        });
+    }
+
+    let remaining = queue.into_inner().unwrap_or_default();
+    if !remaining.is_empty() {
+        if connected_workers.load(Ordering::Relaxed) == 0 {
+            // 全部额外并发连接都被服务端拒掉：无缝回退到主连接完成，不报错不丢信。
+            for chunk in remaining {
+                match chunk {
+                    WorkChunk::Headers { items, .. } => fallback_headers.extend(items),
+                    WorkChunk::Full { items, .. } => fallback_full.extend(items),
+                }
+            }
+        } else if let Some(transport_err) = last_transport_err.into_inner().ok().flatten() {
+            return Err(transport_err);
+        } else {
+            return Ok(ParallelOutcome {
+                partial: true,
+                interrupted: false,
+                fallback_headers,
+                fallback_full,
+            });
+        }
+    }
+
+    Ok(ParallelOutcome {
+        partial: false,
+        interrupted: false,
+        fallback_headers,
+        fallback_full,
+    })
+}
+
 /// 完整保存夹批量收取：单次 `UID FETCH <compressed_uids> (... BODY.PEEK[])`，
 /// 事务外并发/顺序完成 MIME 解析与磁盘原件落盘，事务内一次性提交整批记录、
 /// 服务器日期与失败记录清理；遇到非传输级错误自动回退到逐封重试路径，不丢容错边界。
@@ -7548,6 +8880,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
     validity: Option<u32>,
     batch: &[HeaderBatchItem],
     has_sync_failures: bool,
+    with_preview: bool,
     count: &mut u32,
     updated: &impl Fn(),
     remote_ids: &mut Vec<String>,
@@ -7566,7 +8899,11 @@ fn sync_header_batch<T: std::io::Read + Write>(
     let set = format_uid_ranges(&uids);
     let item_by_uid: std::collections::HashMap<u32, &HeaderBatchItem> =
         batch.iter().map(|item| (item.uid, item)).collect();
-    let query = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)";
+    let query = if with_preview {
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] BODY.PEEK[TEXT]<0.2048>)"
+    } else {
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)])"
+    };
     let batch_started = std::time::Instant::now();
     let fetches = {
         crate::imap_trace::record_command(session.trace_id(), &format!("UID FETCH {set} (headers)"));
@@ -7647,9 +8984,13 @@ fn sync_header_batch<T: std::io::Read + Write>(
             let attachments = fetch.bodystructure().map(structure_has_attachment);
             let date = fetch.internal_date().map(|date| date.to_rfc3339());
             let hint = fetch.header().and_then(charset_from_header);
-            let preview = snippet_of_hinted(&fetch, hint)
-                .map(|text| crate::store::Store::tidy_preview(&text))
-                .filter(|text| !text.is_empty());
+            let preview = if with_preview {
+                snippet_of_hinted(&fetch, hint)
+                    .map(|text| crate::store::Store::tidy_preview(&text))
+                    .filter(|text| !text.is_empty())
+            } else {
+                None
+            };
             let (cc, priority, sender_on_behalf_of) =
                 archive::header_metadata(header).map_err(err)?;
             let remote = match item.stable_remote.clone() {
@@ -7678,7 +9019,7 @@ fn sync_header_batch<T: std::io::Read + Write>(
             let id = done.id.clone();
             if preview.is_some() {
                 crate::preview_backoff::clear_in(&tx, &account.id, folder, &remote)?;
-            } else if done.is_new || done.upgraded {
+            } else if with_preview && (done.is_new || done.upgraded) {
                 let kind = if fetch.text().is_some() {
                     "empty"
                 } else {
