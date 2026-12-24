@@ -6126,6 +6126,7 @@ pub(crate) struct PreviewOutcome {
     pub filled: u32,
     pub unreadable: u32,
     pub unanswered: u32,
+    pub updated: Vec<(String, String)>,
 }
 
 /// 进程内只允许一个预览补全在跑：它会另开一条 IMAP 连接并写库，两个窗口或
@@ -6148,8 +6149,8 @@ impl Drop for PreviewBusy {
     }
 }
 
-/// 512 字节不够时再看 4096：base64/样式表打头的正文首屏常常读不出字。
-const PREVIEW_SLICE_PASSES: [usize; 2] = [512, 4096];
+/// 2048 字节首轮可直接跨过 3 层嵌套 multipart 头与 base64 前导，不够再看 8192。
+const PREVIEW_SLICE_PASSES: [usize; 2] = [2048, 8192];
 /// 批答漏掉 UID 时才逐封重问，最多问这么多封；服务端明确应答过、只是没有
 /// 可读正文的邮件绝不逐封重问——那正是旧实现「请求 20 封／应答 80 条／
 /// 0 封补上」的来源。
@@ -6178,7 +6179,12 @@ pub(crate) fn backfill_pending_with_session<T: std::io::Read + Write>(
         return Ok(outcome);
     }
     let mut by_uid: std::collections::HashMap<u32, Vec<&str>> = std::collections::HashMap::new();
-    for (remote, _) in pending {
+    let mut remote_to_mail_id: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
+    for (remote, mail_id) in pending {
+        if !mail_id.is_empty() {
+            remote_to_mail_id.insert(remote.as_str(), mail_id.as_str());
+        }
         if let Some(uid) = remote
             .rsplit(':')
             .next()
@@ -6295,6 +6301,20 @@ pub(crate) fn backfill_pending_with_session<T: std::io::Read + Write>(
         if Store::set_preview_in(&tx, &a.id, folder, remote, preview)? {
             written.insert(remote.clone());
             outcome.filled += 1;
+            let resolved_id = remote_to_mail_id
+                .get(remote.as_str())
+                .map(|id| (*id).to_string())
+                .or_else(|| {
+                    tx.query_row(
+                        "SELECT mail_id FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3 LIMIT 1",
+                        rusqlite::params![a.id, folder, remote],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                });
+            if let Some(mail_id) = resolved_id {
+                outcome.updated.push((mail_id, preview.clone()));
+            }
         }
     }
     // 没写进去的都是「服务端答了但给不出可读正文」（退避 5 分钟起）或
@@ -6430,41 +6450,65 @@ pub fn backfill_previews_detailed(
     folder: &str,
     limit: usize,
 ) -> Result<PreviewBackfillResult> {
+    backfill_previews_with_updates(store, a, folder, limit).map(|(res, _)| res)
+}
+
+pub fn backfill_previews_with_updates(
+    store: &Store,
+    a: &Account,
+    folder: &str,
+    limit: usize,
+) -> Result<(PreviewBackfillResult, Vec<(String, String)>)> {
     if !a.enabled || a.protocol != "imap" || limit == 0 {
-        return Ok(PreviewBackfillResult {
-            filled: 0,
-            status: "disabled".into(),
-        });
+        return Ok((
+            PreviewBackfillResult {
+                filled: 0,
+                status: "disabled".into(),
+            },
+            Vec::new(),
+        ));
     }
     // 同步在跑的时候不补预览：它会另开一条 IMAP 连接、抢同一条网络和
     // 同一把写锁，把本来 0.5 秒的列表查询拖到 3 秒。明确返回 busy_skipped，
     // 让前端知道本次因忙跳过、下次进入或同步结束后仍可补齐。
     if sync_progress().active || sweep_active() || sync_cancelled() {
-        return Ok(PreviewBackfillResult {
-            filled: 0,
-            status: "busy_skipped".into(),
-        });
+        return Ok((
+            PreviewBackfillResult {
+                filled: 0,
+                status: "busy_skipped".into(),
+            },
+            Vec::new(),
+        ));
     }
     let Some(_busy) = PreviewBusy::acquire() else {
-        return Ok(PreviewBackfillResult {
-            filled: 0,
-            status: "busy_skipped".into(),
-        });
+        return Ok((
+            PreviewBackfillResult {
+                filled: 0,
+                status: "busy_skipped".into(),
+            },
+            Vec::new(),
+        ));
     };
     let gate = crate::sync_control::folder_gate(&store.root, &a.id, folder)?;
     let Ok(_folder_guard) = gate.try_lock() else {
         // 同步或另一个补全正在读这个文件夹：跳过，等下一轮。
-        return Ok(PreviewBackfillResult {
-            filled: 0,
-            status: "busy_skipped".into(),
-        });
+        return Ok((
+            PreviewBackfillResult {
+                filled: 0,
+                status: "busy_skipped".into(),
+            },
+            Vec::new(),
+        ));
     };
     let pending = store.pending_previews(&a.id, folder, limit)?;
     if pending.is_empty() {
-        return Ok(PreviewBackfillResult {
-            filled: 0,
-            status: "no_pending".into(),
-        });
+        return Ok((
+            PreviewBackfillResult {
+                filled: 0,
+                status: "no_pending".into(),
+            },
+            Vec::new(),
+        ));
     }
     let secret = crate::auth::credentials(a)?;
     let mut session = imap_session(a, &secret)?;
@@ -6479,10 +6523,13 @@ pub fn backfill_previews_detailed(
     } else {
         "no_readable"
     };
-    Ok(PreviewBackfillResult {
-        filled: outcome.filled,
-        status: status.into(),
-    })
+    Ok((
+        PreviewBackfillResult {
+            filled: outcome.filled,
+            status: status.into(),
+        },
+        outcome.updated,
+    ))
 }
 
 #[allow(dead_code)]
@@ -6560,19 +6607,28 @@ pub fn folder_reconciliation(
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Result<u32> {
+    backfill_recent_previews_with_updates(store, a, limit).map(|(filled, _)| filled)
+}
+
+pub fn backfill_recent_previews_with_updates(
+    store: &Store,
+    a: &Account,
+    limit: usize,
+) -> Result<(u32, Vec<(String, String)>)> {
     if a.protocol != "imap" || limit == 0 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     if sync_progress().active || sweep_active() || sync_cancelled() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let Some(_busy) = PreviewBusy::acquire() else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     let rows = store.pending_recent_previews(&a.id, limit)?;
     if rows.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let mut per_folder: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
@@ -6584,7 +6640,7 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
     }
     // 连接按需打开：所有文件夹都被同步占着时，连一条多余的 IMAP 连接都不开。
     let mut session: Option<imap::Session<crate::imap_trace::TracedStream<TlsStream<TcpStream>>>> =
-    None;
+        None;
     let mut total = PreviewOutcome::default();
     let mut skipped_folders = 0usize;
     let mut failed_folders = 0usize;
@@ -6610,6 +6666,7 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
                 total.filled += outcome.filled;
                 total.unreadable += outcome.unreadable;
                 total.unanswered += outcome.unanswered;
+                total.updated.extend(outcome.updated);
             }
             Err(error) => {
                 failed_folders += 1;
@@ -6631,7 +6688,7 @@ pub fn backfill_recent_previews(store: &Store, a: &Account, limit: usize) -> Res
             failed_folders
         ));
     }
-    Ok(total.filled)
+    Ok((total.filled, total.updated))
 }
 
 pub fn sync_folder_with_updates(
@@ -7237,7 +7294,7 @@ pub fn resolve_sync_failure_header_only(
         }
         let response = session
             .run_command_and_read_response(format!(
-                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)"
+                "UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.2048>)"
             ))
             .map_err(err)?;
         let _ = session.logout();
@@ -7310,7 +7367,7 @@ fn fetch_and_ingest_uid(
         let command = if full {
             format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
         } else {
-            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.512>)")
+            format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[1]<0.800> BODY.PEEK[1.1]<0.800> BODY.PEEK[TEXT]<0.2048>)")
         };
         crate::imap_trace::record_command(session.trace_id(), &command);
         let response = session
@@ -7747,13 +7804,21 @@ fn decode_text_with_charset(
     }
 }
 
+enum MimeExtractOutcome {
+    Found(String),
+    /// Slice contained an explicit encoded MIME part (e.g. truncated base64) that
+    /// could not yield readable text — never fall through to raw text fallback!
+    EncodedUnreadable,
+    NotMultipart,
+}
+
 /// 针对 Foxmail 等嵌套 multipart（例如 `multipart/related` -> `multipart/alternative` ->
 /// `text/plain` base64 GB2312 + `text/html` quoted-printable）的预览提取：
 /// 按 boundary 切分后只解码首个叶子正文分部，避免整块做 QP 解码或把 base64 与 HTML 混判。
 fn extract_first_mime_part(
     raw: &[u8],
     hint: Option<&'static encoding_rs::Encoding>,
-) -> Option<String> {
+) -> MimeExtractOutcome {
     let lossy;
     let text = match std::str::from_utf8(raw) {
         Ok(s) => s,
@@ -7763,7 +7828,7 @@ fn extract_first_mime_part(
         }
     };
     if !text.to_ascii_lowercase().contains("content-type:") {
-        return None;
+        return MimeExtractOutcome::NotMultipart;
     }
     let mut boundary_offsets: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
@@ -7777,9 +7842,10 @@ fn extract_first_mime_part(
         pos += chunk.len();
     }
     if boundary_offsets.is_empty() {
-        return None;
+        return MimeExtractOutcome::NotMultipart;
     }
     let mut html_fallback: Option<String> = None;
+    let mut saw_explicit_base64 = false;
     for idx in 0..boundary_offsets.len() {
         let start = boundary_offsets[idx].1;
         let end = boundary_offsets
@@ -7844,8 +7910,9 @@ fn extract_first_mime_part(
         let body_bytes = &part[header_end + sep_len..];
         let eff_charset = charset.or(hint);
         let decoded = if is_base64 {
+            saw_explicit_base64 = true;
             let body_str = String::from_utf8_lossy(body_bytes);
-            let Some(text) = decode_base64_slice(&body_str, eff_charset) else {
+            let Some(text) = decode_base64_slice_min(&body_str, eff_charset, 12) else {
                 continue;
             };
             text
@@ -7862,21 +7929,35 @@ fn extract_first_mime_part(
             continue;
         }
         if is_plain {
-            return Some(preview);
+            return MimeExtractOutcome::Found(preview);
         }
         if html_fallback.is_none() {
             html_fallback = Some(preview);
         }
     }
-    html_fallback
+    if let Some(html) = html_fallback {
+        MimeExtractOutcome::Found(html)
+    } else if saw_explicit_base64 {
+        MimeExtractOutcome::EncodedUnreadable
+    } else {
+        MimeExtractOutcome::NotMultipart
+    }
 }
 
 fn decode_base64_slice(
     text: &str,
     charset: Option<&'static encoding_rs::Encoding>,
 ) -> Option<String> {
+    decode_base64_slice_min(text, charset, 32)
+}
+
+fn decode_base64_slice_min(
+    text: &str,
+    charset: Option<&'static encoding_rs::Encoding>,
+    min_len: usize,
+) -> Option<String> {
     let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if squashed.len() < 32
+    if squashed.len() < min_len
         || !squashed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
@@ -7892,7 +7973,7 @@ fn decode_base64_slice(
     // Trim a few bytes at a time until the rest decodes.
     let mut bytes = None;
     for trim in 0..4usize {
-        if body.len() < 32 {
+        if body.len() < min_len.min(8) {
             break;
         }
         let mut candidate = body.clone();
@@ -7933,8 +8014,10 @@ pub(crate) fn snippet_text_with(
     raw: &[u8],
     hint: Option<&'static encoding_rs::Encoding>,
 ) -> Option<String> {
-    if let Some(preview) = extract_first_mime_part(raw, hint) {
-        return Some(preview);
+    match extract_first_mime_part(raw, hint) {
+        MimeExtractOutcome::Found(preview) => return Some(preview),
+        MimeExtractOutcome::EncodedUnreadable => return None,
+        MimeExtractOutcome::NotMultipart => {}
     }
     // The server hands back the raw body prefix, so an encoded part arrives as
     // `=20`/soft line breaks instead of spaces. Decode first, then judge.
@@ -10063,6 +10146,30 @@ Content-Transfer-Encoding: quoted-printable\r\n\r\n\
     }
 
     #[test]
+    fn snippet_decodes_short_base64_in_deeply_nested_multipart_and_never_leaks_raw_base64() {
+        let miao_slice = concat!(
+            "--_016_c1c071c9ce9c491fb4cf067c7c679712cargopartnercom_\r\n",
+            "Content-Type: multipart/related;\r\n",
+            "\tboundary=\"_015_c1c071c9ce9c491fb4cf067c7c679712cargopartnercom_\";\r\n",
+            "\ttype=\"multipart/alternative\"\r\n\r\n",
+            "--_015_c1c071c9ce9c491fb4cf067c7c679712cargopartnercom_\r\n",
+            "Content-Type: multipart/alternative;\r\n",
+            "\tboundary=\"_000_c1c071c9ce9c491fb4cf067c7c679712cargopartnercom_\"\r\n\r\n",
+            "--_000_c1c071c9ce9c491fb4cf067c7c679712cargopartnercom_\r\n",
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "RGVhciBDbGllbnQNCg0"
+        );
+        let decoded = snippet_text(miao_slice.as_bytes()).expect("19-byte explicit base64 decodes");
+        assert_eq!(decoded, "Dear Client");
+        assert!(!decoded.contains("RGVhci"));
+
+        // Even when truncated to 5 chars (< 12 min_len), explicit base64 must NEVER leak raw tokens.
+        let tiny_slice = &miao_slice[..miao_slice.len() - 14];
+        assert_eq!(snippet_text(tiny_slice.as_bytes()), None);
+    }
+
+    #[test]
     fn preview_outcome_log_deduplicates_repeated_empty_misses_within_window() {
         let root = std::path::Path::new("/tmp/preview-dedup-test-root");
         let miss = PreviewOutcome {
@@ -10070,6 +10177,7 @@ Content-Transfer-Encoding: quoted-printable\r\n\r\n\
             filled: 0,
             unreadable: 20,
             unanswered: 0,
+            ..Default::default()
         };
         assert_eq!(
             should_emit_preview_outcome_log(root, "INBOX", &miss, 1_000),
@@ -10099,6 +10207,7 @@ Content-Transfer-Encoding: quoted-printable\r\n\r\n\
             filled: 3,
             unreadable: 2,
             unanswered: 0,
+            ..Default::default()
         };
         assert_eq!(
             should_emit_preview_outcome_log(root, "INBOX", &filled, 1_720),

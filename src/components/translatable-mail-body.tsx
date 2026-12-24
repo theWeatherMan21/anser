@@ -347,30 +347,32 @@ export function TranslatableMailBody({
           : "mail-translate-group"
       }
     >
-      <Select
-        value={language}
-        disabled={!ready || encrypted || busy}
-        onValueChange={(nextLanguage) =>
-          handleTargetLanguageChange(nextLanguage, scope)
-        }
-      >
-        <SelectTrigger
-          size="sm"
-          className="mail-translate-lang-trigger"
-          aria-label={t("reader.translation.targetLanguage")}
+      {!encrypted && (
+        <Select
+          value={language}
+          disabled={!ready || busy}
+          onValueChange={(nextLanguage) =>
+            handleTargetLanguageChange(nextLanguage, scope)
+          }
         >
-          <span>{translationLanguages[language] ?? language}</span>
-        </SelectTrigger>
-        <SelectContent position="popper" align="end">
-          <SelectGroup>
-            {Object.entries(translationLanguages).map(([value, label]) => (
-              <SelectOption key={value} value={value}>
-                {label}
-              </SelectOption>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
+          <SelectTrigger
+            size="sm"
+            className="mail-translate-lang-trigger"
+            aria-label={t("reader.translation.targetLanguage")}
+          >
+            <span>{translationLanguages[language] ?? language}</span>
+          </SelectTrigger>
+          <SelectContent position="popper" align="end">
+            <SelectGroup>
+              {Object.entries(translationLanguages).map(([value, label]) => (
+                <SelectOption key={value} value={value}>
+                  {label}
+                </SelectOption>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      )}
       {shown && error && !busy && (
         <Tooltip>
           <TooltipTrigger asChild>

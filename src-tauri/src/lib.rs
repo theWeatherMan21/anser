@@ -347,10 +347,10 @@ async fn prefetch_mail_details(
             if !mail.saved_locally && mail.size > MAX_PREFETCH_ONLINE_BYTES {
                 continue;
             }
-            let had_preview = !mail.preview.trim().is_empty()
-                && !store::Store::preview_is_dirty(&mail.preview);
+            let old_preview = mail.preview.trim().to_string();
             if let Ok(detail) = store.detail(&id) {
-                if !had_preview && !detail.mail.preview.trim().is_empty() {
+                let next_preview = detail.mail.preview.trim();
+                if !next_preview.is_empty() && next_preview != old_preview {
                     let _ = app.emit(
                         "mail-previews-updated",
                         vec![serde_json::json!({
@@ -2457,8 +2457,19 @@ async fn backfill_folder_previews(
                 status: "disabled".into(),
             });
         }
-        let outcome =
-            network::backfill_previews_detailed(&store, &account, &folder, limit.unwrap_or(120))?;
+        let (outcome, updates) = network::backfill_previews_with_updates(
+            &store,
+            &account,
+            &folder,
+            limit.unwrap_or(120),
+        )?;
+        if !updates.is_empty() {
+            let payload: Vec<_> = updates
+                .into_iter()
+                .map(|(id, preview)| serde_json::json!({ "id": id, "preview": preview }))
+                .collect();
+            let _ = app.emit("mail-previews-updated", payload);
+        }
         if outcome.filled > 0 {
             let _ = app.emit("mail-updated", ());
         }
@@ -2484,7 +2495,15 @@ async fn backfill_recent_previews(
         if network::sweep_active() {
             return Ok(0);
         }
-        let filled = network::backfill_recent_previews(&store, &account, limit.unwrap_or(120))?;
+        let (filled, updates) =
+            network::backfill_recent_previews_with_updates(&store, &account, limit.unwrap_or(120))?;
+        if !updates.is_empty() {
+            let payload: Vec<_> = updates
+                .into_iter()
+                .map(|(id, preview)| serde_json::json!({ "id": id, "preview": preview }))
+                .collect();
+            let _ = app.emit("mail-previews-updated", payload);
+        }
         if filled > 0 {
             let _ = app.emit("mail-updated", ());
         }

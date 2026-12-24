@@ -10,6 +10,7 @@ import { TooltipProvider } from "./ui/tooltip";
 
 it("applies a low-frequency format only to the preserved selection and returns focus to the body", async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
   HTMLElement.prototype.scrollIntoView = vi.fn();
   const originalRect = Range.prototype.getBoundingClientRect;
   const originalRects = Range.prototype.getClientRects;
@@ -65,6 +66,7 @@ it("applies a low-frequency format only to the preserved selection and returns f
     editor.destroy();
     body.remove();
     toolbar.remove();
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     Range.prototype.getBoundingClientRect = originalRect;
     Range.prototype.getClientRects = originalRects;
   }

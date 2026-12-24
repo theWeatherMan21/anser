@@ -997,30 +997,65 @@ impl Store {
     /// the raw body without parsing. Clear those once; the next sweep refills
     /// them from the same 512-byte slice with the structured parser.
     fn sanitize_previews_once(&self) -> Result<()> {
-        const KEY: &str = "preview-sanitized-v7";
+        const KEY: &str = "preview-sanitized-v8";
         if self.setting(KEY)?.is_some() {
             return Ok(());
         }
-        let db = self.db()?;
-        let removed = db
-            .execute(
-                "UPDATE messages SET data=json_set(data,'$.preview','')
-                 WHERE json_extract(data,'$.preview') LIKE '--%'
-                    OR json_extract(data,'$.preview') LIKE '%Content-Transfer-Encod%'
-                    OR json_extract(data,'$.preview') LIKE '%Content-Type:%'
-                    OR json_extract(data,'$.preview') LIKE '%multi-part message%'
-                    OR json_extract(data,'$.preview') LIKE '%NextPart%'
-                    OR json_extract(data,'$.preview') LIKE 'boundary=%'
-                    OR (length(replace(json_extract(data,'$.preview'),' ','')) > 24
-                        AND replace(json_extract(data,'$.preview'),' ','')
-                            NOT GLOB '*[^A-Za-z0-9+/=_-]*')",
-                [],
-            )
+        let mut db = self.db()?;
+        // 仅扫可能含脏预览的候选行（无空格的短/长 Base64、MIME 结构头或残留 QP），
+        // 再交由 Rust `preview_is_dirty` 精准判定，彻底避免 SQL 误伤正常英文正文。
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT id, json_extract(data,'$.preview')
+                     FROM message_listing
+                     WHERE coalesce(json_extract(data,'$.preview'),'') != ''
+                       AND (
+                         json_extract(data,'$.preview') LIKE '--%'
+                         OR json_extract(data,'$.preview') LIKE '%Content-Transfer-%'
+                         OR json_extract(data,'$.preview') LIKE '%Content-Type:%'
+                         OR json_extract(data,'$.preview') LIKE '%multi-part message%'
+                         OR json_extract(data,'$.preview') LIKE '%NextPart%'
+                         OR json_extract(data,'$.preview') LIKE '%boundary=%'
+                         OR json_extract(data,'$.preview') LIKE '%=%'
+                         OR (instr(trim(json_extract(data,'$.preview')), ' ') = 0
+                             AND length(trim(json_extract(data,'$.preview'))) >= 12)
+                       )",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?;
+            rows.filter_map(|r| r.ok())
+                .filter(|(_, p)| Self::preview_is_dirty(p))
+                .collect()
+        };
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        self.set_setting(KEY, "1")?;
-        if removed > 0 {
+        let mut removed = 0usize;
+        for (id, _) in &candidates {
+            removed += tx
+                .execute(
+                    "UPDATE messages SET data=json_set(data,'$.preview','') WHERE id=?1",
+                    params![id],
+                )
+                .map_err(err)?;
+        }
+        // 旧版 preview_is_dirty 曾误判无标点英文正文为 Base64 并写入 preview_retry；
+        // 清空历史 empty 退避记录，让这批正常英文邮件重新参与补全。
+        let cleared_retries = tx
+            .execute("DELETE FROM preview_retry WHERE last_kind='empty'", [])
+            .map_err(err)?;
+        tx.execute(
+            "INSERT INTO preferences(key,data) VALUES(?1,'1') ON CONFLICT(key) DO UPDATE SET data='1'",
+            params![KEY],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        if removed > 0 || cleared_retries > 0 {
             self.log(&format!(
-                "已清理 {removed} 条含 MIME 结构的列表预览，下次收取自动重建"
+                "已清理 {removed} 条异常列表预览并重置 {cleared_retries} 条历史预览退避记录，将自动重建"
             ))?;
         }
         Ok(())
@@ -1562,7 +1597,18 @@ impl Store {
             return false;
         }
         let lower = trimmed.to_lowercase();
-        if trimmed.starts_with("--")
+        // MIME boundary lines start with `--` followed by an unbroken boundary token
+        // (e.g. `--=_Part_...`, `--000000...`), NOT `--> Dear...` or `-- ` signature markers.
+        let starts_with_mime_boundary = if let Some(rest) = trimmed.strip_prefix("--") {
+            let first_token = rest.split_whitespace().next().unwrap_or("");
+            !rest.starts_with('>')
+                && !rest.starts_with(char::is_whitespace)
+                && first_token.len() >= 8
+                && !first_token.chars().all(|c| c == '-' || c == '=' || c == '_')
+        } else {
+            false
+        };
+        if starts_with_mime_boundary
             || lower.contains("content-transfer-")
             || lower.contains("content-type:")
             || lower.contains("multipart")
@@ -1572,30 +1618,126 @@ impl Store {
         {
             return true;
         }
-        // Quoted-printable escapes left undecoded.
-        if trimmed.matches("=").count() > 0
-            && trimmed.as_bytes().windows(3).any(|w| {
+        // Quoted-printable escapes left undecoded (uppercase hex per RFC 2045;
+        // avoid false positives on lowercase URL query params like `?id=ab12`).
+        let qp_hits = trimmed
+            .as_bytes()
+            .windows(3)
+            .filter(|w| {
                 w[0] == b'='
-                    && (w[1] as char).is_ascii_hexdigit()
-                    && (w[2] as char).is_ascii_hexdigit()
+                    && (w[1].is_ascii_digit() || matches!(w[1], b'A'..=b'F'))
+                    && (w[2].is_ascii_digit() || matches!(w[2], b'A'..=b'F'))
+            })
+            .count();
+        if qp_hits >= 2
+            || trimmed.as_bytes().windows(3).any(|w| {
+                w == b"=20"
+                    || w == b"=3D"
+                    || w == b"=0A"
+                    || w == b"=0D"
+                    || (w[0] == b'='
+                        && matches!(w[1], b'8'..=b'9' | b'A'..=b'F')
+                        && (w[2].is_ascii_digit() || matches!(w[2], b'A'..=b'F')))
             })
         {
             return true;
         }
-        let squashed: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        if squashed.len() > 24 {
-            let payload = squashed
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(*c))
+        // Base64 payload detection: NEVER strip spaces blindly (normal English prose
+        // without commas easily reaches 97-100% ASCII alphanumeric after stripping spaces).
+        Self::looks_like_base64_preview(trimmed)
+    }
+
+    fn looks_like_base64_preview(trimmed: &str) -> bool {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            return false;
+        }
+        let is_b64_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+        if tokens.len() == 1 {
+            let tok = tokens[0];
+            if tok.len() < 12 || !tok.chars().all(is_b64_char) {
+                return false;
+            }
+            // Pure lowercase/uppercase single words or plain numbers are not Base64.
+            let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+            let has_b64_punct = tok.bytes().any(|b| matches!(b, b'+' | b'/' | b'='));
+            if !((has_upper && has_lower) || has_b64_punct) {
+                return false;
+            }
+            // Count case/digit transitions: real Base64 (e.g. `RGVhciBDbGllbnQNCg0`)
+            // alternates rapidly, unlike `Congratulations` or `HelloWorld`.
+            let transitions = tok
+                .as_bytes()
+                .windows(2)
+                .filter(|w| w[0].is_ascii_uppercase() != w[1].is_ascii_uppercase())
                 .count();
-            // Base64 bodies are pure payload; real prose carries spaces and
-            // punctuation once whitespace is stripped it is still mostly letters,
-            // so use a high bar.
-            if payload * 100 / squashed.len() > 96 {
+            if tok.len() >= 28 && (has_b64_punct || transitions >= 4) {
+                return true;
+            }
+            if transitions >= 3 || has_b64_punct {
+                // Verify by decoding a prefix: raw Base64 email snippets decode into
+                // readable text with whitespace/newlines/CJK or MIME markers.
+                let mut candidate = tok.trim_end_matches('=').to_string();
+                if candidate.len() % 4 == 1 {
+                    candidate.pop();
+                }
+                while candidate.len() % 4 != 0 {
+                    candidate.push('=');
+                }
+                use base64::Engine as _;
+                if let Ok(decoded) =
+                    base64::engine::general_purpose::STANDARD.decode(candidate.as_bytes())
+                {
+                    if let Ok(text) = std::str::from_utf8(&decoded) {
+                        let printable = text
+                            .chars()
+                            .filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
+                            .count();
+                        let has_break_or_space = text
+                            .chars()
+                            .any(|c| matches!(c, ' ' | '\r' | '\n' | '\t') || !c.is_ascii());
+                        if printable == text.chars().count() && has_break_or_space {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        // Multi-token wrapped Base64 lines (e.g. 76-char lines joined by spaces):
+        // whitespace ratio is tiny (<5%) and every full line is long pure Base64.
+        let total = trimmed.chars().count();
+        let spaced = trimmed.chars().filter(|c| c.is_whitespace()).count();
+        let non_ws = total.saturating_sub(spaced);
+        if non_ws > 24 && spaced * 100 / total.max(1) < 5 {
+            let b64_chars = trimmed
+                .chars()
+                .filter(|c| !c.is_whitespace() && is_b64_char(*c))
+                .count();
+            let all_long_chunks = tokens
+                .iter()
+                .take(tokens.len().saturating_sub(1))
+                .all(|t| t.len() >= 16);
+            if all_long_chunks && b64_chars * 100 / non_ws >= 98 {
                 return true;
             }
         }
         false
+    }
+
+    /// True when `candidate` is a clean, strictly better preview than `current`
+    /// (empty, dirty Base64/MIME, or shorter truncated snippet like `"Dear Jared,"`).
+    pub(crate) fn should_upgrade_preview(current: &str, candidate: &str) -> bool {
+        let clean = Self::tidy_preview(candidate);
+        if clean.is_empty() {
+            return false;
+        }
+        let existing = current.trim();
+        if existing.is_empty() || Self::preview_is_dirty(existing) {
+            return true;
+        }
+        clean.chars().count() > existing.chars().count()
     }
 
     /// Mail rows the user can see locally, across every folder and account.
@@ -1811,16 +1953,35 @@ impl Store {
         crate::preview_backoff::clear_in(db, account, folder, remote)?;
         Ok(true)
     }
-    /// 当阅读详情（完整 MIME 或 reading_cache）成功解析出可读预览时，回填数据库并清掉退避记录。
+    /// 当阅读详情（完整 MIME 或 reading_cache）成功解析出更完整的可读预览时，
+    /// 回填数据库并清掉退避记录；绝不用更短的截断片段覆盖已有完整预览。
     pub(crate) fn fill_message_preview_by_id(&self, mail_id: &str, preview: &str) -> Result<bool> {
         let clean = Self::tidy_preview(preview);
         if clean.is_empty() {
             return Ok(false);
         }
         let db = self.db()?;
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT coalesce(json_extract(data,'$.preview'),'') FROM messages WHERE id=?1",
+                params![mail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        if !Self::should_upgrade_preview(&existing, &clean) {
+            let _ = db.execute(
+                "DELETE FROM preview_retry WHERE (account_id, folder, remote_id) IN (SELECT account_id, folder, remote_id FROM sources WHERE mail_id=?1)",
+                params![mail_id],
+            );
+            return Ok(false);
+        }
         let updated = db
             .execute(
-                "UPDATE messages SET data=json_set(data,'$.preview',?2) WHERE id=?1 AND (coalesce(json_extract(data,'$.preview'),'')='' OR json_extract(data,'$.preview')!=?2)",
+                "UPDATE messages SET data=json_set(data,'$.preview',?2) WHERE id=?1",
                 params![mail_id, clean],
             )
             .map_err(err)?;
@@ -3124,8 +3285,6 @@ impl Store {
                 mail.source_folder = folder;
             }
         }
-        let needs_preview =
-            mail.preview.trim().is_empty() || Self::preview_is_dirty(&mail.preview);
         // 完整归档邮件与已进入 reading_cache 的在线邮件均按 (id, hash, saved_locally) 命中内存 LRU 缓存；
         // 元数据（已读/星标/会话数）每次仍从复用连接热读，跳过重复磁盘读、MIME 解析与 SHA-256。
         let cacheable = !mail.hash.is_empty();
@@ -3155,8 +3314,8 @@ impl Store {
                         let entry = cache.remove(pos);
                         let cached = entry.3.clone();
                         cache.push(entry);
-                        if needs_preview && !cached.preview.is_empty() {
-                            mail.preview = cached.preview.clone();
+                        if Self::should_upgrade_preview(&mail.preview, &cached.preview) {
+                            mail.preview = Self::tidy_preview(&cached.preview);
                             let _ = self.fill_message_preview_by_id(&mail.id, &mail.preview);
                         }
                         mail.body = cached.body;
@@ -3185,7 +3344,7 @@ impl Store {
             &mail.source_folder,
         )?;
         let parsed_preview = Self::tidy_preview(&parsed.preview);
-        if needs_preview && !parsed_preview.is_empty() {
+        if Self::should_upgrade_preview(&mail.preview, &parsed_preview) {
             mail.preview = parsed_preview.clone();
             let _ = self.fill_message_preview_by_id(&mail.id, &parsed_preview);
         }
@@ -4581,18 +4740,46 @@ mod progress_count_tests {
             .unwrap();
         assert_eq!(retry_left, 0);
 
-        // 模拟预览再次被清空，命中 detail_cache 仍应补回并持久化。
-        store
-            .db()
-            .unwrap()
-            .execute(
-                "UPDATE messages SET data=json_set(data,'$.preview','') WHERE id=?1",
-                params![mail_id],
-            )
-            .unwrap();
-        let hot = store.detail(&mail_id).unwrap();
-        assert!(hot.mail.preview.contains("Dear ALL"), "hot={}", hot.mail.preview);
-        assert!(store.mail(&mail_id).unwrap().preview.contains("Dear ALL"));
+        // 模拟预览被截断（如仅剩 "Dear Jared,"）或残留短 Base64（如 "RGVhciBDbGllbnQNCg0"），
+        // 命中 detail_cache 与冷读均应自动升级为完整 140 字预览并持久化。
+        for broken in ["", "Dear ALL,", "RGVhciBDbGllbnQNCg0"] {
+            store
+                .db()
+                .unwrap()
+                .execute(
+                    "UPDATE messages SET data=json_set(data,'$.preview',?2) WHERE id=?1",
+                    params![mail_id, broken],
+                )
+                .unwrap();
+            let hot = store.detail(&mail_id).unwrap();
+            assert!(
+                hot.mail.preview.contains("DG surcharge"),
+                "broken={broken:?} hot={}",
+                hot.mail.preview
+            );
+            assert!(
+                store.mail(&mail_id).unwrap().preview.contains("DG surcharge"),
+                "broken={broken:?} did not persist"
+            );
+        }
+
+        // preview_is_dirty 不得误伤正常英文商贸邮件、--> 箭头或 URL，同时拦截短 Base64 与 MIME 头。
+        assert!(!Store::preview_is_dirty(
+            "Dear Kivanc Shipper accept POL SHANGHAI, pls kindly check below option Carrier HPL COC SHANGHAI IZMIT ETD 01/01 ETA 05/02 OF USD 6900/40 HC"
+        ));
+        assert!(!Store::preview_is_dirty(
+            "Dear Customer Please kindly note SI/Voucher/CY cut-off change of HONG DA XIN 718/650S, bookings were arranged below: Shipment Container Load"
+        ));
+        assert!(!Store::preview_is_dirty(
+            "--> Dear, POLSTAR HOLDING WOŁOSZCZUK SP. K. 帮忙问问这个抬头的EORI号哦"
+        ));
+        assert!(!Store::preview_is_dirty(
+            "Please check tracking link https://example.com/track?id=ab12"
+        ));
+        assert!(Store::preview_is_dirty("RGVhciBDbGllbnQNCg0"));
+        assert!(Store::preview_is_dirty("--=_Part_697102_1392485532"));
+        assert!(Store::preview_is_dirty("Content-Type: text/plain; charset=utf-8"));
+        assert!(Store::preview_is_dirty("Dear=20Client=0D=0A"));
     }
 
     #[test]

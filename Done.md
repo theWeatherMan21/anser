@@ -3,6 +3,29 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 20（预览热加载与 Base64/英文误判根治 + 全量代码审阅与全套测试清零）
+
+- **根治列表预览热加载、英文正文被误杀与 Base64 截断泄漏**：
+  - `src-tauri/src/store.rs`：
+    - 修复 `preview_is_dirty` 旧逻辑因去空格后检测 `>96%` ASCII+`+/=_-` 而误杀约 40% 正常英文航运/商务邮件预览、`starts_with("--")` 误杀 `--> Dear...`、以及 `len > 24` 漏放 12–24 字符短 Base64（如 `RGVhciBDbGllbnQNCg0`）的缺陷。
+    - 新增 `Store::should_upgrade_preview(current, candidate)`，点开邮件（含 `detail_cache` 命中与冷解析）及 `fill_message_preview_by_id` 时不仅补空/清脏预览，还会把被截断的短预览（如 `Dear Jared,` 11 字）自动升级为完整 140 字摘要并落库持久化，且绝不降级。
+    - `sanitize_previews_once` 升级至 `preview-sanitized-v8`（不升 `SCHEMA_VERSION`）：用修复后的 Rust 判脏逻辑清理残留短 Base64 脏预览，并清除历史被误判写入的 `preview_retry WHERE last_kind='empty'` 死锁记录（实库释放 3,690 封被误封邮件）。
+  - `src-tauri/src/network.rs` \u0026 `src-tauri/src/lib.rs`：
+    - 将 IMAP 轻量预览拉取切片从 `512/4096` 字节提升至 `2048/8192` 字节（单封回退 `<0.2048>`），避免深层 MIME 头部吃光切片只剩下 19 字节 Base64。
+    - 重构 `extract_first_mime_part` 返回 `MimeExtractOutcome`（`Found` / `EncodedUnreadable` / `NotMultipart`），显式 `Content-Transfer-Encoding: base64` 段落支持最短 12 字节解码（正确解出 `RGVhciBDbGllbnQNCg0` → `Dear Client`），且无法解码时严禁回退为原始密文落库。
+    - `backfill_folder_previews`、`backfill_recent_previews` 与 `prefetch_mail_details` 每次补全或升级预览后立即通过 `mail-previews-updated` 事件推送 `(id, preview)` 到前端，实现 0ms 列表热更新。
+  - `src/lib/mail-preview.ts`、`src/App.tsx`、`src/components/conversation-reader.tsx`：
+    - 抽离前后端同口径的共享预览工具 `src/lib/mail-preview.ts`（`previewFromBody`、`isDirtyPreview`、`chooseBestPreview`、`shouldReplacePreview`、`needsPreviewBackfill`）。
+    - 修复 `App.tsx` 中 `patchMailPreviews`、`mail_detail`、`conversation-reader` 回调及 `refresh()` 合并 `recoveredPreviewsRef` 时仅判断 `!preview.trim()` 导致截断预览/脏预览不升级或刷新回退的问题；账号级/全部邮件视图同时预热 `INBOX` 及当前前 40 封中仍缺预览的最多 2 个非收件箱子夹；页面隐藏（`document.hidden`）时跳过 20s 轮询刷新。
+- **全量代码审阅与潜在隐患清零**：
+  - `src/components/rich-table-controls.tsx` \u0026 `src/components/rich-toolbar.tsx`：修复工具栏下拉菜单（如表格插入后立刻重开菜单编辑行）被 Tiptap `editor.commands.focus()` 延迟 `requestAnimationFrame` 抢焦并瞬间关闭菜单的真实竞态（改为 `onCloseAutoFocus` 同步条件调用 `editor.view.focus()`，消除 `rich-toolbar.test.tsx` 失败）。
+  - `src/components/translatable-mail-body.tsx`：加密邮件读信头部隐藏目标语言下拉框（修复 `openpgp.test.tsx` 断言并保持界面简洁）。
+  - `src/lib/mail-translation.ts`：补充 Coremail/Foxmail 常见回复分割线 `---- Replied Message ----` / `回复邮件` 识别，单封 AI 翻译自动截断其下历史引用。
+  - `src-tauri/src/translation.rs` \u0026 `src-tauri/src/remote.rs`：清理全量审阅中发现的 3 处冗余 `.unwrap()`；全仓库 `TODO/FIXME/HACK` 为 0。
+- **全量验证通过（零警告、零失败）**：
+  - Rust：`cargo check --all-targets` **0 警告**；`cargo test --lib` **651/651 通过（0 失败，12 ignored）**；`mcp_stdio` **1/1 通过**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,391 对双语 key）、`tsc -b` 0 错误；全量 Vitest **100/100 文件、728/728 用例全部通过（0 失败，0 跳过）**（含 `App.test.tsx` **104/104** 与新增 `mail-preview.test.ts`）。
+
 ## 2026-12-24 · Batch 19（单封邮件上方 AI 翻译、目标语言快捷选择与仅翻译最新回复）
 
 - **每封邮件上方新增独立 AI 翻译与目标语言选择**：

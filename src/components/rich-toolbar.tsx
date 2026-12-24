@@ -326,12 +326,13 @@ export function RichToolbar({
   const focus = (event: Event) => {
     event.preventDefault();
     if (
+      editor.isDestroyed ||
       document.querySelector(
         '[data-slot="dropdown-menu-content"][data-state="open"]',
       )
     )
       return;
-    editor.commands.focus();
+    editor.view.focus();
   };
 
   const normalizeFont = (font: string) =>

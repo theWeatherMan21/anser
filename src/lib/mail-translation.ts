@@ -78,7 +78,7 @@ function isReplySeparatorLine(line: string): boolean {
   const s = normalizeQuoteLine(line);
   if (!s || s.length > 200) return false;
   if (
-    /^[-_=~—–*]{3,}\s*(?:original\s+message|forwarded\s+message|original|forwarded|begin\s+forwarded\s+message|原始邮件|转发邮件|邮件原文|转寄的邮件|原邮件|元のメッセージ|転送されたメッセージ)\s*[-_=~—–*]*$/i.test(
+    /^[-_=~—–*]{3,}\s*(?:original\s+message|forwarded\s+message|replied\s+message|reply\s+message|original|forwarded|begin\s+forwarded\s+message|原始邮件|转发邮件|回复邮件|邮件原文|转寄的邮件|原邮件|元のメッセージ|転送されたメッセージ)\s*[-_=~—–*]*$/i.test(
       s,
     )
   ) {

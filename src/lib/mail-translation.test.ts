@@ -691,6 +691,17 @@ describe("bilingual mail display", () => {
       }).parts.map((p) => p.text),
     ).toEqual(["Thanks, noted with appreciation."]);
 
+    const coremail = mail(
+      "<p>Please send the B/L copy today.</p>" +
+        "<p>---- Replied Message ----</p>" +
+        "<p>Earlier Coremail history that must stay skipped.</p>",
+    );
+    expect(
+      planMailTranslation(coremail, "zh-CN", coremail.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Please send the B/L copy today."]);
+
     const siblingHeaders = mail(
       "<p>We will ship tomorrow.</p>" +
         "<p>From: Alice &lt;a@example.com&gt;</p>" +

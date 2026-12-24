@@ -536,19 +536,13 @@ fn parse_reply(bytes: &[u8], requested: &[Part]) -> Result<Vec<Part>> {
     while let Some(rest) = strip_leading_think_block(content) {
         content = rest.trim();
     }
-    let content = if content.starts_with("```json") {
-        content
-            .strip_prefix("```json")
-            .unwrap()
-            .trim()
+    let content = if let Some(rest) = content.strip_prefix("```json") {
+        rest.trim()
             .strip_suffix("```")
             .ok_or("模型译文格式无效")?
             .trim()
-    } else if content.starts_with("```") {
-        content
-            .strip_prefix("```")
-            .unwrap()
-            .trim()
+    } else if let Some(rest) = content.strip_prefix("```") {
+        rest.trim()
             .strip_suffix("```")
             .ok_or("模型译文格式无效")?
             .trim()

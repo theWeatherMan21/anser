@@ -57,6 +57,7 @@ import {
   replyRecipients,
 } from "../lib/addresses";
 import { mailTime, replyHeaders } from "../lib/conversations";
+import { chooseBestPreview } from "../lib/mail-preview";
 import { senderName } from "../lib/providers";
 import type {
   Account,
@@ -1086,7 +1087,10 @@ export function ConversationReader({
           if (onPreviewsLoaded) {
             const updates: Array<{ id: string; preview: string }> = [];
             for (const [id, value] of Object.entries(loadedBatch)) {
-              const preview = value.mail.preview?.trim();
+              const preview = chooseBestPreview(
+                value.mail.preview,
+                value.mail.body,
+              );
               if (preview) updates.push({ id, preview });
             }
             if (updates.length) onPreviewsLoaded(updates);

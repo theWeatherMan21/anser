@@ -77,7 +77,11 @@ export function TableOperations({
             <Item
               key={command}
               disabled={!editor.can()[command]()}
-              onSelect={() => editor.chain().focus()[command]().run()}
+              onSelect={() =>
+                context
+                  ? editor.chain().focus()[command]().run()
+                  : editor.commands[command]()
+              }
             >
               {t(label)}
             </Item>
@@ -101,7 +105,11 @@ export function TableOperations({
       <Item
         variant="destructive"
         disabled={!editor.can().deleteTable()}
-        onSelect={() => editor.chain().focus().deleteTable().run()}
+        onSelect={() =>
+          context
+            ? editor.chain().focus().deleteTable().run()
+            : editor.commands.deleteTable()
+        }
       >
         {t("compose.table.deleteTable")}
       </Item>
@@ -169,7 +177,7 @@ export function RichTableMenu({
               '[data-slot="dropdown-menu-content"][data-state="open"]',
             )
           )
-            editor.commands.focus();
+            editor.view.focus();
         }}
       >
         {!inside && (
@@ -195,11 +203,11 @@ export function RichTableMenu({
                     onFocus={() => setSize(rows, cols)}
                     onPointerMove={() => setSize(rows, cols)}
                     onSelect={() =>
-                      editor
-                        .chain()
-                        .focus()
-                        .insertTable({ rows, cols, withHeaderRow: true })
-                        .run()
+                      editor.commands.insertTable({
+                        rows,
+                        cols,
+                        withHeaderRow: true,
+                      })
                     }
                   >
                     <Button

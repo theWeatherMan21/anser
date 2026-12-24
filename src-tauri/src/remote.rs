@@ -734,12 +734,12 @@ pub(crate) fn normalize_folder(folder: &mut RemoteFolder) {
         None => return,
     };
     let decoded = display_name(&folder.name);
-    folder.display_name = if let Some((parent, _)) = folder
+    folder.display_name = if let Some((delimiter, (parent, _))) = folder
         .delimiter
         .as_deref()
-        .and_then(|d| decoded.rsplit_once(d))
+        .and_then(|d| decoded.rsplit_once(d).map(|parts| (d, parts)))
     {
-        format!("{parent}{}{label}", folder.delimiter.as_deref().unwrap())
+        format!("{parent}{delimiter}{label}")
     } else {
         label.into()
     };

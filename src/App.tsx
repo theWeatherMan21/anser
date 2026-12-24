@@ -4,6 +4,11 @@ import type { WorkItem } from "@/lib/workbench";
 import { AiEnabledContext, useAiPreference } from "@/hooks/use-ai-preference";
 import { AiPreference } from "./components/ai-preference";
 import { mailAiSettingsEvent } from "@/lib/mail-ai";
+import {
+  chooseBestPreview,
+  needsPreviewBackfill,
+  shouldReplacePreview,
+} from "./lib/mail-preview";
 import { DesktopTitlebar } from "./components/desktop-titlebar";
 import {
   createMailListTimeFormatter,
@@ -834,21 +839,27 @@ export default function App({
       if (removed) detailCacheBytesRef.current -= removed.approxBytes;
     }
   };
-  const previewFromBody = (body: string) =>
-    body.replace(/\s+/g, " ").trim().slice(0, 140);
   const patchMailPreviews = useCallback(
     (updates: Array<{ id: string; preview: string }>) => {
       if (!updates.length) return;
       const map = new Map<string, string>();
       for (const item of updates) {
-        const clean = item.preview?.trim();
-        if (item.id && clean) map.set(item.id, clean);
+        const clean = chooseBestPreview(item.preview);
+        if (item.id && clean) {
+          const existing = map.get(item.id);
+          if (!existing || shouldReplacePreview(existing, clean)) {
+            map.set(item.id, clean);
+          }
+        }
       }
       if (!map.size) return;
       const recovered = recoveredPreviewsRef.current;
       for (const [id, clean] of map.entries()) {
-        recovered.delete(id);
-        recovered.set(id, clean);
+        const prev = recovered.get(id);
+        if (!prev || shouldReplacePreview(prev, clean)) {
+          recovered.delete(id);
+          recovered.set(id, clean);
+        }
       }
       while (recovered.size > 512) {
         const oldest = recovered.keys().next().value;
@@ -859,7 +870,7 @@ export default function App({
         let changed = false;
         const messages = prev.messages.map((m) => {
           const next = map.get(m.id);
-          if (next && m.preview !== next) {
+          if (next && shouldReplacePreview(m.preview, next)) {
             changed = true;
             return { ...m, preview: next };
           }
@@ -871,7 +882,7 @@ export default function App({
         let changed = false;
         const messages = cached.messages.map((m) => {
           const next = map.get(m.id);
-          if (next && m.preview !== next) {
+          if (next && shouldReplacePreview(m.preview, next)) {
             changed = true;
             return { ...m, preview: next };
           }
@@ -882,7 +893,7 @@ export default function App({
       setHeaderMail((current) => {
         if (!current) return current;
         const next = map.get(current.id);
-        return next && current.preview !== next
+        return next && shouldReplacePreview(current.preview, next)
           ? { ...current, preview: next }
           : current;
       });
@@ -913,11 +924,38 @@ export default function App({
       ? data.accounts.filter((account) => account.id === query.accountId)
       : data.accounts.filter((account) => account.enabled);
     if (!targets.length) return;
-    // The default "全部邮件" view has no single IMAP folder; warm the inbox of
-    // every enabled account, which is where the newest rows come from.
-    const folder = query.remoteFolder || "INBOX";
+    // The default "全部邮件" / account-wide view has no single IMAP folder:
+    // warm INBOX plus up to 2 visible folders whose top rows still lack clean previews.
+    const desiredTargets: Array<{ account: Account; folder: string }> = [];
+    const seenPairs = new Set<string>();
+    const addTarget = (account: Account, folder: string) => {
+      const key = `${account.id}:${folder}`;
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
+      desiredTargets.push({ account, folder });
+    };
+    const defaultFolder = query.remoteFolder || "INBOX";
+    for (const account of targets) {
+      addTarget(account, defaultFolder);
+    }
+    if (!query.remoteFolder) {
+      const targetById = new Map(targets.map((a) => [a.id, a]));
+      let extraFolders = 0;
+      for (const m of data.messages.slice(0, 40)) {
+        if (extraFolders >= 2) break;
+        const folder = m.sourceFolder?.trim();
+        if (!folder || folder === "INBOX" || folder === "Sent") continue;
+        if (!needsPreviewBackfill(m.preview)) continue;
+        const account = targetById.get(m.accountId);
+        if (!account) continue;
+        const key = `${account.id}:${folder}`;
+        if (seenPairs.has(key)) continue;
+        addTarget(account, folder);
+        extraFolders += 1;
+      }
+    }
     const now = Date.now();
-    const pending = targets.filter((account) => {
+    const pending = desiredTargets.filter(({ account, folder }) => {
       const key = `${account.id}:${folder}`;
       if (previewFilled.current.has(key) || previewInFlight.current.has(key))
         return false;
@@ -925,10 +963,10 @@ export default function App({
       return now >= retryAfter;
     });
     if (!pending.length) return;
-    for (const account of pending)
+    for (const { account, folder } of pending)
       previewInFlight.current.add(`${account.id}:${folder}`);
     void Promise.all(
-      pending.map(async (account) => {
+      pending.map(async ({ account, folder }) => {
         const key = `${account.id}:${folder}`;
         try {
           const raw = await call<PreviewBackfillResult | number>(
@@ -975,6 +1013,7 @@ export default function App({
     query.remoteFolder,
     query.view,
     data.accounts,
+    data.messages,
     previewRetryTick,
   ]);
   useEffect(() => {
@@ -1113,9 +1152,10 @@ export default function App({
             ? {
                 ...mergedRaw,
                 messages: mergedRaw.messages.map((m) => {
-                  if (m.preview?.trim()) return m;
                   const kept = recovered.get(m.id);
-                  return kept ? { ...m, preview: kept } : m;
+                  return kept && shouldReplacePreview(m.preview, kept)
+                    ? { ...m, preview: kept }
+                    : m;
                 }),
               }
             : mergedRaw;
@@ -1245,11 +1285,14 @@ export default function App({
         );
         if (hit) {
           setDetail(hit.detail);
-          const cachedPreview =
-            hit.detail.mail.preview?.trim() ||
-            previewFromBody(hit.detail.mail.body || "");
+          const cachedPreview = chooseBestPreview(
+            hit.detail.mail.preview,
+            hit.detail.mail.body,
+          );
           if (cachedPreview)
-            patchMailPreviews([{ id: hit.detail.mail.id, preview: cachedPreview }]);
+            patchMailPreviews([
+              { id: hit.detail.mail.id, preview: cachedPreview },
+            ]);
         }
       }
       void call<Detail>("mail_detail", { id: selected })
@@ -1265,8 +1308,10 @@ export default function App({
               setDetailRetry((n) => n + 1);
               return;
             }
-            const resolvedPreview =
-              d.mail.preview?.trim() || previewFromBody(d.mail.body || "");
+            const resolvedPreview = chooseBestPreview(
+              d.mail.preview,
+              d.mail.body,
+            );
             const nextDetail: Detail = {
               ...d,
               mail: {
@@ -1364,7 +1409,7 @@ export default function App({
       if (
         !m ||
         m.id === selected ||
-        m.preview?.trim() ||
+        !needsPreviewBackfill(m.preview) ||
         (m.size || 0) > 2 * 1024 * 1024 ||
         candidates.includes(m.id)
       ) {
@@ -1555,7 +1600,10 @@ export default function App({
           removeReminderListener();
         };
     });
-    const timer = setInterval(() => void refresh(), 20000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refresh();
+    }, 20000);
     return () => {
       active = false;
       cleanup();
