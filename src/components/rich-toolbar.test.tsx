@@ -184,6 +184,34 @@ it("exposes font family, font size steppers, style marks, colors, and alignment 
     );
     expect(editor.getHTML()).toContain("<strong><em>Hello Mail</em></strong>");
     expect(editor.getHTML()).toContain("text-align: center");
+
+    // Verify full Apple Mail suite controls are visible directly on the bar
+    expect(toolbar.querySelector('[aria-label="正文段落类型"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="两端对齐"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="任务列表"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="增加缩进"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="减少缩进"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="插入分割线"]')).toBeTruthy();
+
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="增加缩进"]')!.click(),
+    );
+    expect(editor.getHTML()).toContain("margin-left: 24px");
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="减少缩进"]')!.click(),
+    );
+    expect(editor.getHTML()).not.toContain("margin-left");
+
+    // Open text color swatch popover and apply blue
+    await act(async () =>
+      toolbar.querySelector<HTMLButtonElement>('[aria-label="字体颜色"]')!.click(),
+    );
+    const blueSwatch = document.querySelector<HTMLButtonElement>(
+      '.format-color-grid button[aria-label="蓝色"]',
+    );
+    expect(blueSwatch).toBeTruthy();
+    await act(async () => blueSwatch!.click());
+    expect(editor.getHTML()).toContain("color:");
   } finally {
     await act(async () => root.unmount());
     editor.destroy();

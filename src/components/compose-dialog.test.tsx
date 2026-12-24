@@ -647,4 +647,18 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
       document.querySelector('button[aria-label="显示/隐藏格式栏"]'),
     ).toBeTruthy();
   });
+
+  it("shows a prominent switch-to-rich-text button in plain mode and enables full formatting controls", async () => {
+    const switchBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("切换富文本格式"),
+    );
+    expect(switchBtn).toBeTruthy();
+    await act(async () => switchBtn!.click());
+    await vi.waitFor(() =>
+      expect(document.querySelector('[aria-label="正文字体"]')).toBeTruthy(),
+    );
+    expect(document.querySelector('[aria-label="正文字号"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="加粗"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="斜体"]')).toBeTruthy();
+  });
 });

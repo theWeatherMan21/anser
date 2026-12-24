@@ -1276,7 +1276,22 @@ export function ComposeDialog({
                   <TooltipProvider delayDuration={300}>
                     <Card className="compose-body-card">
                       {!richMode && (
-                        <div className="format-toolbar">{bodyActions}</div>
+                        <div className="format-toolbar format-toolbar-plain">
+                          {format === "plain" && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="compose-enable-rich-btn"
+                              disabled={sending || closing || imageLoading}
+                              onClick={() => changeFormat("rich")}
+                            >
+                              <Type className="size-3.5" />
+                              {t("compose.switchToRichText")}
+                            </Button>
+                          )}
+                          {bodyActions}
+                        </div>
                       )}
                       <div className="compose-editor">
                         {richMode ? (

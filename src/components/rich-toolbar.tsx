@@ -1,14 +1,17 @@
 import { t } from "@/lib/i18n";
 import { mailShortcutKeys } from "@/lib/mail-shortcuts";
-import { useScrollFade } from "@/lib/scroll-fade";
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { useEditorState } from "@tiptap/react";
 import {
+  Check,
   ChevronDown,
   Heading,
+  IndentDecrease,
+  IndentIncrease,
   List,
   ListOrdered,
+  ListTodo,
   Bold,
   Italic,
   Underline,
@@ -38,12 +41,12 @@ import { Button } from "./ui/button";
 import { Tooltip, TooltipTrigger, TooltipContent } from "./ui/tooltip";
 import { Toggle } from "./ui/toggle";
 import { Separator } from "./ui/separator";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuGroup,
-  DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuLabel,
@@ -54,46 +57,8 @@ import { BODY_FONTS, BODY_SIZES, stepFontSize } from "@/lib/rich-body";
 import { native, isDemo } from "@/lib/api";
 import { RichSearch } from "./rich-search";
 
-const colors = [
-  {
-    get label() {
-      return t("compose.toolbar.yellow");
-    },
-    value: "#fff59d",
-  },
-  {
-    get label() {
-      return t("compose.toolbar.green");
-    },
-    value: "#b9f6ca",
-  },
-  {
-    get label() {
-      return t("compose.toolbar.blue");
-    },
-    value: "#bbdefb",
-  },
-  {
-    get label() {
-      return t("compose.toolbar.purple");
-    },
-    value: "#e1bee7",
-  },
-  {
-    get label() {
-      return t("compose.toolbar.pink");
-    },
-    value: "#f8bbd0",
-  },
-  {
-    get label() {
-      return t("compose.toolbar.orange");
-    },
-    value: "#ffe0b2",
-  },
-];
-
-const textColors = [
+// Apple Mail-style 18-color text swatch grid (6 columns × 3 rows)
+const textColorSwatches = [
   {
     get label() {
       return t("compose.toolbar.black");
@@ -102,27 +67,69 @@ const textColors = [
   },
   {
     get label() {
+      return t("compose.toolbar.colorDarkGrey");
+    },
+    value: "#48484a",
+  },
+  {
+    get label() {
       return t("compose.toolbar.grey");
     },
-    value: "#5f6368",
+    value: "#6e6e73",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorLightGrey");
+    },
+    value: "#aeaeb2",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorSlate");
+    },
+    value: "#475569",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorWhite");
+    },
+    value: "#ffffff",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorDarkRed");
+    },
+    value: "#9b1c1c",
   },
   {
     get label() {
       return t("compose.toolbar.red");
     },
-    value: "#d93025",
+    value: "#ff3b30",
   },
   {
     get label() {
       return t("compose.toolbar.orange");
     },
-    value: "#e67c00",
+    value: "#ff9500",
   },
   {
     get label() {
-      return t("compose.toolbar.yellow");
+      return t("compose.toolbar.colorAmber");
     },
     value: "#d4a017",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorBrown");
+    },
+    value: "#8b5e3c",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorRose");
+    },
+    value: "#e11d48",
   },
   {
     get label() {
@@ -132,23 +139,120 @@ const textColors = [
   },
   {
     get label() {
+      return t("compose.toolbar.colorTeal");
+    },
+    value: "#0d9488",
+  },
+  {
+    get label() {
       return t("compose.toolbar.blue");
     },
     value: "#007aff",
   },
   {
     get label() {
+      return t("compose.toolbar.colorNavy");
+    },
+    value: "#1e3a8a",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorIndigo");
+    },
+    value: "#5856d6",
+  },
+  {
+    get label() {
       return t("compose.toolbar.purple");
     },
-    value: "#7627bb",
+    value: "#af52de",
+  },
+];
+
+// 12-color highlight swatch grid (6 columns × 2 rows)
+const highlightSwatches = [
+  {
+    get label() {
+      return t("compose.toolbar.yellow");
+    },
+    value: "#fff59d",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorLime");
+    },
+    value: "#dcfce7",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorMint");
+    },
+    value: "#b9f6ca",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorCyan");
+    },
+    value: "#cffafe",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorSky");
+    },
+    value: "#bae6fd",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.blue");
+    },
+    value: "#bbdefb",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.orange");
+    },
+    value: "#ffe0b2",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorPeach");
+    },
+    value: "#fed7aa",
   },
   {
     get label() {
       return t("compose.toolbar.pink");
     },
-    value: "#c2185b",
+    value: "#f8bbd0",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorLavender");
+    },
+    value: "#ede9fe",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.purple");
+    },
+    value: "#e1bee7",
+  },
+  {
+    get label() {
+      return t("compose.toolbar.colorCream");
+    },
+    value: "#f5f5f4",
   },
 ];
+
+function isLightColor(hex: string) {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return true;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return r * 0.299 + g * 0.587 + b * 0.114 > 170;
+}
 
 export function RichToolbar({
   editor,
@@ -173,7 +277,8 @@ export function RichToolbar({
   bodyActions?: React.ReactNode;
   tableAction?: React.ReactNode;
 }) {
-  const toolbarScrollFade = useScrollFade("horizontal");
+  const [textColorOpen, setTextColorOpen] = useState(false);
+  const [highlightOpen, setHighlightOpen] = useState(false);
   const state = useEditorState({
     editor,
     selector: ({ editor }) => ({
@@ -247,8 +352,9 @@ export function RichToolbar({
       : []),
   ];
   const currentFontLabel =
-    fontOptions.find((option) => option.value === (activeFont?.value || state.font))
-      ?.label || t("compose.toolbar.defaultFont");
+    fontOptions.find(
+      (option) => option.value === (activeFont?.value || state.font),
+    )?.label || t("compose.toolbar.defaultFont");
 
   const sizeOptions = [
     ...BODY_SIZES.map((size) => ({
@@ -270,6 +376,9 @@ export function RichToolbar({
       label: t("compose.toolbar.heading", { value0: level }),
     })),
   ];
+  const currentHeadingLabel =
+    headingOptions.find((option) => option.value === String(state.heading))
+      ?.label || t("common.body");
 
   // Low-frequency marks stay inside the More menu (preserves existing Superscript test contract).
   const overflowMarks = [
@@ -330,7 +439,7 @@ export function RichToolbar({
     },
   ];
 
-  const primaryAlignments = [
+  const alignments = [
     {
       value: "left",
       label: t("compose.toolbar.alignLeft"),
@@ -349,6 +458,12 @@ export function RichToolbar({
       shortcutKey: mailShortcutKeys.alignRight,
       icon: AlignRight,
     },
+    {
+      value: "justify",
+      label: t("compose.toolbar.justify"),
+      shortcutKey: "",
+      icon: AlignJustify,
+    },
   ];
 
   return (
@@ -357,7 +472,7 @@ export function RichToolbar({
       role="toolbar"
       aria-label={t("compose.toolbar.bodyFormattingToolbar")}
     >
-      <div className="format-toolbar-controls" ref={toolbarScrollFade}>
+      <div className="format-toolbar-controls">
         {/* Font family selector with live typeface preview */}
         <DropdownMenu modal={false}>
           <Tooltip>
@@ -539,9 +654,62 @@ export function RichToolbar({
           </Tooltip>
         </div>
 
+        {/* Paragraph / Heading style dropdown */}
+        <DropdownMenu modal={false}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="format-select-trigger format-heading-trigger"
+                  aria-label={t("compose.toolbar.paragraphType")}
+                  disabled={disabled}
+                >
+                  <span className="truncate">{currentHeadingLabel}</span>
+                  <ChevronDown className="size-3 opacity-60" />
+                </Button>
+              </DropdownMenuTrigger>
+            </TooltipTrigger>
+            <TooltipContent>
+              {t("common.value", {
+                value0: t("compose.toolbar.paragraphType"),
+                value1: currentHeadingLabel,
+              })}
+            </TooltipContent>
+          </Tooltip>
+          <DropdownMenuContent
+            className="rich-format-menu"
+            data-format-menu="paragraph-type"
+            align="start"
+            onCloseAutoFocus={focus}
+          >
+            <DropdownMenuRadioGroup
+              value={String(state.heading)}
+              onValueChange={(value) =>
+                value === "paragraph"
+                  ? editor.chain().focus().setParagraph().run()
+                  : editor
+                      .chain()
+                      .focus()
+                      .setHeading({ level: Number(value) as 1 | 2 | 3 | 4 })
+                      .run()
+              }
+            >
+              {headingOptions.map((option) => (
+                <DropdownMenuRadioItem key={option.value} value={option.value}>
+                  <Heading className="size-3.5" />
+                  {option.label}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
         {/* B / I / U / S */}
@@ -574,14 +742,14 @@ export function RichToolbar({
 
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
-        {/* Text color & highlight */}
-        <DropdownMenu modal={false}>
+        {/* Text color 18-swatch Apple Mail grid */}
+        <Popover open={textColorOpen} onOpenChange={setTextColorOpen}>
           <Tooltip>
             <TooltipTrigger asChild>
-              <DropdownMenuTrigger asChild>
+              <PopoverTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
@@ -598,44 +766,73 @@ export function RichToolbar({
                     aria-hidden="true"
                   />
                 </Button>
-              </DropdownMenuTrigger>
+              </PopoverTrigger>
             </TooltipTrigger>
             <TooltipContent>{t("compose.toolbar.textColor")}</TooltipContent>
           </Tooltip>
-          <DropdownMenuContent
-            className="rich-format-menu"
+          <PopoverContent
+            className="format-color-popover w-auto p-2.5"
+            align="start"
             onCloseAutoFocus={focus}
           >
-            <DropdownMenuRadioGroup
-              value={state.color || "default"}
-              onValueChange={(color) => {
-                const chain = editor.chain().focus();
-                if (color === "default") chain.unsetColor().run();
-                else chain.setColor(color).run();
+            <div
+              className="format-color-grid"
+              role="group"
+              aria-label={t("compose.toolbar.textColor")}
+            >
+              {textColorSwatches.map((color) => {
+                const selected =
+                  state.color.toLowerCase() === color.value.toLowerCase();
+                return (
+                  <Button
+                    key={color.value}
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className={`format-color-swatch ${selected ? "is-selected" : ""}`}
+                    style={{ backgroundColor: color.value }}
+                    aria-label={color.label}
+                    aria-pressed={selected}
+                    title={color.label}
+                    onClick={() => {
+                      editor.chain().focus().setColor(color.value).run();
+                      setTextColorOpen(false);
+                    }}
+                  >
+                    {selected && (
+                      <Check
+                        className="size-3"
+                        style={{
+                          color: isLightColor(color.value)
+                            ? "#1d1d1f"
+                            : "#ffffff",
+                        }}
+                      />
+                    )}
+                  </Button>
+                );
+              })}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-2 h-7 w-full text-xs"
+              onClick={() => {
+                editor.chain().focus().unsetColor().run();
+                setTextColorOpen(false);
               }}
             >
-              {textColors.map((color) => (
-                <DropdownMenuRadioItem key={color.value} value={color.value}>
-                  <span
-                    className="size-3 rounded-full border border-black/10"
-                    style={{ background: color.value }}
-                    aria-hidden="true"
-                  />
-                  {color.label}
-                </DropdownMenuRadioItem>
-              ))}
-              <DropdownMenuSeparator />
-              <DropdownMenuRadioItem value="default">
-                {t("compose.toolbar.defaultColor")}
-              </DropdownMenuRadioItem>
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+              {t("compose.toolbar.defaultColor")}
+            </Button>
+          </PopoverContent>
+        </Popover>
 
-        <DropdownMenu modal={false}>
+        {/* Highlight 12-swatch pastel grid */}
+        <Popover open={highlightOpen} onOpenChange={setHighlightOpen}>
           <Tooltip>
             <TooltipTrigger asChild>
-              <DropdownMenuTrigger asChild>
+              <PopoverTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
@@ -654,60 +851,80 @@ export function RichToolbar({
                     aria-hidden="true"
                   />
                 </Button>
-              </DropdownMenuTrigger>
+              </PopoverTrigger>
             </TooltipTrigger>
             <TooltipContent>
               {t("compose.toolbar.highlightColor")}
             </TooltipContent>
           </Tooltip>
-          <DropdownMenuContent
-            className="rich-format-menu"
+          <PopoverContent
+            className="format-color-popover w-auto p-2.5"
+            align="start"
             onCloseAutoFocus={focus}
           >
-            <DropdownMenuGroup>
-              {colors.map((color) => (
-                <DropdownMenuItem
-                  key={color.value}
-                  onSelect={() =>
-                    editor
-                      .chain()
-                      .focus()
-                      .setHighlight({ color: color.value })
-                      .run()
-                  }
-                >
-                  <span
-                    className="size-3 rounded-sm border border-black/10"
-                    style={{ background: color.value }}
-                    aria-hidden="true"
-                  />
-                  {color.label}
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() =>
-                  editor.chain().focus().unsetHighlight().run()
-                }
-              >
-                {t("compose.toolbar.removeHighlight")}
-              </DropdownMenuItem>
-            </DropdownMenuGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+            <div
+              className="format-color-grid"
+              role="group"
+              aria-label={t("compose.toolbar.highlightColor")}
+            >
+              {highlightSwatches.map((color) => {
+                const selected =
+                  state.highlightColor.toLowerCase() ===
+                  color.value.toLowerCase();
+                return (
+                  <Button
+                    key={color.value}
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className={`format-color-swatch ${selected ? "is-selected" : ""}`}
+                    style={{ backgroundColor: color.value }}
+                    aria-label={color.label}
+                    aria-pressed={selected}
+                    title={color.label}
+                    onClick={() => {
+                      editor
+                        .chain()
+                        .focus()
+                        .setHighlight({ color: color.value })
+                        .run();
+                      setHighlightOpen(false);
+                    }}
+                  >
+                    {selected && (
+                      <Check className="size-3" style={{ color: "#1d1d1f" }} />
+                    )}
+                  </Button>
+                );
+              })}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-2 h-7 w-full text-xs"
+              onClick={() => {
+                editor.chain().focus().unsetHighlight().run();
+                setHighlightOpen(false);
+              }}
+            >
+              {t("compose.toolbar.removeHighlight")}
+            </Button>
+          </PopoverContent>
+        </Popover>
 
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
-        {/* Alignment controls */}
+        {/* Alignment controls (Left / Center / Right / Justify) */}
         <div
           className="format-segmented-group"
           role="group"
           aria-label={t("compose.toolbar.paragraphAlignment")}
         >
-          {primaryAlignments.map((align) => (
+          {alignments.map((align) => (
             <Tooltip key={align.value}>
               <TooltipTrigger asChild>
                 <Toggle
@@ -725,7 +942,9 @@ export function RichToolbar({
                 </Toggle>
               </TooltipTrigger>
               <TooltipContent>
-                {align.label} · {align.shortcutKey}
+                {align.shortcutKey
+                  ? `${align.label} · ${align.shortcutKey}`
+                  : align.label}
               </TooltipContent>
             </Tooltip>
           ))}
@@ -733,10 +952,10 @@ export function RichToolbar({
 
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
-        {/* Lists & Quote */}
+        {/* Lists */}
         <div
           className="format-segmented-group"
           role="group"
@@ -783,6 +1002,75 @@ export function RichToolbar({
               <Toggle
                 size="sm"
                 className="format-toggle-btn"
+                aria-label={t("compose.toolbar.taskList")}
+                pressed={state.list === "task"}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onPressedChange={() =>
+                  editor.chain().focus().toggleTaskList().run()
+                }
+              >
+                <ListTodo className="size-3.5" />
+              </Toggle>
+            </TooltipTrigger>
+            <TooltipContent>{t("compose.toolbar.taskList")}</TooltipContent>
+          </Tooltip>
+        </div>
+
+        <Separator
+          orientation="vertical"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
+        />
+
+        {/* Indent / Outdent / Quote */}
+        <div
+          className="format-segmented-group"
+          role="group"
+          aria-label={t("compose.toolbar.indentGroup")}
+        >
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="format-toggle-btn"
+                aria-label={t("compose.toolbar.decreaseIndent")}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().decreaseIndent().run()}
+              >
+                <IndentDecrease className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {t("compose.toolbar.decreaseIndent")} · ⌘[
+            </TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="format-toggle-btn"
+                aria-label={t("compose.toolbar.increaseIndent")}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().increaseIndent().run()}
+              >
+                <IndentIncrease className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {t("compose.toolbar.increaseIndent")} · ⌘]
+            </TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Toggle
+                size="sm"
+                className="format-toggle-btn"
                 aria-label={t("compose.toolbar.blockQuote")}
                 pressed={state.quote}
                 disabled={disabled}
@@ -803,7 +1091,7 @@ export function RichToolbar({
 
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
         {/* Insert / Utility */}
@@ -834,6 +1122,7 @@ export function RichToolbar({
               type="button"
               variant="ghost"
               size="icon-sm"
+              className="format-toggle-btn"
               aria-label={t("compose.toolbar.insertBodyImage")}
               disabled={disabled || imageBusy || !native || isDemo()}
               onClick={onImage}
@@ -856,6 +1145,27 @@ export function RichToolbar({
               type="button"
               variant="ghost"
               size="icon-sm"
+              className="format-toggle-btn"
+              aria-label={t("compose.toolbar.insertSeparator")}
+              disabled={disabled}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => editor.chain().focus().setHorizontalRule().run()}
+            >
+              <Minus className="size-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {t("compose.toolbar.insertSeparator")}
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="format-toggle-btn"
               aria-label={t("compose.toolbar.clearFormatting")}
               disabled={disabled}
               onMouseDown={(e) => e.preventDefault()}
@@ -873,7 +1183,7 @@ export function RichToolbar({
 
         <Separator
           orientation="vertical"
-          className="mx-1 shrink-0 self-center data-[orientation=vertical]:h-4"
+          className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
 
         <div
@@ -887,6 +1197,7 @@ export function RichToolbar({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
+                className="format-toggle-btn"
                 aria-label={t("compose.toolbar.undoEdit")}
                 disabled={disabled || !state.undo}
                 onMouseDown={(e) => e.preventDefault()}
@@ -905,6 +1216,7 @@ export function RichToolbar({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
+                className="format-toggle-btn"
                 aria-label={t("compose.toolbar.redoEdit")}
                 disabled={disabled || !state.redo}
                 onMouseDown={(e) => e.preventDefault()}
@@ -919,7 +1231,7 @@ export function RichToolbar({
           </Tooltip>
         </div>
 
-        {/* Overflow menu keeps headings, justify, task list, code, superscript/subscript, horizontal rule */}
+        {/* Overflow menu keeps inline code, code block, superscript/subscript */}
         <DropdownMenu modal={false}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -928,6 +1240,7 @@ export function RichToolbar({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
+                  className="format-toggle-btn"
                   disabled={disabled}
                   aria-label={t("compose.toolbar.moreFormatting")}
                 >
@@ -944,29 +1257,6 @@ export function RichToolbar({
             align="start"
             onCloseAutoFocus={focus}
           >
-            <DropdownMenuLabel>
-              {t("compose.toolbar.paragraphType")}
-            </DropdownMenuLabel>
-            <DropdownMenuRadioGroup
-              value={String(state.heading)}
-              onValueChange={(value) =>
-                value === "paragraph"
-                  ? editor.chain().focus().setParagraph().run()
-                  : editor
-                      .chain()
-                      .focus()
-                      .setHeading({ level: Number(value) as 1 | 2 | 3 | 4 })
-                      .run()
-              }
-            >
-              {headingOptions.map((option) => (
-                <DropdownMenuRadioItem key={option.value} value={option.value}>
-                  <Heading className="size-3.5" />
-                  {option.label}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-            <DropdownMenuSeparator />
             <DropdownMenuGroup>
               <DropdownMenuLabel>
                 {t("compose.toolbar.textBlockFormatting")}
@@ -981,31 +1271,6 @@ export function RichToolbar({
                   {mark.label}
                 </DropdownMenuCheckboxItem>
               ))}
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            <DropdownMenuGroup>
-              <DropdownMenuItem
-                onSelect={() => editor.chain().focus().toggleTaskList().run()}
-              >
-                <List />
-                {t("compose.toolbar.taskList")}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() =>
-                  editor.chain().focus().setTextAlign("justify").run()
-                }
-              >
-                <AlignJustify />
-                {t("compose.toolbar.justify")}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() =>
-                  editor.chain().focus().setHorizontalRule().run()
-                }
-              >
-                <Minus />
-                {t("compose.toolbar.insertSeparator")}
-              </DropdownMenuItem>
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>

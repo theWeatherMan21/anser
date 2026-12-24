@@ -2236,13 +2236,13 @@ describe("reading unread mail within its current category", () => {
         b.textContent?.includes("完整编辑"),
       )!,
     );
-    expect(
-      (
-        document.querySelector(
-          'textarea[aria-label="邮件正文"]',
-        ) as HTMLTextAreaElement
-      ).value,
-    ).toBe("Chat reply draft");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".rich-body")).toBeTruthy(),
+    );
+    expect(document.querySelector(".rich-body")?.textContent).toContain(
+      "Chat reply draft",
+    );
+    expect(document.querySelector('[aria-label="正文字体"]')).toBeTruthy();
     expect(
       host.querySelector('textarea[aria-label="对话回复正文"]'),
     ).toBeNull();

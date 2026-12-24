@@ -77,7 +77,7 @@ export const BODY_FONTS = [
   },
 ] as const;
 export const BODY_SIZES = [
-  8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
+  8, 9, 10, 10.5, 11, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 72,
 ];
 
 export function stepFontSize(current: string, delta: 1 | -1): string {

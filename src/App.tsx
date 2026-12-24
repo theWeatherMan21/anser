@@ -256,7 +256,11 @@ import {
 } from "./lib/addresses";
 import { MailRecipients } from "./components/mail-recipients";
 import { SenderIdentity } from "./components/contact-address";
-import { hasDraftContent, sanitizeComposeHtml } from "./lib/compose-format";
+import {
+  hasDraftContent,
+  sanitizeComposeHtml,
+  textToHtml,
+} from "./lib/compose-format";
 import { saveContactAddress } from "./lib/contact-actions";
 import { parseMailtoLink } from "./lib/mailto";
 import { tagColorClass } from "./lib/tag-colors";
@@ -4697,7 +4701,20 @@ export default function App({
                       variant="ghost"
                       disabled={clearingDrafts}
                       onClick={() => {
-                        if (!clearingDraftsNow.current) setDraft(d);
+                        if (!clearingDraftsNow.current) {
+                          const upgraded =
+                            !d.format ||
+                            (d.format === "plain" && d.replyAnchorId)
+                              ? {
+                                  ...d,
+                                  format: "rich" as const,
+                                  html:
+                                    d.html ||
+                                    (d.body ? textToHtml(d.body) : ""),
+                                }
+                              : d;
+                          setDraft(upgraded);
+                        }
                       }}
                     >
                       <h3>{d.subject || t("outbox.noSubject")}</h3>

@@ -11521,10 +11521,35 @@ body.site-body #root {
 }
 
 .apple-mail-format-bar {
-  padding: 5px 8px;
+  padding: 6px 8px;
   min-height: 40px;
+  align-items: flex-start;
   background: color-mix(in srgb, var(--sidebar) 65%, var(--background));
   border-bottom: 1px solid var(--border);
+}
+
+.apple-mail-format-bar .format-toolbar-controls {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 2px;
+  overflow-x: visible;
+}
+
+.format-toolbar-plain {
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 40px;
+}
+
+.compose-enable-rich-btn {
+  height: 26px !important;
+  padding-inline: 10px !important;
+  gap: 5px;
+  font-size: 12px !important;
+  font-weight: 500;
+  border-radius: 6px;
 }
 
 .format-select-trigger {
@@ -11539,9 +11564,38 @@ body.site-body #root {
 }
 
 .format-font-trigger {
-  min-width: 110px;
-  max-width: 150px;
+  min-width: 108px;
+  max-width: 146px;
   justify-content: space-between;
+}
+
+.format-heading-trigger {
+  min-width: 68px;
+  justify-content: space-between;
+}
+
+.format-color-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 22px);
+  gap: 5px;
+}
+
+.format-color-swatch {
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  padding: 0 !important;
+  border-radius: 5px !important;
+  border: 1px solid color-mix(in srgb, var(--foreground) 16%, transparent);
+  transition: transform 100ms ease, box-shadow 100ms ease;
+}
+
+.format-color-swatch:hover {
+  transform: scale(1.1);
+}
+
+.format-color-swatch.is-selected {
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 3.5px var(--primary);
 }
 
 .format-size-group {

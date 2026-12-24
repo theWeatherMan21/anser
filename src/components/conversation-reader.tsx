@@ -49,7 +49,7 @@ import { MailStorageStatus } from "./mail-storage-status";
 import { SenderIdentity } from "./contact-address";
 import { RecipientAddressSummary } from "./mail-recipients";
 import { call, newDraft } from "../lib/api";
-import { prepareCompose } from "../lib/compose-format";
+import { prepareCompose, textToHtml } from "../lib/compose-format";
 import { signatureContent } from "../lib/signatures";
 import {
   displayAddresses,
@@ -586,7 +586,17 @@ function QuickReply({
               onClick={() => {
                 if (draft) {
                   latest.current = null;
-                  onEdit(draft);
+                  const upgraded: Compose =
+                    !draft.format || draft.format === "plain"
+                      ? {
+                          ...draft,
+                          format: "rich",
+                          html:
+                            draft.html ||
+                            (draft.body ? textToHtml(draft.body) : ""),
+                        }
+                      : draft;
+                  onEdit(upgraded);
                 }
               }}
             >

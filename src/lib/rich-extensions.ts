@@ -91,6 +91,97 @@ const BodyPlaceholder = Extension.create({
   },
 });
 
+const MAX_INDENT = 6;
+const INDENT_STEP_PX = 24;
+
+declare module "@tiptap/core" {
+  interface Commands<ReturnType> {
+    paragraphIndent: {
+      increaseIndent: () => ReturnType;
+      decreaseIndent: () => ReturnType;
+    };
+  }
+}
+
+const ParagraphIndent = Extension.create({
+  name: "paragraphIndent",
+  addGlobalAttributes() {
+    return [
+      {
+        types: ["paragraph", "heading"],
+        attributes: {
+          indent: {
+            default: 0,
+            parseHTML: (element: HTMLElement) => {
+              const raw = element.style.marginLeft;
+              if (!raw) return 0;
+              const match = /([\d.]+)\s*px/i.exec(raw);
+              if (!match) return 0;
+              return Math.min(
+                MAX_INDENT,
+                Math.max(0, Math.round(Number(match[1]) / INDENT_STEP_PX)),
+              );
+            },
+            renderHTML: (attributes: { indent?: number }) => {
+              const level = Number(attributes.indent) || 0;
+              if (level <= 0) return {};
+              return { style: `margin-left: ${level * INDENT_STEP_PX}px` };
+            },
+          },
+        },
+      },
+    ];
+  },
+  addCommands() {
+    const updateIndent =
+      (delta: 1 | -1) =>
+      ({
+        editor,
+        state,
+        dispatch,
+      }: {
+        editor: {
+          can: () => {
+            sinkListItem: (name: string) => boolean;
+            liftListItem: (name: string) => boolean;
+          };
+          commands: {
+            sinkListItem: (name: string) => boolean;
+            liftListItem: (name: string) => boolean;
+          };
+        };
+        state: import("@tiptap/pm/state").EditorState;
+        dispatch?: (tr: import("@tiptap/pm/state").Transaction) => void;
+      }) => {
+        if (delta > 0 && editor.can().sinkListItem("listItem")) {
+          return editor.commands.sinkListItem("listItem");
+        }
+        if (delta < 0 && editor.can().liftListItem("listItem")) {
+          return editor.commands.liftListItem("listItem");
+        }
+        const { from, to } = state.selection;
+        let changed = false;
+        const tr = state.tr;
+        state.doc.nodesBetween(from, to, (node, pos) => {
+          if (node.type.name !== "paragraph" && node.type.name !== "heading") {
+            return;
+          }
+          const current = Number(node.attrs.indent) || 0;
+          const next = Math.min(MAX_INDENT, Math.max(0, current + delta));
+          if (next === current) return;
+          tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: next });
+          changed = true;
+        });
+        if (changed && dispatch) dispatch(tr);
+        return changed;
+      };
+    return {
+      increaseIndent: () => (props) => updateIndent(1)(props),
+      decreaseIndent: () => (props) => updateIndent(-1)(props),
+    };
+  },
+});
+
 export function richExtensions() {
   return [
     StarterKit.configure({
@@ -115,6 +206,7 @@ export function richExtensions() {
     Subscript.extend({ excludes: "superscript" }),
     Superscript.extend({ excludes: "subscript" }),
     TextAlign.configure({ types: ["heading", "paragraph"] }),
+    ParagraphIndent,
     TaskList,
     TaskItem.configure({
       nested: true,

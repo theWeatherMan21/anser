@@ -240,11 +240,7 @@ export function RichEditor({
           (key === "]" || code === "BracketRight")
         ) {
           event.preventDefault();
-          if (current.can().sinkListItem("listItem")) {
-            current.chain().focus().sinkListItem("listItem").run();
-          } else {
-            current.chain().focus().setBlockquote().run();
-          }
+          current.chain().focus().increaseIndent().run();
           return true;
         }
         if (
@@ -253,11 +249,7 @@ export function RichEditor({
           (key === "[" || code === "BracketLeft")
         ) {
           event.preventDefault();
-          if (current.can().liftListItem("listItem")) {
-            current.chain().focus().liftListItem("listItem").run();
-          } else {
-            current.chain().focus().unsetBlockquote().run();
-          }
+          current.chain().focus().decreaseIndent().run();
           return true;
         }
         return false;
