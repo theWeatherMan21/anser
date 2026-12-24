@@ -37,6 +37,14 @@ pub struct Coverage {
     pub known: u64,
     pub unknown: u64,
 }
+pub(crate) struct PageRows {
+    pub messages: Vec<Mail>,
+    pub matched: u64,
+    pub next_cursor: Option<String>,
+    pub revision: i64,
+    pub reset: bool,
+    pub body_coverage: Coverage,
+}
 #[derive(Debug, Serialize)]
 pub struct Neighbor {
     pub mail: Option<Mail>,
@@ -382,7 +390,7 @@ fn filtered_where_ex(indexed: bool, readable_all: bool) -> String {
 fn filtered_where_alias(indexed: bool, readable_all: bool, doc: &str, listing: &str) -> String {
     // The projection carries scalar filters; only Sent's role/source fallback
     // still needs the small body-free JSON record.
-    let mut where_sql = search::listing_predicate(indexed);
+    let mut where_sql = search::listing_predicate(indexed, false);
     for (json, column) in [
         ("localFolder", "local_folder"),
         ("isRead", "is_read"),
@@ -444,11 +452,15 @@ fn units(request: &PageRequest, materialized: bool) -> String {
 }
 fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> String {
     let indexed = search::phrase(&request.query.search).is_some();
-    let source = filtered(indexed, readable_all);
-    let where_sql = filtered_where_ex(indexed, readable_all);
+    let draft_guard = if request.query.exclude_drafts {
+        format!(" AND NOT ({})", search::draft_mail_predicate("listing"))
+    } else {
+        String::new()
+    };
+    let where_sql = format!("{}{}", filtered_where_ex(indexed, readable_all), draft_guard);
     let materialized = if materialized { "MATERIALIZED " } else { "" };
     if request.query.list_mode == ListMode::Messages {
-        return format!("WITH units AS {materialized}(SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {source})");
+        return format!("WITH units AS {materialized}(SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id WHERE {where_sql})");
     }
     // 全量分组后按游标分页；固定候选上限会截断历史与总数。
     format!("WITH eligible AS MATERIALIZED (SELECT listing.id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id JOIN conversation_members cm ON cm.mail_id=listing.id WHERE {}),
@@ -1646,6 +1658,25 @@ impl Store {
             },
         })
     }
+    pub(crate) fn read_mail_page<T>(
+        &self,
+        request: &PageRequest,
+        mut finish: impl FnMut(&Connection, PageRows) -> Result<T>,
+    ) -> Result<T> {
+        let page = self.mail_page(request)?;
+        let db = self.db()?;
+        finish(
+            &db,
+            PageRows {
+                messages: page.snapshot.messages,
+                matched: page.snapshot.matched,
+                next_cursor: page.next_cursor,
+                revision: page.revision,
+                reset: page.reset,
+                body_coverage: page.body_coverage,
+            },
+        )
+    }
     pub fn mail_page(&self, request: &PageRequest) -> Result<Page> {
         let started = std::time::Instant::now();
         let page = self.mail_page_inner(request);
@@ -1705,7 +1736,10 @@ impl Store {
             }
             let cte = units_ex(request, true, readable_all);
             let size = request.query.limit.clamp(1, 200) as usize;
-            if !searching && request.query.list_mode == ListMode::Conversations {
+            if !searching
+                && !request.query.exclude_drafts
+                && request.query.list_mode == ListMode::Conversations
+            {
                 return self.mail_page_conversations_fast(
                     &tx,
                     request,

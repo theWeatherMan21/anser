@@ -112,6 +112,12 @@ import {
   MailReaderSkeleton,
 } from "./components/mail-skeleton";
 import { ScrollArea } from "./components/ui/scroll-area";
+import { ReaderWelcome } from "./components/reader-welcome";
+import {
+  MailActivityOverview,
+  type ActivityScope,
+} from "./components/mail-activity";
+import { activityDayBounds } from "./lib/mail-activity";
 import {
   useCallback,
   useEffect,
@@ -344,6 +350,28 @@ export default function App({
   initialDraft?: Compose | null;
 } = {}) {
   const language = useLanguage();
+  const [overviewPage, setOverviewPage] = useState<"welcome" | "activity">(
+    "welcome",
+  );
+  const overviewLogo = useRef<HTMLButtonElement>(null);
+  const focusOverviewLogo = useRef(false);
+  useLayoutEffect(() => {
+    if (focusOverviewLogo.current) {
+      focusOverviewLogo.current = false;
+      overviewLogo.current?.focus({ preventScroll: true });
+    }
+  }, [overviewPage]);
+  function toggleOverviewPage() {
+    focusOverviewLogo.current = true;
+    setOverviewPage((current) =>
+      current === "welcome" ? "activity" : "welcome",
+    );
+  }
+  const [activityScope, setActivityScope] = useState<ActivityScope>({
+    year: null,
+    accountId: "",
+    direction: "all",
+  });
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const [removingAccount, setRemovingAccount] = useState<Account | null>(null);
   const sidebarScrollFade = useScrollFade("vertical");
@@ -384,8 +412,6 @@ export default function App({
       height: number;
     } | null>(null),
     [accountDragOrder, setAccountDragOrder] = useState<string[] | null>(null),
-    [welcomeHour, setWelcomeHour] = useState(() => new Date().getHours()),
-    [welcomeRipple, setWelcomeRipple] = useState(0),
     [page, setPage] = useState<string>(initialPage),
     [settingsSection, setSettingsSection] = useState<string>(
       initialSettingsSection,
@@ -1742,6 +1768,20 @@ export default function App({
       listMode: query.listMode,
     });
   }
+  function openActivityDay(day: string) {
+    const accountId = data.accounts.some(
+      (account) => account.id === activityScope.accountId,
+    )
+      ? activityScope.accountId
+      : "";
+    navigate(activityScope.direction === "sent" ? "sent" : "all", accountId);
+    setQuery((current) => ({
+      ...current,
+      ...activityDayBounds(day),
+      excludeSent: activityScope.direction === "received",
+      excludeDrafts: true,
+    }));
+  }
   async function mutate(
     ids: string[],
     action: string,
@@ -2805,53 +2845,6 @@ export default function App({
       accountDragSession.current = null;
     };
   }, []);
-  useEffect(() => {
-    const updateHour = () => {
-      const next = new Date().getHours();
-      setWelcomeHour((current) => (current === next ? current : next));
-    };
-    const timer = window.setInterval(updateHour, 60_000);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") updateHour();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, []);
-  function welcomeGreeting(hour: number) {
-    if (hour >= 5 && hour < 11) return t("app.goodMorning");
-    if (hour >= 11 && hour < 14) return t("app.goodMidday");
-    if (hour >= 14 && hour < 18) return t("app.goodAfternoon");
-    if (hour >= 18 && hour < 23) return t("app.goodEvening");
-    return t("app.quietNight");
-  }
-  function handleWelcomePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.pointerType === "touch") return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const nx = Math.max(
-      -1,
-      Math.min(1, ((event.clientX - rect.left) / rect.width - 0.5) * 2),
-    );
-    const ny = Math.max(
-      -1,
-      Math.min(1, ((event.clientY - rect.top) / rect.height - 0.5) * 2),
-    );
-    event.currentTarget.style.setProperty("--wx", nx.toFixed(3));
-    event.currentTarget.style.setProperty("--wy", ny.toFixed(3));
-  }
-  function resetWelcomePointer(event: ReactPointerEvent<HTMLDivElement>) {
-    event.currentTarget.style.setProperty("--wx", "0");
-    event.currentTarget.style.setProperty("--wy", "0");
-  }
-  function handleWelcomeEmblemClick() {
-    setWelcomeRipple((count) => count + 1);
-    if (data.accounts.length && !demo && !syncing) {
-      void sync();
-    }
-  }
   useLayoutEffect(() => {
     const before = flipBeforeRef.current;
     const container = accountDragSession.current?.container;
@@ -6049,150 +6042,35 @@ export default function App({
                       </>
                     )}
                   </div>
+                ) : overviewPage === "activity" && data.accounts.length ? (
+                  <MailActivityOverview
+                    key={String(demo)}
+                    accounts={data.accounts}
+                    scope={activityScope}
+                    onScopeChange={setActivityScope}
+                    revision={data.revision}
+                    demo={demo}
+                    selectedDay={
+                      query.dateFrom ? query.dateFrom.slice(0, 10) : ""
+                    }
+                    onOpenDay={openActivityDay}
+                    logoRef={overviewLogo}
+                    onBack={toggleOverviewPage}
+                  />
                 ) : (
-                  <div
-                    className="reader-welcome"
-                    onPointerMove={handleWelcomePointerMove}
-                    onPointerLeave={resetWelcomePointer}
-                  >
-                    <div
-                      className="welcome-art"
-                      data-syncing={syncing || syncEmail ? "true" : undefined}
-                    >
-                      <span className="welcome-aura" aria-hidden="true" />
-                      {welcomeRipple > 0 && (
-                        <span
-                          key={welcomeRipple}
-                          className="welcome-ripples"
-                          aria-hidden="true"
-                        >
-                          <span className="welcome-ripple one" />
-                          <span className="welcome-ripple two" />
-                        </span>
-                      )}
-                      <span className="welcome-parallax-core">
-                        <span className="welcome-logo-float">
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                className="welcome-logo-trigger"
-                                aria-label={
-                                  syncing || syncEmail
-                                    ? t("mail.sync.checkingMail")
-                                    : data.accounts.length && !demo
-                                      ? t("reader.clickNewMail")
-                                      : t("app.name")
-                                }
-                                onClick={handleWelcomeEmblemClick}
-                              >
-                                <img
-                                  src={`${import.meta.env.BASE_URL}app-icon.png`}
-                                  alt={t("app.name")}
-                                  draggable={false}
-                                />
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" sideOffset={8}>
-                              {syncing || syncEmail
-                                ? syncEmail
-                                  ? t("mail.sync.checkingAccount", {
-                                      value0: syncEmail,
-                                    })
-                                  : t("mail.sync.checkingMail")
-                                : data.accounts.length && !demo
-                                  ? t("reader.clickNewMail")
-                                  : t("app.name")}
-                            </TooltipContent>
-                          </Tooltip>
-                        </span>
-                      </span>
-                      <span
-                        className="welcome-parallax-inner"
-                        aria-hidden="true"
-                      >
-                        <span className="orbit-wrap one">
-                          <span className="orbit one">
-                            <span className="art-dot dot-one" />
-                          </span>
-                        </span>
-                      </span>
-                      <span
-                        className="welcome-parallax-outer"
-                        aria-hidden="true"
-                      >
-                        <span className="orbit-wrap two">
-                          <span className="orbit two">
-                            <span className="art-dot dot-two" />
-                          </span>
-                        </span>
-                      </span>
-                    </div>
-                    {syncing || syncEmail ? (
-                      <span className="eyebrow eyebrow-syncing">
-                        <span className="welcome-sync-dot" aria-hidden="true" />
-                        {syncEmail
-                          ? t("mail.sync.checkingAccount", {
-                              value0: syncEmail,
-                            })
-                          : t("mail.sync.checkingMail")}
-                      </span>
-                    ) : (
-                      <span className="eyebrow">
-                        A CALMER PLACE FOR YOUR MAIL
-                      </span>
-                    )}
-                    <h1>
-                      {data.accounts.length
-                        ? welcomeGreeting(welcomeHour)
-                        : t("reader.mailThoughtfullyOrganized")}
-                    </h1>
-                    <p className="tabular-nums">
-                      {data.accounts.length
-                        ? syncing || syncEmail
-                          ? t("mail.folder.checkingMailboxesNewMessages")
-                          : data.stats.unread === 1
-                            ? t("mail.list.unreadMessageWaitingSelect")
-                            : data.stats.unread > 1
-                              ? t("mail.list.unreadMessagesWaitingSelect", {
-                                  value0: data.stats.unread,
-                                })
-                              : t("reader.caughtMakeRoomWhat")
-                        : t("mail.folder.bringMailboxesTogetherGive")}
-                    </p>
-                    {!data.accounts.length && (
-                      <div className="welcome-actions">
-                        <Button onClick={() => setAccountDialog(true)}>
-                          <Plus size={16} />
-                          {t("mail.folder.connectMyMailbox")}
-                        </Button>
-                        <Button variant="ghost" onClick={demoMode}>
-                          {t("reader.first")}
-                          <ArrowRight size={15} />
-                        </Button>
-                      </div>
-                    )}
-                    <div className="welcome-features">
-                      <span>
-                        <Inbox size={17} />
-                        {t("reader.multipleAccounts")}
-                      </span>
-                      <span>
-                        <SlidersHorizontal size={17} />
-                        {t("reader.automaticFiling")}
-                      </span>
-                      <span>
-                        <ShieldCheck size={17} />
-                        {t("app.saveLocally")}
-                      </span>
-                    </div>
-                    {!native && (
-                      <small className="browser-note">
-                        {t("reader.browserPreviewDesktopApp")}
-                      </small>
-                    )}
-                  </div>
+                  <ReaderWelcome
+                    hasAccounts={data.accounts.length > 0}
+                    unread={data.stats.unread}
+                    syncing={syncing}
+                    syncEmail={syncEmail}
+                    showBrowserNote={!native}
+                    onOpenActivity={
+                      data.accounts.length ? toggleOverviewPage : undefined
+                    }
+                    logoRef={overviewLogo}
+                    onAddAccount={() => setAccountDialog(true)}
+                    onOpenDemo={demoMode}
+                  />
                 )}
               </section>
             </MailLayout>

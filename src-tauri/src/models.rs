@@ -235,7 +235,7 @@ pub struct RuleAction {
     #[serde(default)]
     pub source_folder: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Query {
     pub view: String,
@@ -257,6 +257,8 @@ pub struct Query {
     pub attachments_only: bool,
     #[serde(default)]
     pub exclude_sent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_drafts: bool,
     #[serde(default)]
     pub search_field: String,
     #[serde(default)]
@@ -353,7 +355,7 @@ pub struct QuotedMail {
     pub body: String,
     pub html: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compose {
     #[serde(default)]

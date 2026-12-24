@@ -22,12 +22,14 @@ mod idle;
 mod imap_trace;
 mod interface_language;
 mod local_folders;
+mod mail_activity;
 mod mail_formats;
 mod mail_images;
 mod mail_print;
 mod mail_styles;
 mod mail_tags;
 mod mailto_entry;
+mod mcp;
 mod models;
 mod msg_format;
 mod network;
@@ -59,6 +61,7 @@ mod sync_control;
 mod sync_failures;
 mod translation;
 mod work_items;
+pub use mcp::run as run_mcp;
 use models::*;
 use std::{
     path::Path,
@@ -2636,6 +2639,25 @@ fn main_window_ready(window: tauri::WebviewWindow) {
     let _ = window;
 }
 #[tauri::command]
+async fn mail_activity(
+    state: tauri::State<'_, AppState>,
+    year: i32,
+    account_id: String,
+) -> Result<mail_activity::Activity> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.mail_activity(year, &account_id))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+fn mcp_executable_path() -> Result<String> {
+    let executable = std::env::current_exe().map_err(err)?;
+    executable
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "MCP executable path is not UTF-8".into())
+}
+#[tauri::command]
 fn open_mail_ai_settings(app: tauri::AppHandle) -> Result<()> {
     show_main_window(&app);
     app.emit_to("main", "anser-open-ai-settings", ())
@@ -3641,6 +3663,8 @@ pub fn run() {
             work_items::save_work_item,
             work_items::delete_work_item,
             open_mail_ai_settings,
+            mail_activity,
+            mcp_executable_path,
             main_window_ready,
             open_mail_reminder,
             translation::clear_translation_cache,

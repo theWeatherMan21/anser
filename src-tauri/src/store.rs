@@ -1,5 +1,5 @@
 use crate::{archive, models::*, rules};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
     collections::HashSet,
     fs,
@@ -135,6 +135,7 @@ pub struct BatchDetailItem {
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
+    db_flags: OpenFlags,
     db_pool: Arc<Mutex<Vec<Connection>>>,
     pub(crate) wake: Arc<WakeHub>,
     detail_cache: Arc<Mutex<Vec<(String, String, bool, CachedDetailPayload)>>>,
@@ -429,10 +430,36 @@ impl Store {
         })
     }
 
+    /// Open an already initialized desktop profile without running startup
+    /// migrations or recovering tasks that could belong to an active app.
+    pub(crate) fn existing(root: PathBuf, writable: bool) -> Self {
+        let mut flags = OpenFlags::default();
+        flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
+        if !writable {
+            flags.remove(OpenFlags::SQLITE_OPEN_READ_WRITE);
+            flags.insert(OpenFlags::SQLITE_OPEN_READ_ONLY);
+        }
+        Self {
+            root,
+            db_flags: flags,
+            db_pool: Arc::new(Mutex::new(Vec::new())),
+            wake: Arc::new(WakeHub::default()),
+            detail_cache: Arc::new(Mutex::new(Vec::new())),
+            archive_gate: Arc::new(RwLock::new(())),
+            conversation_cache: Arc::new(Mutex::new(None)),
+            counters_cache: Arc::new(Mutex::new(None)),
+            coverage_cache: Arc::new(Mutex::new(None)),
+            conv_total_cache: Arc::new(Mutex::new(Vec::new())),
+            conv_total_inflight: Arc::new(Mutex::new(None)),
+            folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
+            healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+        }
+    }
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(err)?;
         let s = Self {
             root,
+            db_flags: OpenFlags::default(),
             db_pool: Arc::new(Mutex::new(Vec::new())),
             wake: Arc::new(WakeHub::default()),
             detail_cache: Arc::new(Mutex::new(Vec::new())),
@@ -732,21 +759,25 @@ impl Store {
     // ingests a batch; 10s was short enough that translation, read-cache and
     // status writes failed with "database is locked" (observed 2026-12-01).
     fn open_db_connection(&self) -> Result<Connection> {
-        let c = Connection::open(self.root.join("mail.sqlite3")).map_err(err)?;
+        let c = Connection::open_with_flags(self.root.join("mail.sqlite3"), self.db_flags)
+            .map_err(err)?;
         c.busy_timeout(std::time::Duration::from_secs(60))
             .map_err(err)?;
-        // 所有连接一律关掉自动 checkpoint，平时只顺序追加 WAL，由 sync 侧按体积主动
-        // PASSIVE checkpoint，收完再 TRUNCATE。
-        let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
+        let writable = self.db_flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
+        if writable {
+            // 所有连接一律关掉自动 checkpoint，平时只顺序追加 WAL，由 sync 侧按体积主动
+            // PASSIVE checkpoint，收完再 TRUNCATE。
+            let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
+            let _ = c.execute_batch("PRAGMA optimize;");
+            c.pragma_update(None, "synchronous", "NORMAL")
+                .map_err(err)?;
+        }
         // 临时表放内存，避免大分页/排序落盘等 IO。
         let _ = c.pragma_update(None, "temp_store", 2);
         // 复用连接池后页缓存真正跨查询命中：每条复用连接保留 64 MB 热页缓存 +
         // 2 GB mmap（上限 6 连接约 384 MB，长时间使用内存可控且不抖动 TLB）。
         let _ = c.pragma_update(None, "cache_size", -65536_i64);
         let _ = c.pragma_update(None, "mmap_size", 2147483648_i64);
-        let _ = c.execute_batch("PRAGMA optimize;");
-        c.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(err)?;
         Ok(c)
     }
     pub(crate) fn close_idle_connections(&self) {
@@ -2133,7 +2164,7 @@ impl Store {
         // 整个文件夹。membership 走 sources(mail_id,active,folder) 索引。
         let slow_folder = "EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))";
         let fast_folder = "EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)) AND NOT EXISTS(SELECT 1 FROM folder_health h WHERE h.account_id=s.account_id AND h.folder=s.folder))";
-        let raw = crate::search::listing_predicate(phrase.is_some());
+        let raw = crate::search::listing_predicate(phrase.is_some(), q.exclude_drafts);
         let where_sql = if raw.contains(slow_folder) {
             raw.replace(slow_folder, fast_folder)
         } else {

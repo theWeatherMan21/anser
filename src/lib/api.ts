@@ -24,6 +24,7 @@ import type {
   Preferences,
 } from "./types";
 import { makeDemo, makeProbeDemo } from "./demo";
+import { demoMailActivity, type MailActivity } from "./mail-activity";
 import { parseAddresses } from "./addresses";
 import type { Address, Contact, OutboxRecord } from "./types";
 export const publicPreview = import.meta.env.MODE === "preview";
@@ -159,6 +160,7 @@ export async function snapshot(query: Query): Promise<Snapshot> {
         (query.view !== "unread" || !m.isRead) &&
         (query.view !== "starred" || m.starred) &&
         (query.view !== "sent" || m.sourceFolder === "Sent") &&
+        (!query.excludeDrafts || m.sourceFolder !== "Drafts") &&
         (!query.excludeSent ||
           query.view === "sent" ||
           !!query.remoteFolder ||
@@ -221,6 +223,14 @@ export async function mailPage(query: Query, cursor = ""): Promise<MailPage> {
     reset: false,
     bodyCoverage: { known: 0, unknown: 0 },
   };
+}
+export async function mailActivity(
+  year: number,
+  accountId: string,
+): Promise<MailActivity> {
+  if (demo) return demoMailActivity(demo.messages, year, accountId);
+  if (native) return invoke("mail_activity", { year, accountId });
+  return { firstYear: null, days: {}, topReceived: [], topSent: [] };
 }
 export async function mailNeighbor(
   query: Query,

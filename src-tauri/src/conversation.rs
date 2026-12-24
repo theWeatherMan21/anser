@@ -286,7 +286,7 @@ impl Store {
         ids.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
     }
 
-    fn change_mail_in(
+    pub(crate) fn change_mail_in(
         db: &rusqlite::Transaction<'_>,
         id: &str,
         action: &str,
