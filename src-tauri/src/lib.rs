@@ -56,7 +56,6 @@ mod store;
 mod sync_control;
 mod sync_failures;
 mod translation;
-mod update_history;
 mod work_items;
 use models::*;
 use std::{
@@ -140,26 +139,6 @@ fn probe_write(_line: &str) -> Result<()> {
     Ok(())
 }
 
-#[tauri::command]
-async fn restart_for_update(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<()> {
-    let gate = state.gate.clone();
-    let send_gate = state.send_gate.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Wait for an active SMTP operation to persist its result before restarting.
-        let _sync = gate.lock().map_err(err)?;
-        let _sending = send_gate.lock().map_err(err)?;
-        use tauri_plugin_window_state::AppHandleExt;
-        app.save_window_state(window_state_flags()).map_err(err)?;
-        app.restart();
-        #[allow(unreachable_code)]
-        Ok(())
-    })
-    .await
-    .map_err(err)?
-}
 #[tauri::command]
 async fn preview_apple_mail_signatures(
 ) -> Result<Vec<apple_mail_import::AppleMailSignaturePreview>> {
@@ -3136,7 +3115,6 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(window_state_flags())
@@ -3512,8 +3490,6 @@ pub fn run() {
             ui_probe_write,
             sync_progress,
             mail_print::print_mail,
-            restart_for_update,
-            update_history::update_release_history,
             take_eml_paths,
             take_notification_mail,
             take_mailto_links,

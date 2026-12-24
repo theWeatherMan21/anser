@@ -50,14 +50,9 @@ import {
 import { MailFilters } from "./components/mail-filters";
 import { ArchiveLocation } from "./components/archive-location";
 import { MailSignatures } from "./components/mail-signatures";
+import { version as appVersion } from "../package.json";
 import { useConfirmation } from "./hooks/use-confirmation";
 import { useNotificationMail } from "./hooks/use-notification-mail";
-import {
-  useAppUpdate,
-  UpdateIndicator,
-  UpdateSettings,
-  UpdateDialog,
-} from "./components/app-updates";
 import {
   Tooltip,
   TooltipTrigger,
@@ -198,6 +193,7 @@ import {
 } from "./components/ui/sidebar";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -348,7 +344,6 @@ export default function App({
   initialDraft?: Compose | null;
 } = {}) {
   const language = useLanguage();
-  const updates = useAppUpdate();
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const [removingAccount, setRemovingAccount] = useState<Account | null>(null);
   const sidebarScrollFade = useScrollFade("vertical");
@@ -3414,7 +3409,6 @@ export default function App({
       />
       <div className="top-actions app-actions">
         <EmlViewer />
-        <UpdateIndicator updates={updates} />
         {publicPreview && (
           <Badge variant="secondary">
             {t("reader.webPreviewFictionalData")}
@@ -4743,16 +4737,24 @@ export default function App({
                     <div className="settings-section-heading">
                       <h2>{t("app.aboutAnser")}</h2>
                     </div>
-                    <UpdateSettings updates={updates}>
-                      <div className="flex flex-col gap-1">
-                        <div className="text-sm font-medium text-foreground">
+                    <Card>
+                      <CardHeader>
+                        <CardTitle>{t("app.name")}</CardTitle>
+                        <CardDescription>
                           {t("mail.sync.backgroundSyncScope")}
-                        </div>
+                        </CardDescription>
+                        <CardAction>
+                          <Badge variant="secondary" className="tabular-nums">
+                            v{appVersion}
+                          </Badge>
+                        </CardAction>
+                      </CardHeader>
+                      <CardContent>
                         <p className="text-sm text-muted-foreground">
                           {t("account.checksContinueClosingWindow")}
                         </p>
-                      </div>
-                    </UpdateSettings>
+                      </CardContent>
+                    </Card>
                     <DiagnosticLogsCard />
                     {import.meta.env.DEV && (
                       <Button
@@ -6557,7 +6559,6 @@ export default function App({
           void refresh();
         }}
       />
-      <UpdateDialog updates={updates} blocked={!!draft} />
       {accountDrag &&
         typeof document !== "undefined" &&
         (() => {

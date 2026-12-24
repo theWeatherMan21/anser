@@ -3,7 +3,16 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
-## 2026-12-24 · Batch 13.1（侧栏 1:1 对齐 macOS Apple Mail）
+## 2026-12-24 · Batch 13.2（移除上游雁信更新组件 & 上游版本评估）
+
+- **彻底移除上游雁信自动更新组件与插件**：
+  - 前端删除 `app-updates.tsx`、`app-updates.test.tsx`、`release-history.ts` 与 `package.json` 中的 `@tauri-apps/plugin-updater`（保留 `release-notes.ts` 供工作台 Markdown 渲染复用）。
+  - 后端删除 `update_history.rs`、`restart_for_update`、`tauri_plugin_updater` 依赖与注册、`tauri.conf.json` 中的 `plugins.updater` 公钥与 GitHub endpoints，以及 `capabilities/main.json` 中的 3 项 `updater:allow-*` 权限。
+  - 「设置 → 关于」简化为仅展示 `Weather Observatory`、当前版本号 `v0.1.55`、后台同步说明与本地诊断日志卡片，彻底杜绝上游 `v0.1.63` 更新弹窗与误覆盖风险。
+- **上游 `ansermail/anser`（`v0.1.56`–`v0.1.63`）功能盘点**：已将可移植项按优先级整理至 [ToDo.md](ToDo.md)。
+- **验证通过**：`check-ui.mjs`、`check-i18n.mjs`、`tsc -b`、`cargo check`、`workbench.test.tsx`（31/31）、`App.test.tsx`（103/103）。
+
+## 2026-12-24 · Batch 13.1（`0faf19c`）
 
 - **修复截图中的两项显示问题**：
   - 修复 `.folder-item > span { flex: 1 }` 将 `.account-dot-inline` 6px 圆点拉伸为长椭圆的问题（并移除账号列表圆点，与 Apple Mail 保持一致；同时为防御性规则加上 `flex: 0 0 6px !important`）。

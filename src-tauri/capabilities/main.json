@@ -13,9 +13,6 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "notification:allow-is-permission-granted",
-    "updater:allow-check",
-    "updater:allow-download",
-    "updater:allow-install",
     "core:resources:allow-close"
   ]
 }

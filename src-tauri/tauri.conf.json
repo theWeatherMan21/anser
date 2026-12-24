@@ -76,13 +76,5 @@
       "../docs/LICENSING.md": "LICENSING.md",
       "../docs/licenses/shadcn-ui-MIT.txt": "licenses/shadcn-ui-MIT.txt"
     }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENERTZERDE4MUIwQ0U2M0QKUldROTVnd2JHTjNtemF3ZTUzWXFTZDRUM1VZdm8vZStZV2l6WXNHYTRMcGxGaUIxZ1RuWUtSWEkK",
-      "endpoints": [
-        "https://github.com/ansermail/anser/releases/latest/download/latest.json"
-      ]
-    }
   }
 }
