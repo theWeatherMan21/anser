@@ -256,6 +256,7 @@ import {
 } from "./lib/mail-shortcuts";
 import { ShortcutsDialog } from "./components/shortcuts-dialog";
 import { MailActionTooltip } from "./components/mail-action-tooltip";
+import { MailUnsubscribe } from "./components/mail-unsubscribe";
 import { ContactsPanel } from "./components/contacts-panel";
 import { OutboxPanel } from "./components/outbox-panel";
 import { ArchiveIntegrity } from "./components/archive-integrity";
@@ -5771,6 +5772,31 @@ export default function App({
                             {t("reader.editNew")}
                           </Button>
                         )}
+                        <MailUnsubscribe
+                          mailId={activeMail.id}
+                          onOpenLink={(url) => {
+                            void openMailLink(url).catch((e) =>
+                              toast.error(String(e)),
+                            );
+                          }}
+                          onComposeUnsubscribe={(mailto) => {
+                            if (clearingDraftsNow.current) return;
+                            const accountId =
+                              data.accounts.find(
+                                (a) =>
+                                  a.id === activeMail.accountId && a.enabled,
+                              )?.id || data.accounts.find((a) => a.enabled)?.id;
+                            if (!accountId) {
+                              setAccountDialog(true);
+                              return;
+                            }
+                            setDraft({
+                              ...newDraft(accountId),
+                              to: mailto,
+                              subject: "Unsubscribe",
+                            });
+                          }}
+                        />
                         <span className="toolbar-divider" />
                         <Button
                           variant="ghost"

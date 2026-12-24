@@ -60,6 +60,7 @@ mod store;
 mod sync_control;
 mod sync_failures;
 mod translation;
+mod unsubscribe;
 mod work_items;
 pub use mcp::run as run_mcp;
 use models::*;
@@ -240,6 +241,53 @@ impl Drop for ActiveDetailReadGuard {
     }
 }
 
+#[tauri::command]
+async fn get_unsubscribe_info(
+    state: tauri::State<'_, AppState>,
+    mail_id: String,
+) -> Result<unsubscribe::UnsubscribeInfo> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mail = store.mail(&mail_id)?;
+        let raw = archive::read_raw(&store.root, &mail.hash)?;
+        Ok(unsubscribe::parse(&raw))
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+async fn unsubscribe_mail(
+    state: tauri::State<'_, AppState>,
+    mail_id: String,
+) -> Result<unsubscribe::UnsubscribeOutcome> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mail = store.mail(&mail_id)?;
+        let raw = archive::read_raw(&store.root, &mail.hash)?;
+        let info = unsubscribe::parse(&raw);
+        let (proxy, proxy_password) = proxy::current()?;
+        let client = network::unsubscribe_http_client(proxy.as_ref(), &proxy_password)?;
+        let transport = network::unsubscribe_http_transport(client);
+        let outcome = network::unsubscribe_with(&transport, &info);
+        // 退订 URL 可能携带令牌：日志只记主机名与状态，绝不落完整链接。
+        let host = unsubscribe::host(info.https_url.as_deref().unwrap_or(""));
+        match &outcome {
+            Ok(value) => store.log_diagnostic(
+                "INFO",
+                "unsubscribe",
+                &format!("host={host} status={}", value.status),
+            ),
+            Err(error) => store.log_diagnostic(
+                "ERROR",
+                "unsubscribe",
+                &format!("host={host} error={error}"),
+            ),
+        }
+        outcome
+    })
+    .await
+    .map_err(err)?
+}
 #[tauri::command]
 async fn mail_detail(state: tauri::State<'_, AppState>, id: String) -> Result<Detail> {
     let store = state.store.clone();
@@ -3628,6 +3676,8 @@ pub fn run() {
             cancel_sync,
             resume_sync,
             mail_detail,
+            get_unsubscribe_info,
+            unsubscribe_mail,
             mail_details_batch,
             prefetch_mail_details,
             mail_metadata,

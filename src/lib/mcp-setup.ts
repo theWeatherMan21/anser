@@ -41,7 +41,7 @@ export type McpSetupOptions = {
 };
 
 export function mcpBinaryPath(platform: McpPlatform, customPath = "") {
-  return customPath.trim() || mcpPaths[platform];
+  return (typeof customPath === "string" ? customPath.trim() : "") || mcpPaths[platform];
 }
 
 export function mcpArgs(

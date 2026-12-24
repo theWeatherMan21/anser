@@ -169,7 +169,7 @@ export function ReaderWelcome({
     let active = true;
     void call<string>("mcp_executable_path")
       .then((value) => {
-        if (active) setExecutablePath(value);
+        if (active && typeof value === "string") setExecutablePath(value);
       })
       .catch(() => {});
     return () => {
