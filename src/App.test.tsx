@@ -84,13 +84,12 @@ it("collapses account, local storage and tag sections from their headings", asyn
   }
 });
 it("opens common account actions from the sidebar context menu", async () => {
-  const row = host.querySelector(".account-navigation")!;
-  const folderToggle = row.querySelector(
-    'button[aria-label^="展开 "]',
-  ) as HTMLButtonElement;
-  expect(folderToggle.getAttribute("aria-expanded")).toBe("false");
+  const trigger =
+    host.querySelector(".flat-account-fallback") ??
+    host.querySelector(".remote-folder-list .folder-item")!;
+  expect(trigger).not.toBeNull();
   await act(async () => {
-    row.dispatchEvent(
+    trigger.dispatchEvent(
       new MouseEvent("contextmenu", {
         bubbles: true,
         cancelable: true,
@@ -100,6 +99,22 @@ it("opens common account actions from the sidebar context menu", async () => {
       }),
     );
   });
+  const subTrigger = [
+    ...document.querySelectorAll<HTMLElement>(
+      '[data-slot="context-menu-sub-trigger"]',
+    ),
+  ].find((item) => item.textContent?.trim() === "账号操作");
+  if (subTrigger) {
+    await act(async () => {
+      subTrigger.dispatchEvent(
+        new MouseEvent("pointermove", { bubbles: true }),
+      );
+      subTrigger.focus();
+      subTrigger.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+  }
   const items = [
     ...document.querySelectorAll<HTMLElement>(
       '[data-slot="context-menu-item"]',
@@ -121,7 +136,6 @@ it("opens common account actions from the sidebar context menu", async () => {
       .find((item) => item.textContent?.trim() === "新建远程文件夹")
       ?.hasAttribute("data-disabled"),
   ).toBe(true);
-  expect(folderToggle.getAttribute("aria-expanded")).toBe("false");
 
   await click(
     items.find((item) => item.textContent?.trim() === "编辑账号配置")!,
@@ -740,16 +754,16 @@ describe("title translation action", () => {
     await click(host.querySelector("button.mail-row-main"));
     const turns = [...host.querySelectorAll(".conversation-turn")];
     expect(turns).toHaveLength(2);
-    const other = turns.find((turn) =>
-      turn.querySelector('.turn-byline button[aria-label="翻译"]'),
-    )!;
-    const selected = turns.find((turn) => turn !== other)!;
+    // In the unified single-toolbar reader, only the actively read turn mounts its
+    // translate button into the title row portal (no duplicate inline buttons on other turns).
+    const activeTurn = turns[turns.length - 1];
+    const other = turns[0];
     await click(
       host.querySelector('.message-title-row button[aria-label="翻译"]'),
     );
-    expect(selected.querySelectorAll("[data-anser-translation]")).toHaveLength(
-      1,
-    );
+    expect(
+      activeTurn.querySelectorAll("[data-anser-translation]"),
+    ).toHaveLength(1);
     expect(other.querySelector("[data-anser-translation]")).toBeNull();
     const requests = calls.mock.calls.filter(
       ([command]) => command === "translate_mail_parts",
@@ -758,16 +772,13 @@ describe("title translation action", () => {
     expect(requests[0][1]?.parts).toEqual([
       {
         id: "p0_t0",
-        text: `Body for ${selected.getAttribute("data-mail-id")}`,
+        text: `Body for ${activeTurn.getAttribute("data-mail-id")}`,
       },
     ]);
-    await click(other.querySelector('.turn-byline button[aria-label="翻译"]'));
-    expect(other.querySelectorAll("[data-anser-translation]")).toHaveLength(1);
     await click(
       host.querySelector('.message-title-row button[aria-label="隐藏译文"]'),
     );
-    expect(selected.querySelector("[data-anser-translation]")).toBeNull();
-    expect(other.querySelectorAll("[data-anser-translation]")).toHaveLength(1);
+    expect(activeTurn.querySelector("[data-anser-translation]")).toBeNull();
   });
 });
 describe("draft list after composing", () => {
@@ -1384,11 +1395,15 @@ describe("message and conversation display modes", () => {
         expect(row.querySelector(".row-subject-text")?.textContent).toContain(
           "长标题",
         );
-        expect(
-          row
-            .querySelector('.row-meta .mini-dot[aria-hidden="true"]')
-            ?.getAttribute("title"),
-        ).toBe("邮箱颜色标识");
+        if (row.classList.contains("unread")) {
+          expect(row.querySelectorAll('[aria-label="未读"]')).toHaveLength(1);
+        } else {
+          expect(
+            row
+              .querySelector('.row-top .mini-dot[aria-hidden="true"]')
+              ?.getAttribute("title"),
+          ).toBe("邮箱颜色标识");
+        }
       }
     }
   });
@@ -2444,9 +2459,9 @@ describe("reading unread mail within its current category", () => {
       host.querySelector(".message-body")?.textContent?.length,
     ).toBeGreaterThan(10);
   });
-  it("reads a standalone mail without chat cards or a quick reply", async () => {
+  it("reads a standalone mail without quick reply or conversation divider", async () => {
     await click(host.querySelector("button.mail-row-main"));
-    expect(host.querySelector(".conversation-turn")).toBeNull();
+    expect(host.querySelectorAll(".conversation-turn").length).toBeLessThanOrEqual(1);
     expect(host.querySelector(".quick-reply")).toBeNull();
     expect(host.querySelector(".conversation-start")).toBeNull();
     expect(
@@ -2454,24 +2469,22 @@ describe("reading unread mail within its current category", () => {
     ).toBeGreaterThan(10);
     expect(host.querySelector(".storage-note")).toBeNull();
   });
-  it("expands server folders and filters mail by the selected server folder", async () => {
-    await click(
-      host.querySelector('button[aria-label="展开 工作邮箱 的服务器文件夹"]'),
-    );
+  it("lists flat server folders and filters mail by the selected server folder", async () => {
     const sent = [...host.querySelectorAll(".remote-folder-list button")].find(
-      (b) => b.querySelector("span")?.textContent === "已发送",
+      (b) => b.textContent?.includes("已发送"),
     )!;
     await click(sent);
     expect(host.querySelector(".list-heading h1")?.textContent).toBe("已发送");
     expect(host.querySelectorAll(".mail-row-main")).toHaveLength(0);
     const inbox = [...host.querySelectorAll(".remote-folder-list button")].find(
-      (b) => b.querySelector("span")?.textContent === "收件箱",
+      (b) => b.textContent?.includes("收件箱"),
     )!;
     await click(inbox);
     expect(host.querySelector(".list-heading h1")?.textContent).toBe("收件箱");
     expect(host.querySelectorAll(".mail-row-main").length).toBeGreaterThan(0);
   });
   it("keeps folder failure feedback compact and restores discovery after retry", async () => {
+    await act(async () => root.unmount());
     const original = api.call;
     let first = true;
     const diagnostic =
@@ -2489,16 +2502,14 @@ describe("reading unread mail within its current category", () => {
         return original<T>(command, args);
       },
     );
-    await click(
-      host.querySelector('button[aria-label="展开 工作邮箱 的服务器文件夹"]'),
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    const retry = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="加载失败，重试"]',
     );
-    expect(host.querySelector(".remote-folder-list")?.textContent).toContain(
-      "加载失败，重试",
-    );
-    expect(
-      host.querySelector(".remote-folder-list")?.textContent,
-    ).not.toContain("连接超时");
-    expect(host.querySelector(".remote-folder-list .folder-item")).toBeNull();
+    expect(retry).not.toBeNull();
+    const failedGroup = retry!.closest(".account-nav-group")!;
+    expect(failedGroup.querySelector(".remote-folder-list")).toBeNull();
     await click(nav("设置与账号"));
     await click(
       host.querySelector(
@@ -2509,27 +2520,17 @@ describe("reading unread mail within its current category", () => {
     expect(host.querySelector(".activity-list")?.textContent).toContain(
       diagnostic,
     );
-    const retry = [...host.querySelectorAll(".remote-folder-list button")].find(
-      (button) => button.textContent === "加载失败，重试",
-    );
-    await click(retry || null);
-    expect(
-      host.querySelector(".remote-folder-list")?.textContent,
-    ).not.toContain("加载失败，重试");
+    await click(retry);
+    expect(host.querySelector('button[aria-label="加载失败，重试"]')).toBeNull();
     expect(
       host.querySelectorAll(".remote-folder-list .folder-item").length,
     ).toBeGreaterThan(0);
   });
-  it("re-expands already loaded folders immediately without redundant server calls", async () => {
-    const toggle = host.querySelector(
-      'button[aria-label="展开 工作邮箱 的服务器文件夹"]',
-    );
-    await click(toggle);
+  it("keeps already loaded flat folders mounted without redundant server calls", async () => {
     const count = host.querySelectorAll(
       ".remote-folder-list .folder-item",
     ).length;
     expect(count).toBeGreaterThan(0);
-    await click(toggle);
     const original = api.call;
     const folderSpy = vi
       .spyOn(api, "call")
@@ -2540,7 +2541,8 @@ describe("reading unread mail within its current category", () => {
           return original<T>(command, args);
         },
       );
-    await click(toggle);
+    await click(nav("设置与账号"));
+    await click(nav("全部邮件"));
     expect(
       host.querySelector('[role="status"][aria-label="正在加载服务器文件夹"]'),
     ).toBeNull();
@@ -2598,33 +2600,38 @@ describe("reading unread mail within its current category", () => {
     root = createRoot(host);
     await act(async () => root.render(<App />));
 
-    const account = host.querySelector(".account-navigation .account-item");
-    await click(account);
-    expect(account?.getAttribute("aria-expanded")).toBe("true");
     expect(commands).toHaveBeenCalledWith("account_folders", { id: accountId });
     expect(
       host.querySelector('[role="status"][aria-label="正在加载服务器文件夹"]'),
     ).toBeNull();
+    const groupSelector = `[data-account-drag-id="${accountId}"] .remote-folder-list .folder-item`;
     expect(
-      [...host.querySelectorAll(".remote-folder-list .folder-item")].map(
-        (item) => item.textContent,
-      ),
-    ).toEqual(["收件箱", "星标邮件"]);
+      [...host.querySelectorAll(groupSelector)].map((item) => item.textContent),
+    ).toEqual([
+      expect.stringContaining("收件箱"),
+      expect.stringContaining("星标邮件"),
+    ]);
 
     await act(async () => finishLoading([cached, fresh]));
     expect(
-      [...host.querySelectorAll(".remote-folder-list .folder-item")].map(
-        (item) => item.textContent,
-      ),
-    ).toEqual(["收件箱", "星标邮件", "已发送"]);
-
-    await click(account);
-    expect(account?.getAttribute("aria-expanded")).toBe("false");
-    expect(
-      host.querySelector(".remote-folder-list")?.hasAttribute("hidden"),
-    ).toBe(true);
+      [...host.querySelectorAll(groupSelector)].map((item) => item.textContent),
+    ).toEqual([
+      expect.stringContaining("收件箱"),
+      expect.stringContaining("星标邮件"),
+      expect.stringContaining("已发送"),
+    ]);
   });
   it("reorders accounts via sidebar pointer drag with live ghost slot and persists via reorder_accounts", async () => {
+    await act(async () => root.unmount());
+    const original = api.call;
+    const callSpy = vi
+      .spyOn(api, "call")
+      .mockImplementation(
+        async <T,>(command: string, args?: Record<string, unknown>) =>
+          command === "account_folders" ? ([] as T) : original<T>(command, args),
+      );
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
     const groups = [
       ...host.querySelectorAll<HTMLElement>(".account-nav-group"),
     ];
@@ -2653,8 +2660,7 @@ describe("reading unread mail within its current category", () => {
       y: 48,
       toJSON: () => {},
     });
-    const callSpy = vi.spyOn(api, "call");
-    const row = groups[0].querySelector<HTMLElement>(".account-navigation")!;
+    const row = groups[0].querySelector<HTMLElement>(".flat-account-fallback")!;
     await act(async () => {
       row.dispatchEvent(
         new PointerEvent("pointerdown", {
@@ -2823,13 +2829,16 @@ describe("reading unread mail within its current category", () => {
       );
     root = createRoot(host);
     await act(async () => root.render(<App />));
-    await click(host.querySelector(".account-navigation .account-item"));
     const folderButton = (label: string) =>
       [...host.querySelectorAll(".remote-folder-list .folder-item")].find(
-        (button) => button.querySelector("span")?.textContent === label,
+        (button) =>
+          [...button.querySelectorAll("span")].some(
+            (span) =>
+              span.textContent === label ||
+              span.textContent?.endsWith(` - ${label}`),
+          ),
       ) ?? null;
     await click(folderButton("其他文件夹"));
-    expect(host.querySelector(".account-navigation.active")).toBeNull();
     expect(folderButton("其他文件夹")?.classList.contains("active")).toBe(true);
     expect(host.querySelector(".list-heading h1")?.textContent).toBe(
       "其他文件夹",
@@ -2915,7 +2924,6 @@ describe("reading unread mail within its current category", () => {
     await click(folderButton("归档"));
     expect(host.querySelectorAll(".mail-row-main")).toHaveLength(1);
     await click(folderButton("星标邮件"));
-    expect(host.querySelector(".account-navigation.active")).toBeNull();
     expect(folderButton("星标邮件")?.classList.contains("active")).toBe(true);
     expect(host.querySelector(".list-heading h1")?.textContent).toBe(
       "星标邮件",
@@ -2952,9 +2960,6 @@ describe("reading unread mail within its current category", () => {
       );
     root = createRoot(host);
     await act(async () => root.render(<App />));
-    await click(
-      host.querySelector('button[aria-label="展开 工作邮箱 的服务器文件夹"]'),
-    );
     await click(
       [...host.querySelectorAll(".remote-folder-list button")].find((button) =>
         button.textContent?.includes("异常目录"),
@@ -3117,10 +3122,16 @@ describe("reading unread mail within its current category", () => {
   it.each(["全部邮件", "本地存档", "项目协作", "星标邮件", "工作邮箱"])(
     "keeps an opened message readable in %s after marking it read",
     async (scope) => {
-      await click(nav(scope));
+      const target =
+        scope === "工作邮箱"
+          ? ([...host.querySelectorAll(".remote-folder-list .folder-item")].find(
+              (b) => b.textContent?.includes("工作邮箱 - 收件箱"),
+            ) ?? nav(scope))
+          : nav(scope);
+      await click(target);
       await click(filter("未读"));
       const row = host.querySelector("button.mail-row-main");
-      const subject = row?.querySelector(".row-subject")?.textContent;
+      const subject = row?.querySelector(".row-subject-text")?.textContent;
       expect(subject).toBeTruthy();
       const before = host.querySelectorAll("button.mail-row-main").length;
       await click(row);
@@ -3150,7 +3161,7 @@ describe("reading unread mail within its current category", () => {
     let lastSubject = "";
     while (host.querySelector("button.mail-row-main")) {
       const row = host.querySelector("button.mail-row-main")!;
-      lastSubject = row.querySelector(".row-subject")!.textContent!;
+      lastSubject = row.querySelector(".row-subject-text")!.textContent!;
       await click(row);
     }
     expect(host.querySelector(".message-heading h1")?.textContent).toBe(

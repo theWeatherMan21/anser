@@ -11003,8 +11003,10 @@ body.site-body #root {
 }
 
 .navigation-layout {
+  --workspace-inset: 0px;
   height: 100%;
   padding: 0;
+  gap: 0;
 }
 
 .navigation-panel > .mail-sidebar,
@@ -11012,9 +11014,95 @@ body.site-body #root {
   top: 0;
   height: 100dvh;
   background: var(--sidebar);
-  border-right: 1px solid var(--border);
+  border-right: 0 !important;
   border-radius: 0;
+  padding: 0 !important;
+}
+
+.workspace-resizable-panel {
+  padding: 0 !important;
+}
+
+.navigation-handle,
+.mail-pane-handle {
+  transform: none !important;
+  width: 1px !important;
+  background: var(--border) !important;
+  opacity: 1 !important;
+}
+
+.navigation-handle > div,
+.mail-pane-handle > div {
+  opacity: 0;
+}
+
+/* Flat sidebar accounts: 账号名 - 邮箱文件夹名 */
+.account-dot-inline {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+}
+
+.remote-folder-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.remote-folder-row > .folder-toggle-space {
+  width: 0;
+  flex: 0 0 0;
+}
+
+.remote-folder-row .folder-item {
+  width: 100%;
+  min-width: 0;
+}
+
+.flat-account-fallback {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.account-nav-flat > .remote-folder-list {
   padding: 0;
+}
+
+.account-nav-flat > .remote-folder-list .folder-item {
+  min-height: 26px;
+  padding: 3px 8px;
+}
+
+/* Settings: Compose Defaults Card */
+.compose-defaults-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.compose-defaults-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 680px) {
+  .compose-defaults-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.compose-defaults-preview {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  overflow-wrap: anywhere;
 }
 
 /* Clear macOS overlay traffic lights cleanly inside sidebar header */
@@ -11166,21 +11254,6 @@ body.site-body #root {
   border: 0;
   border-radius: 0;
   background: var(--background);
-}
-
-.workspace-resizable-panel {
-  padding: 0;
-}
-
-.navigation-handle,
-.mail-pane-handle {
-  width: 1px !important;
-  background: var(--border) !important;
-}
-
-.navigation-handle > div,
-.mail-pane-handle > div {
-  opacity: 0;
 }
 
 /* Unified top-right window actions aligned with 52px Apple Mail toolbar */
@@ -11410,7 +11483,7 @@ body.site-body #root {
 .mail-row-main > .row-preview {
   font-size: 12px;
   line-height: 1.4;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: var(--mail-preview-lines, 4);
   margin-top: 1px;
 }
 
@@ -11425,6 +11498,85 @@ body.site-body #root {
   background: color-mix(in srgb, var(--foreground) 7%, transparent);
   border-color: transparent;
   color: var(--muted);
+}
+
+/* Apple Mail thread fill, pinned indicator & configurable preview lines (placed after base row rules) */
+.mail-row.is-thread {
+  background: #e5f1fc;
+  margin-bottom: 4px;
+  border-radius: 8px;
+}
+
+.dark .mail-row.is-thread {
+  background: rgb(10 132 255 / 14%);
+}
+
+.mail-row.is-thread:hover {
+  background: #d8eafc;
+}
+
+.dark .mail-row.is-thread:hover {
+  background: rgb(10 132 255 / 22%);
+}
+
+.mail-row.is-thread::after,
+.mail-row:has(+ .mail-row.is-thread)::after {
+  opacity: 0;
+}
+
+.mail-row.is-pinned:not(.selected) {
+  background: color-mix(in srgb, #ff9500 7%, var(--background));
+  border-radius: 8px;
+  margin-bottom: 2px;
+}
+
+.mail-row.is-pinned.is-thread:not(.selected) {
+  background: color-mix(in srgb, #ff9500 10%, #e5f1fc);
+}
+
+.mail-row.is-pinned::after {
+  opacity: 0;
+}
+
+.row-pin-icon {
+  color: #ff9500;
+}
+
+.mail-row.selected,
+.dark .mail-row.selected,
+.mail-row.is-thread.selected,
+.dark .mail-row.is-thread.selected,
+.mail-row.is-pinned.selected,
+.dark .mail-row.is-pinned.selected {
+  background: var(--item-selected-background) !important;
+  color: var(--item-selected-foreground) !important;
+}
+
+.mail-row.is-thread .conversation-count {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.mail-row.selected .conversation-count {
+  background: color-mix(in srgb, var(--item-selected-foreground) 22%, transparent);
+  border-color: transparent;
+  color: var(--item-selected-foreground) !important;
+}
+
+.mail-row.selected .row-pin-icon,
+.mail-row.selected .row-attachment-icon {
+  color: var(--item-selected-foreground) !important;
+}
+
+.mail-rows .row-preview,
+.mail-rows .mail-row-main > p {
+  -webkit-line-clamp: var(--mail-preview-lines, 4);
+}
+
+.mail-rows[data-preview-lines="0"] .row-preview,
+.mail-rows[data-preview-lines="0"] .mail-row-main > p {
+  display: none;
 }
 
 /* Reader Unified Apple Mail Toolbar */

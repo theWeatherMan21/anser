@@ -1,5 +1,5 @@
 import { t, useLanguage } from "@/lib/i18n";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   Fragment,
   memo,
@@ -30,6 +30,9 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "./ui/context-menu";
 import {
@@ -61,6 +64,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   onDeleteFolder,
   order = [],
   onReorder,
+  accountPrefix,
+  accountColor,
+  accountMenuItems,
 }: {
   folders: RemoteFolder[];
   selected: string;
@@ -80,6 +86,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   onDeleteFolder?: (folder: RemoteFolder) => void;
   order?: string[];
   onReorder?: (names: string[]) => void;
+  accountPrefix?: string;
+  accountColor?: number;
+  accountMenuItems?: ReactNode;
 }) {
   const language = useLanguage();
 
@@ -191,6 +200,8 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   const hasFlagged = folders.some((folder) =>
     folder.roles?.includes("flagged"),
   );
+  const formatLabel = (text: string) =>
+    accountPrefix ? `${accountPrefix} - ${text}` : text;
   const starred = !hasFlagged && onSelectStarred && (
     <div className="remote-folder-row" key="virtual-starred">
       <span className="folder-toggle-space" />
@@ -200,10 +211,19 @@ export const RemoteFolderList = memo(function RemoteFolderList({
             variant="ghost"
             size="sm"
             className={`nav-item folder-item ${starredSelected ? "active" : ""}`}
+            title={formatLabel(t("common.starredMail"))}
             onClick={onSelectStarred}
           >
+            {accountPrefix !== undefined && accountColor !== undefined && (
+              <span
+                className={`account-dot account-dot-inline color-${accountColor}`}
+                aria-hidden="true"
+              />
+            )}
             <Star data-icon="inline-start" />
-            <span>{t("common.starredMail")}</span>
+            <span className="truncate">
+              {formatLabel(t("common.starredMail"))}
+            </span>
             {starredUnread > 0 && (
               <em
                 aria-label={t("server.folder.unreadMessages", {
@@ -219,6 +239,19 @@ export const RemoteFolderList = memo(function RemoteFolderList({
           <ContextMenuItem onSelect={() => onMarkRead?.("", false, "", true)}>
             {t("common.markRead")}
           </ContextMenuItem>
+          {accountMenuItems && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuSub>
+                <ContextMenuSubTrigger>
+                  {t("account.manageActions")}
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent className="w-56">
+                  {accountMenuItems}
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            </>
+          )}
         </ContextMenuContent>
       </ContextMenu>
     </div>
@@ -257,6 +290,9 @@ export const RemoteFolderList = memo(function RemoteFolderList({
             onMarkRead={onMarkRead}
             onRenameFolder={onRenameFolder}
             onDeleteFolder={onDeleteFolder}
+            accountPrefix={accountPrefix}
+            accountColor={accountColor}
+            accountMenuItems={accountMenuItems}
           />
           {node.folder?.roles?.includes("inbox") && starred}
         </Fragment>
@@ -280,6 +316,9 @@ function FolderBranch({
   onMarkRead,
   onRenameFolder,
   onDeleteFolder,
+  accountPrefix,
+  accountColor,
+  accountMenuItems,
 }: {
   node: FolderNode;
   parentPath: string;
@@ -300,6 +339,9 @@ function FolderBranch({
   ) => void;
   onRenameFolder?: (folder: RemoteFolder) => void;
   onDeleteFolder?: (folder: RemoteFolder) => void;
+  accountPrefix?: string;
+  accountColor?: number;
+  accountMenuItems?: ReactNode;
 }) {
   const containsSelected = (node: FolderNode): boolean =>
     node.path === selected || node.children.some(containsSelected);
@@ -340,7 +382,11 @@ function FolderBranch({
     !node.folder.roles?.length &&
     node.folder.name.toUpperCase() !== "INBOX";
   const hasFolderMenu =
-    showMarkRead || (manageFolder && (onRenameFolder || onDeleteFolder));
+    showMarkRead ||
+    (manageFolder && (onRenameFolder || onDeleteFolder)) ||
+    Boolean(accountMenuItems);
+  const rawLabel = localizedFolderLabel(node.folder, node.label);
+  const displayLabel = accountPrefix ? `${accountPrefix} - ${rawLabel}` : rawLabel;
   const active = flagged
     ? starredSelected
     : node.path === selected && hasChildren === selectedTree;
@@ -381,7 +427,7 @@ function FolderBranch({
             variant="ghost"
             size="sm"
             className={`nav-item folder-item ${active ? "active" : ""}`}
-            title={syncError || node.folder?.displayName || node.label}
+            title={syncError || (accountPrefix ? displayLabel : node.folder?.displayName || node.label)}
             aria-current={active ? "page" : undefined}
             onClick={() => {
               if (flagged && onSelectStarred) {
@@ -395,8 +441,14 @@ function FolderBranch({
             }}
             disabled={!node.folder?.selectable && !hasChildren}
           >
+            {accountPrefix !== undefined && accountColor !== undefined && (
+              <span
+                className={`account-dot account-dot-inline color-${accountColor}`}
+                aria-hidden="true"
+              />
+            )}
             <Icon data-icon="inline-start" />
-            <span>{localizedFolderLabel(node.folder, node.label)}</span>
+            <span className="truncate">{displayLabel}</span>
             {showUnread && !!count && (
               <em
                 aria-label={t("server.folder.unreadMessages", {
@@ -446,6 +498,22 @@ function FolderBranch({
                 {t("account.deleteRemoteFolderShort")}
               </ContextMenuItem>
             )}
+            {accountMenuItems && (
+              <>
+                {(showMarkRead ||
+                  (manageFolder && (onRenameFolder || onDeleteFolder))) && (
+                  <ContextMenuSeparator />
+                )}
+                <ContextMenuSub>
+                  <ContextMenuSubTrigger>
+                    {t("account.manageActions")}
+                  </ContextMenuSubTrigger>
+                  <ContextMenuSubContent className="w-56">
+                    {accountMenuItems}
+                  </ContextMenuSubContent>
+                </ContextMenuSub>
+              </>
+            )}
           </ContextMenuContent>
         )}
       </ContextMenu>
@@ -473,6 +541,9 @@ function FolderBranch({
             onMarkRead={onMarkRead}
             onRenameFolder={onRenameFolder}
             onDeleteFolder={onDeleteFolder}
+            accountPrefix={accountPrefix}
+            accountColor={accountColor}
+            accountMenuItems={accountMenuItems}
           />
         ))}
       </CollapsibleContent>

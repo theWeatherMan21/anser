@@ -840,6 +840,7 @@ pub fn parse(
         date,
         is_read: false,
         starred: false,
+        pinned: false,
         tags: Vec::new(),
         local_read_override: None,
         local_star_override: None,

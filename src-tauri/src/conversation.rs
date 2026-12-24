@@ -238,7 +238,8 @@ impl Store {
     }
 
     pub fn change_mail(&self, id: &str, action: &str, value: &str) -> Result<()> {
-        if matches!(action, "read" | "star" | "trash") && !matches!(value, "true" | "false") {
+        if matches!(action, "read" | "star" | "trash" | "pin") && !matches!(value, "true" | "false")
+        {
             return Err("无效状态值".into());
         }
         let mut db = self.db()?;
@@ -248,7 +249,9 @@ impl Store {
         for related in Self::related_mail_ids(&tx, id)? {
             Self::change_mail_in(&tx, &related, action, value)?;
         }
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        self.maybe_checkpoint_wal_throttled(32);
+        Ok(())
     }
 
     pub(crate) fn related_mail_ids(db: &rusqlite::Connection, id: &str) -> Result<Vec<String>> {
@@ -306,6 +309,23 @@ impl Store {
                     None
                 };
             }
+            "pin" => {
+                mail.pinned = value == "true";
+                if mail.pinned {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    db.execute(
+                        "INSERT OR REPLACE INTO pinned_mails(mail_id, pinned_at) VALUES(?1, ?2)",
+                        rusqlite::params![mail.id, now_ms],
+                    )
+                    .map_err(err)?;
+                } else {
+                    db.execute("DELETE FROM pinned_mails WHERE mail_id=?1", [&mail.id])
+                        .map_err(err)?;
+                }
+            }
             "trash" => mail.trashed = value == "true",
             "folder" if !value.trim().is_empty() => {
                 crate::local_folders::move_mail_in(db, &mail.id, &mail.local_folder, value)?;
@@ -313,7 +333,9 @@ impl Store {
             }
             _ => return Err("无效动作或空文件夹名称".into()),
         }
-        crate::operations::enqueue(db, &mail, action, value == "true")?;
+        if action != "pin" {
+            crate::operations::enqueue(db, &mail, action, value == "true")?;
+        }
         db.execute(
             "UPDATE messages SET data=?2 WHERE id=?1",
             rusqlite::params![mail.id, serde_json::to_string(&mail).map_err(err)?],
@@ -605,10 +627,10 @@ impl Store {
 
     fn clear_live_graph_caches(&self) {
         if let Ok(mut c) = self.folder_candidates_cache.lock() {
-            *c = None;
+            c.clear();
         }
         if let Ok(mut c) = self.conv_total_cache.lock() {
-            *c = None;
+            c.clear();
         }
     }
 }

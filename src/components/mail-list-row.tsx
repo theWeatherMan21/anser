@@ -7,6 +7,8 @@ import {
   HardDriveDownload,
   MailOpen,
   Paperclip,
+  Pin,
+  PinOff,
   Printer,
   Reply,
   ReplyAll,
@@ -69,11 +71,13 @@ export const MailListRow = memo(function MailListRow({
 }: MailListRowProps) {
   const sender = senderName(m.sender);
   const unread = !m.isRead && !nonUnread;
+  const isThread = grouped && (m.conversationCount || 0) > 1;
+  const isPinned = Boolean(m.pinned);
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
-          className={`mail-row ${m.preview ? "" : "no-preview"} ${selected ? "selected" : ""} ${unread ? "unread" : ""}`}
+          className={`mail-row ${m.preview ? "" : "no-preview"} ${selected ? "selected" : ""} ${unread ? "unread" : ""} ${isThread ? "is-thread" : ""} ${isPinned ? "is-pinned" : ""}`}
         >
           <div className="row-check">
             <Checkbox
@@ -92,7 +96,12 @@ export const MailListRow = memo(function MailListRow({
             onClick={() => actionsRef.current.openMail(m)}
           >
             <div className="row-top">
-              {unread ? (
+              {isPinned ? (
+                <Pin
+                  className="row-pin-icon size-3 shrink-0"
+                  aria-label={t("mail.pinned")}
+                />
+              ) : unread ? (
                 <i
                   className="row-unread-dot"
                   aria-label={t("reader.unread")}
@@ -109,13 +118,6 @@ export const MailListRow = memo(function MailListRow({
                 {sender}
               </span>
               <span className="row-spacer" />
-              {m.starred && <Star size={13} className="star-on" />}
-              {m.hasAttachments && (
-                <Paperclip
-                  className="size-3 shrink-0"
-                  aria-label={t("common.attachments")}
-                />
-              )}
               <time dateTime={m.date} title={formatMailTime(m.date)}>
                 {formatListTime(m.date)}
               </time>
@@ -134,7 +136,14 @@ export const MailListRow = memo(function MailListRow({
                   {m.tags.length > 1 && <em>+{m.tags.length - 1}</em>}
                 </span>
               )}
-              {grouped && (m.conversationCount || 0) > 1 && (
+              {m.starred && <Star size={12} className="star-on shrink-0" />}
+              {m.hasAttachments && (
+                <Paperclip
+                  className="row-attachment-icon size-3 shrink-0"
+                  aria-label={t("common.attachments")}
+                />
+              )}
+              {isThread && (
                 <Badge
                   variant="outline"
                   className="conversation-count"
@@ -143,7 +152,7 @@ export const MailListRow = memo(function MailListRow({
                   })}
                 >
                   {m.conversationCount}
-                  <ChevronRight className="size-2.5 opacity-70" aria-hidden="true" />
+                  <ChevronRight className="size-2.5 opacity-80" aria-hidden="true" />
                 </Badge>
               )}
             </div>
@@ -156,6 +165,15 @@ export const MailListRow = memo(function MailListRow({
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
+        <ContextMenuItem
+          onSelect={() =>
+            actionsRef.current.mutate([m.id], "pin", String(!isPinned))
+          }
+        >
+          {isPinned ? <PinOff /> : <Pin />}
+          {isPinned ? t("mail.unpin") : t("mail.pin")}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
         {!nonUnread && (
           <ContextMenuItem
             onSelect={() =>

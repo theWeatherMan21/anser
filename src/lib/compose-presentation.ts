@@ -43,14 +43,25 @@ export function composeTaskStyle(dark: boolean) {
   return `position:absolute;top:0;left:0;color:${palette(dark).rail}`;
 }
 
-function canvasStyles(dark: boolean) {
+export interface ComposeStyleDefaults {
+  fontFamily?: string;
+  fontSize?: number;
+  textColor?: string;
+  lineHeight?: string;
+}
+
+function canvasStyles(dark: boolean, defaults?: ComposeStyleDefaults) {
   const colors = palette(dark);
+  const size =
+    defaults?.fontSize && defaults.fontSize >= 8 && defaults.fontSize <= 72
+      ? `${defaults.fontSize}pt`
+      : "14px";
   return {
-    "font-family": bodyFont,
-    "font-size": "14px",
-    "line-height": "1.75",
+    "font-family": defaults?.fontFamily?.trim() || bodyFont,
+    "font-size": size,
+    "line-height": defaults?.lineHeight?.trim() || "1.75",
     "background-color": colors.paper,
-    color: colors.ink,
+    color: defaults?.textColor?.trim() || colors.ink,
     "overflow-wrap": "anywhere",
     padding: canvasPadding,
   };
@@ -178,8 +189,11 @@ const declarations = (properties: Record<string, string>) =>
     .map(([name, value]) => `${name}:${value}`)
     .join(";");
 
-export function composeCanvasCss(dark: boolean) {
-  return declarations(canvasStyles(dark));
+export function composeCanvasCss(
+  dark: boolean,
+  defaults?: ComposeStyleDefaults,
+) {
+  return declarations(canvasStyles(dark, defaults));
 }
 
 export function composeEditorCss(dark: boolean) {
@@ -201,8 +215,12 @@ export function composeEditorCss(dark: boolean) {
   return rules.join("\n");
 }
 
-export function styleComposeCanvas(element: HTMLElement, dark: boolean) {
-  setDefaults(element.style, canvasStyles(dark));
+export function styleComposeCanvas(
+  element: HTMLElement,
+  dark: boolean,
+  defaults?: ComposeStyleDefaults,
+) {
+  setDefaults(element.style, canvasStyles(dark, defaults));
 }
 
 function setDefaults(

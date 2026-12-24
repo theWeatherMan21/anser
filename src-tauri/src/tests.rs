@@ -1551,6 +1551,33 @@ fn configurable_sync_interval_and_wakeup_are_persistent_and_keep_busy_catchup_pe
 }
 
 #[test]
+fn preferences_compose_defaults_backward_compatible_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().into()).unwrap();
+    let legacy: Preferences = serde_json::from_str(r#"{"syncIntervalMinutes":10}"#).unwrap();
+    assert_eq!(legacy.preview_lines, 4);
+    assert_eq!(legacy.compose_font_family, "");
+    assert_eq!(legacy.compose_font_size, 14);
+    assert_eq!(legacy.compose_text_color, "");
+    assert_eq!(legacy.compose_line_height, "1.65");
+
+    let mut prefs = store.preferences().unwrap();
+    prefs.preview_lines = 2;
+    prefs.compose_font_family = "Georgia, serif".into();
+    prefs.compose_font_size = 16;
+    prefs.compose_text_color = "#1e3a8a".into();
+    prefs.compose_line_height = "1.85".into();
+    store.save_preferences(&prefs).unwrap();
+
+    let reopened = Store::new(dir.path().into()).unwrap().preferences().unwrap();
+    assert_eq!(reopened.preview_lines, 2);
+    assert_eq!(reopened.compose_font_family, "Georgia, serif");
+    assert_eq!(reopened.compose_font_size, 16);
+    assert_eq!(reopened.compose_text_color, "#1e3a8a");
+    assert_eq!(reopened.compose_line_height, "1.85");
+}
+
+#[test]
 fn mail_lists_and_threads_order_instants_across_offsets_before_pagination() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().into()).unwrap();

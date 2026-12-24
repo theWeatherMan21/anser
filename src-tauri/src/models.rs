@@ -164,6 +164,8 @@ pub struct Mail {
     pub is_read: bool,
     pub starred: bool,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_read_override: Option<bool>,
@@ -459,6 +461,16 @@ pub struct Preferences {
     pub reading_cache_limit_mb: u64,
     #[serde(default)]
     pub english_quote_header: bool,
+    #[serde(default = "default_preview_lines")]
+    pub preview_lines: u32,
+    #[serde(default)]
+    pub compose_font_family: String,
+    #[serde(default = "default_compose_font_size")]
+    pub compose_font_size: u32,
+    #[serde(default)]
+    pub compose_text_color: String,
+    #[serde(default = "default_compose_line_height")]
+    pub compose_line_height: String,
     /// 每个账号自定义的文件夹顺序（文件夹 name，服务器 wire 名）。
     #[serde(default)]
     pub folder_order: std::collections::HashMap<String, Vec<String>>,
@@ -476,9 +488,23 @@ impl Default for Preferences {
             reading_cache_days: default_reading_cache_days(),
             reading_cache_limit_mb: default_reading_cache_limit_mb(),
             english_quote_header: false,
+            preview_lines: default_preview_lines(),
+            compose_font_family: String::new(),
+            compose_font_size: default_compose_font_size(),
+            compose_text_color: String::new(),
+            compose_line_height: default_compose_line_height(),
             folder_order: std::collections::HashMap::new(),
         }
     }
+}
+fn default_preview_lines() -> u32 {
+    4
+}
+fn default_compose_font_size() -> u32 {
+    14
+}
+fn default_compose_line_height() -> String {
+    "1.65".into()
 }
 fn default_reading_cache_days() -> u32 {
     30

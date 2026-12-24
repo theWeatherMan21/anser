@@ -1,7 +1,11 @@
 import { useAiEnabled } from "@/hooks/use-ai-preference";
 import { createPortal } from "react-dom";
 import { t } from "@/lib/i18n";
-import { composeCanvasCss, composeEditorCss } from "@/lib/compose-presentation";
+import {
+  composeCanvasCss,
+  composeEditorCss,
+  type ComposeStyleDefaults,
+} from "@/lib/compose-presentation";
 import {
   Dialog,
   DialogContent,
@@ -81,6 +85,7 @@ export function RichEditor({
   ref,
   dark = false,
   showToolbar = true,
+  composeDefaults,
 }: {
   body: string;
   html: string;
@@ -95,6 +100,7 @@ export function RichEditor({
   ref?: Ref<RichEditorHandle>;
   dark?: boolean;
   showToolbar?: boolean;
+  composeDefaults?: ComposeStyleDefaults;
 }) {
   const aiEnabled = useAiEnabled();
   const [repairOpen, setRepairOpen] = useState(false);
@@ -125,7 +131,7 @@ export function RichEditor({
     editorProps: {
       attributes: {
         class: "rich-body",
-        style: composeCanvasCss(dark),
+        style: composeCanvasCss(dark, composeDefaults),
         role: "textbox",
         "aria-label": t("common.messageBody"),
         "aria-multiline": "true",
@@ -402,9 +408,19 @@ export function RichEditor({
   }, [editor, disabled]);
   useEffect(() => {
     if (editor && !editor.isDestroyed) {
-      editor.view.dom.setAttribute("style", composeCanvasCss(dark));
+      editor.view.dom.setAttribute(
+        "style",
+        composeCanvasCss(dark, composeDefaults),
+      );
     }
-  }, [editor, dark]);
+  }, [
+    editor,
+    dark,
+    composeDefaults?.fontFamily,
+    composeDefaults?.fontSize,
+    composeDefaults?.textColor,
+    composeDefaults?.lineHeight,
+  ]);
   function closeAssistant() {
     if (!repairOpen) return false;
     setRepairOpen(false);
@@ -470,6 +486,8 @@ export function RichEditor({
             editor={editor}
             disabled={disabled}
             imageBusy={imageBusy}
+            defaultFontFamily={composeDefaults?.fontFamily}
+            defaultFontSize={composeDefaults?.fontSize}
             searchOpen={searchOpen}
             onSearchOpen={setSearchOpen}
             onLink={() => {

@@ -18,10 +18,14 @@ static LOCAL_COUNT_CACHE: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
 
 static NO_AUTO_CHECKPOINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static LAST_WAL_CHECKPOINT_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-const MAX_POOLED_CONNECTIONS: usize = 8;
+const MAX_POOLED_CONNECTIONS: usize = 6;
 const MAX_DETAIL_CACHE_ENTRIES: usize = 96;
 const MAX_DETAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_FOLDER_CANDIDATES_CACHE: usize = 32;
+pub(crate) const MAX_CONV_TOTAL_CACHE: usize = 64;
 
 /// 复用 SQLite 连接的 RAII 守卫：离开作用域时自动回滚未提交事务并归还连接池，
 /// 避免每次查询都重开连接、重读 schema、重复 2GB mmap/munmap 与丢弃页缓存。
@@ -91,12 +95,12 @@ pub struct Store {
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
     counters_cache: Arc<Mutex<Option<(i64, CachedCounts)>>>,
     pub(crate) coverage_cache: Arc<Mutex<Option<(String, i64, crate::paging::Coverage)>>>,
-    /// Revision-scoped conversation total and its background warmer marker.
-    pub(crate) conv_total_cache: Arc<Mutex<Option<(i64, String, u64)>>>,
+    /// Revision-scoped conversation totals (bounded LRU) and background warmer marker.
+    pub(crate) conv_total_cache: Arc<Mutex<Vec<(i64, String, u64)>>>,
     pub(crate) conv_total_inflight: Arc<Mutex<Option<(i64, String)>>>,
-    /// 文件夹专用分页路径的「次级来源」候选集：(修订号, 键, 已排序候选)。
+    /// 文件夹专用分页路径的「次级来源」候选集（32 槽 LRU）：(修订号, 键, 已排序候选)。
     pub(crate) folder_candidates_cache:
-        Arc<Mutex<Option<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
+        Arc<Mutex<Vec<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
     /// 启动预热/同步期间已完成孤立单封增量自愈的投影修订号。
     pub(crate) healed_graph_revision: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -388,12 +392,18 @@ impl Store {
             conversation_cache: Arc::new(Mutex::new(None)),
             counters_cache: Arc::new(Mutex::new(None)),
             coverage_cache: Arc::new(Mutex::new(None)),
-            conv_total_cache: Arc::new(Mutex::new(None)),
+            conv_total_cache: Arc::new(Mutex::new(Vec::new())),
             conv_total_inflight: Arc::new(Mutex::new(None)),
-            folder_candidates_cache: Arc::new(Mutex::new(None)),
+            folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
             healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
         };
         let db = s.db()?;
+        // Ensure local-only pinned mails table exists without bumping SCHEMA_VERSION
+        // (avoids expensive schema checks across 370k-row legacy archives).
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pinned_mails(mail_id TEXT PRIMARY KEY, pinned_at INTEGER NOT NULL);",
+        )
+        .map_err(err)?;
         // 每次启动都把这 20 多个 initialize() 的 DDL 在 5.5GB 的库上过一遍，
         // 索引明明都在也要逐个比对 schema——实测 2,666ms，冷启动一半的时间
         // 花在这。用 user_version 做门禁：版本没变就整段跳过。
@@ -682,10 +692,11 @@ impl Store {
         let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
         // 临时表放内存，避免大分页/排序落盘等 IO。
         let _ = c.pragma_update(None, "temp_store", 2);
-        // 复用连接池后页缓存真正跨查询命中：每条复用连接保留 128 MB 热页缓存 +
-        // 2 GB mmap（只映射一次，不再每次查询 open + mmap + munmap 抖动内存与 TLB）。
-        let _ = c.pragma_update(None, "cache_size", -131072_i64);
+        // 复用连接池后页缓存真正跨查询命中：每条复用连接保留 64 MB 热页缓存 +
+        // 2 GB mmap（上限 6 连接约 384 MB，长时间使用内存可控且不抖动 TLB）。
+        let _ = c.pragma_update(None, "cache_size", -65536_i64);
         let _ = c.pragma_update(None, "mmap_size", 2147483648_i64);
+        let _ = c.execute_batch("PRAGMA optimize;");
         c.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         Ok(c)
@@ -722,6 +733,29 @@ impl Store {
         if let Ok(db) = self.db() {
             let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
+    }
+    /// WAL 涨到阈值就摊一次 PASSIVE checkpoint（不阻塞读者），最多每 60 秒一次。
+    pub fn maybe_checkpoint_wal_throttled(&self, threshold_mb: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = LAST_WAL_CHECKPOINT_SECS.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < 60 {
+            return;
+        }
+        if LAST_WAL_CHECKPOINT_SECS
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.maybe_checkpoint_wal(threshold_mb);
     }
     pub fn checkpoint_wal(&self) -> Result<()> {
         let db = self.db()?;
@@ -1531,6 +1565,7 @@ impl Store {
             if save && !old.saved_locally {
                 mail.is_read = old.is_read;
                 mail.starred = old.starred;
+                mail.pinned = old.pinned;
                 mail.local_read_override = old.local_read_override;
                 mail.local_star_override = old.local_star_override;
                 mail.trashed = old.trashed;
@@ -1562,6 +1597,7 @@ impl Store {
                     mail.id = old.id;
                     mail.is_read = old.is_read;
                     mail.starred = old.starred;
+                    mail.pinned = old.pinned;
                     mail.local_read_override = old.local_read_override;
                     mail.local_star_override = old.local_star_override;
                     mail.trashed = old.trashed;

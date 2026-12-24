@@ -96,7 +96,10 @@ import { toast } from "sonner";
 import { isImagePath, type BodyImage } from "@/lib/rich-body";
 import type { RichEditorHandle } from "./rich-editor";
 import { RichEditorBoundary } from "./rich-editor-boundary";
-import { composePaper } from "@/lib/compose-presentation";
+import {
+  composePaper,
+  type ComposeStyleDefaults,
+} from "@/lib/compose-presentation";
 type ComposeSession = {
   id: string;
   promise: Promise<string>;
@@ -124,6 +127,7 @@ export function ComposeDialog({
   onQueued,
   dark = false,
   englishQuoteHeader = false,
+  composeDefaults,
 }: {
   draft: Compose | null;
   onClose: () => void;
@@ -132,6 +136,7 @@ export function ComposeDialog({
   onQueued?: () => void;
   dark?: boolean;
   englishQuoteHeader?: boolean;
+  composeDefaults?: ComposeStyleDefaults;
 }) {
   const { askConfirmation, cancelConfirmation, confirmationDialog } =
     useConfirmation();
@@ -179,9 +184,9 @@ export function ComposeDialog({
   const previewContent = useMemo(
     () =>
       deliveryPreview && value
-        ? prepareCompose(value, dark, { englishQuoteHeader })
+        ? prepareCompose(value, dark, { englishQuoteHeader, composeDefaults })
         : null,
-    [dark, deliveryPreview, englishQuoteHeader, value],
+    [dark, deliveryPreview, englishQuoteHeader, composeDefaults, value],
   );
   const [expanded, setExpanded] = useState(false),
     [planning, setPlanning] = useState(false),
@@ -565,6 +570,7 @@ export function ComposeDialog({
       await persistence.current;
       const queuedDraft = prepareCompose(latest.current, dark, {
         englishQuoteHeader,
+        composeDefaults,
       });
       await queueSendWithUndo(queuedDraft, onSent);
       onSent();
@@ -590,7 +596,10 @@ export function ComposeDialog({
     try {
       await persistence.current;
       await call("schedule_mail", {
-        draft: prepareCompose(latest.current, dark, { englishQuoteHeader }),
+        draft: prepareCompose(latest.current, dark, {
+          englishQuoteHeader,
+          composeDefaults,
+        }),
         scheduledAt,
       });
       toast.success(
@@ -1318,6 +1327,7 @@ export function ComposeDialog({
                                 ref={richEditor}
                                 dark={dark}
                                 showToolbar={showFormatBar}
+                                composeDefaults={composeDefaults}
                                 key={`${value.id}-${format}`}
                                 body={value.body}
                                 html={

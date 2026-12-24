@@ -59,6 +59,7 @@ export interface Mail {
   date: string;
   isRead: boolean;
   starred: boolean;
+  pinned?: boolean;
   tags?: string[];
   localFolder: string;
   trashed: boolean;
@@ -339,6 +340,11 @@ export interface Preferences {
   readingCacheDays?: number;
   readingCacheLimitMb?: number;
   englishQuoteHeader?: boolean;
+  previewLines?: number;
+  composeFontFamily?: string;
+  composeFontSize?: number;
+  composeTextColor?: string;
+  composeLineHeight?: string;
   folderOrder?: Record<string, string[]>;
 }
 export interface NetworkProxy {

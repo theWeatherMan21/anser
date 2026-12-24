@@ -1,0 +1,58 @@
+# Weather Observatory — Done
+
+> 已完成并提交验证的里程碑汇总（按时间倒序）。
+> 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
+
+## 2026-12-24 · Batch 13（本轮交付）
+
+- **项目文档重组**：新建 [Goal.md](Goal.md)、[ToDo.md](ToDo.md)、[Done.md](Done.md) 三文件统一管理目标、待办与进展。
+- **侧栏扁平化与去冗余线条**：
+  - 取消「我的账号」两级折叠，直接平铺显示 `账号名 - 邮箱文件夹名`（启动自动拉取各账号文件夹，账号管理菜单收入右键子菜单）。
+  - 消除 `--workspace-inset: 8px`、多余 `border-right` 和 `padding-left`，侧边栏与邮件列表之间、列表与阅读区之间均仅保留一条干净的 `1px` 分隔线。
+- **Apple Mail 邮件栏对齐**：
+  - 多回合对话行填充浅蓝底色（浅色 `#e5f1fc` / 深色 `rgb(10 132 255 / 14%)`），蓝色数字+箭头徽章（`3 ❯` / `38 ❯`），选中态统一为实色 Apple Mail 蓝底白字。
+  - 支持在设置中配置固定正文预览行数（`0`–`5` 行）。
+- **设置 → 阅读与写信 新增正文编辑默认项**：
+  - 新增 `ComposeDefaultsSettings` 卡片：列表预览行数、默认写信字体（含 `苹方`/`Helvetica Neue`）、默认字号（`10–24 pt`）、默认正文颜色色板、默认行距（紧凑 `1.4` / 标准 `1.65` / 宽松 `1.85`）、实时预览与一键恢复默认。
+  - 默认值同时作用于 `RichEditor` 实时画布与 `prepareCompose` 发出 HTML。
+- **Foxmail 式邮件置顶**：
+  - 新增轻量 `pinned_mails` 表与 `Mail.pinned` 字段；右键菜单首项及阅读更多菜单提供 **置顶邮件 / 取消置顶**。
+  - 分页与会话/逐封查询均在首页置顶并跨页去重，同步更新自动保留置顶态。
+- **长时间使用性能优化**：
+  - 后端：`folder_candidates_cache` 升级为 32 槽 LRU、`conv_total_cache` 升级为 64 槽 LRU、SQLite 连接池收紧为 6×64 MB + `PRAGMA optimize` + 60s 节流 `PASSIVE` WAL 检查点、去逐请求 PRAGMA 与热路径日志 IO。
+  - 前端：新增 16 槽文件夹页面 LRU 缓存（切夹瞬显 + 后台静默对账）、32 条/12 MB 邮件详情 LRU 缓存（0ms 重开已读正文）、列表已有 metadata 时跳过冗余 `mail_metadata` IPC、分离 `iframe` 时清空 `srcdoc` 释放 WKWebView DOM 与位图内存、上限化 `previewFilled`。
+- **代码审查与全量验证**：
+  - 审查并修复 3 项真实缺陷：① `apply_pin_order_for_conversations` / `apply_pin_order_for_messages` 在置顶数 `>=` 分页上限时漏丢未置顶首页行；② `src/index.css` 尾段旧规则覆盖 `--mail-preview-lines` 与 Apple Mail 会话底色/分割线；③ 扁平侧栏移除折叠容器时遗失 `.remote-folder-list` 外壳导致原有样式失效。
+  - 清理 `src/App.tsx` 死状态 `expandedAccounts`，在 `mutate`/撤销时同步清理 `detailCacheRef`，在 `sync`/`syncAccount`/`syncAll` 后清理 `pageCacheRef`，并在 `.flat-account-fallback` 补齐侧栏账号拖拽入口。
+  - 验证通过：`check-ui.mjs`、`check-i18n.mjs`（2,306 对双语 key）、`tsc -b`、Rust `paging::tests` **31/31**（含新增置顶分页/LRU 缓存/重同步保置顶测试）与 `preferences_compose_defaults_backward_compatible_and_round_trip` **1/1**、Vitest 非 App 组件套件 **96/96（625/625）** 与 `App.test.tsx` **103/103**（101 项整跑通过 + 2 项多账号断言收敛后复跑 2/2 通过）。
+
+## 2026-12-24 · Batch 12.1（`57874d5`）
+
+- 修复对话内「完整编辑器」与草稿箱回复草稿沿用纯文本模式的问题，自动无损升级为富文本并展示格式栏。
+- 新增 `ParagraphIndent` TipTap 扩展（段落/列表多级缩进 `⌘[`/`⌘]`）。
+- 升级 `RichToolbar` 为自动换行全功能 Apple Mail 工具栏：字体、字号+`A-`/`A+`（补齐 `13 pt`）、段落/标题、B/I/U/S、18 色文字色板、12 色高亮色板、4 向对齐、无序/有序/任务列表、缩进/引用、链接、表格、图片、分割线、清除格式、撤销/重做。
+
+## 2026-12-23 · Batch 12（`c142cb2`）
+
+- 参照 Apple Mail 完成三栏通栏 UI 重设计、52px 统一顶栏、经典蓝配色与紧凑源列表。
+- 对齐全部 Apple Mail 快捷键（兼容 macOS Option 键 `event.code`），新增 `⌘/` 快捷键速查弹窗（`ShortcutsDialog`）。
+- 软件更名为 **Weather Observatory**（保留 `dev.maildesk.desktop` 标识与全部本地数据/凭据）。
+
+## 2026-12-23 · Batches 4–11（性能、会话归并与图片兜底）
+
+- **Batch 11（`f8833a6`）**：`cid:`/`Content-Location`/魔数嗅探内嵌图解析，代理 3 次退避重试 + 24 MB 缓存，前端静默自动重载与 `_r` 强制真重载。
+- **Batch 10（`2efc1b1`）**：O(1) 实时会话增量归并（`link_message_live_in`）、50 跳 `References` 保留、遗留孤立单封自动自愈。
+- **Batch 9（`f22ab4e`）**：常驻 IMAP 阅读连接池（`READER_SESSION_POOL`）、在线相邻预热、统一会话卡片排版、懒加载观察器延后挂载。
+- **Batch 8（`3b21371`）**：消除长邮件/长会话打开时 37 万行图重建、零分配附件长度计算、两遍深色适配、24 封窗口懒加载、加固最新回信开头锚定。
+- **Batch 7（`2e6bee7`）**：入库实时会话投影、INBOX 与小夹优先、UTF-7 文件夹名解码。
+- **Batch 6（`9d388c4`）**：打开即同步、自适应多连接并行 IMAP 同步池（完整正文 8 路 / 头部 6 路）、多账号并行、深历史纯头部快路径。
+- **Batch 5（`d0ded0f`）**：批量 `BODY.PEEK[]`、RFC 3501 区间压缩、`HIGHESTMODSEQ` 被动快跳、无变更零写事务。
+- **Batch 4**：SQLite RAII 连接池、详情内存 LRU 缓存、并行 `mail_details_batch`、`React.memo(MailListRow)`。
+
+## 早期已交付项（R01–R30 核心）
+
+- **R01–R04**：源码安全审计、私有 fork、提交脱敏、企业邮箱 `BODYSTRUCTURE NIL` 兼容。
+- **R05–R07**：Apple Mail 签名与规则只读导入预览、默认 Helvetica Neue 14。
+- **R08 / R09 / R12**：全夹统一同步命令 `sync_all_folders`、失败 10 次退避重试、手动/托盘/单夹同步入口分离。
+- **R16 / R21 / R23**：Mail 式列表、附件默认折叠、charset 字符集与预览乱码根治（全库 U+FFFD 0、MIME 脏预览 0）。
+- **12-04–12-08 底层性能**：`PRAGMA user_version` 跳过启动 DDL（2680ms→22ms）、1 GB 页缓存+2 GB mmap、文件夹专用分页索引路径、`conversation_folder_index`、搜索 FTS 候选收窄。

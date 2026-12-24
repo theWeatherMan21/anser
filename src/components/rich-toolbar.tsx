@@ -265,6 +265,8 @@ export function RichToolbar({
   assistantAction,
   bodyActions,
   tableAction,
+  defaultFontFamily = "",
+  defaultFontSize = 14,
 }: {
   editor: Editor;
   disabled: boolean;
@@ -276,6 +278,8 @@ export function RichToolbar({
   assistantAction?: React.ReactNode;
   bodyActions?: React.ReactNode;
   tableAction?: React.ReactNode;
+  defaultFontFamily?: string;
+  defaultFontSize?: number;
 }) {
   const [textColorOpen, setTextColorOpen] = useState(false);
   const [highlightOpen, setHighlightOpen] = useState(false);
@@ -283,8 +287,13 @@ export function RichToolbar({
     editor,
     selector: ({ editor }) => ({
       color: editor.getAttributes("textStyle").color || "",
-      font: editor.getAttributes("textStyle").fontFamily || "default",
-      size: editor.getAttributes("textStyle").fontSize || "14pt",
+      font:
+        editor.getAttributes("textStyle").fontFamily ||
+        defaultFontFamily ||
+        "default",
+      size:
+        editor.getAttributes("textStyle").fontSize ||
+        `${defaultFontSize || 14}pt`,
       heading: editor.getAttributes("heading").level || "paragraph",
       list: editor.isActive("taskList")
         ? "task"

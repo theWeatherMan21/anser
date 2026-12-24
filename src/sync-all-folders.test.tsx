@@ -258,7 +258,9 @@ describe("topbar full-folder sync (R08/R12)", () => {
       return [];
     });
 
-    const row = host.querySelector(".account-navigation")!;
+    const row =
+      host.querySelector(".flat-account-fallback") ??
+      host.querySelector(".remote-folder-list .folder-item")!;
     await act(async () => {
       row.dispatchEvent(
         new MouseEvent("contextmenu", {
@@ -270,6 +272,22 @@ describe("topbar full-folder sync (R08/R12)", () => {
         }),
       );
     });
+    const subTrigger = [
+      ...document.querySelectorAll<HTMLElement>(
+        '[data-slot="context-menu-sub-trigger"]',
+      ),
+    ].find((item) => item.textContent?.includes("账号"));
+    if (subTrigger) {
+      await act(async () => {
+        subTrigger.dispatchEvent(
+          new MouseEvent("pointermove", { bubbles: true }),
+        );
+        subTrigger.focus();
+        subTrigger.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+        );
+      });
+    }
     const inboxItem = [
       ...document.querySelectorAll<HTMLElement>(
         '[data-slot="context-menu-item"]',

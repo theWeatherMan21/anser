@@ -937,6 +937,300 @@ fn default_conversation_scope(
         && (q.view == "all" || q.view == "trash")
 }
 
+static LOGGED_PAGE_ENV: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn load_pinned_mails(tx: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut stmt = tx
+        .prepare_cached("SELECT mail_id, pinned_at FROM pinned_mails ORDER BY pinned_at DESC")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(err)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
+}
+
+fn cache_get_total(
+    cache: &std::sync::Mutex<Vec<(i64, String, u64)>>,
+    revision: i64,
+    fingerprint: &str,
+) -> Option<u64> {
+    let mut list = cache.lock().ok()?;
+    list.retain(|(rev, _, _)| *rev == revision);
+    let idx = list.iter().position(|(_, s, _)| s == fingerprint)?;
+    let entry = list.remove(idx);
+    let total = entry.2;
+    list.push(entry);
+    Some(total)
+}
+
+fn cache_put_total(
+    cache: &std::sync::Mutex<Vec<(i64, String, u64)>>,
+    revision: i64,
+    fingerprint: &str,
+    total: u64,
+) {
+    if let Ok(mut list) = cache.lock() {
+        list.retain(|(rev, s, _)| *rev == revision && s != fingerprint);
+        list.push((revision, fingerprint.to_string(), total));
+        while list.len() > crate::store::MAX_CONV_TOTAL_CACHE {
+            list.remove(0);
+        }
+    }
+}
+
+fn cache_get_folder_candidates(
+    cache: &std::sync::Mutex<Vec<(i64, String, std::sync::Arc<Vec<ConvRow>>)>>,
+    revision: i64,
+    key: &str,
+) -> Option<std::sync::Arc<Vec<ConvRow>>> {
+    let mut list = cache.lock().ok()?;
+    list.retain(|(rev, _, _)| *rev == revision);
+    let idx = list.iter().position(|(_, k, _)| k == key)?;
+    let entry = list.remove(idx);
+    let val = entry.2.clone();
+    list.push(entry);
+    Some(val)
+}
+
+fn cache_put_folder_candidates(
+    cache: &std::sync::Mutex<Vec<(i64, String, std::sync::Arc<Vec<ConvRow>>)>>,
+    revision: i64,
+    key: String,
+    val: std::sync::Arc<Vec<ConvRow>>,
+) {
+    if let Ok(mut list) = cache.lock() {
+        list.retain(|(rev, k, _)| *rev == revision && k != &key);
+        list.push((revision, key, val));
+        while list.len() > crate::store::MAX_FOLDER_CANDIDATES_CACHE {
+            list.remove(0);
+        }
+    }
+}
+
+fn apply_pin_order_for_conversations(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    cursor: Option<&Cursor>,
+    size: usize,
+    revision: i64,
+    fingerprint: &str,
+    messages: &mut Vec<Mail>,
+    next_cursor: &mut Option<String>,
+) -> Result<()> {
+    let pinned = load_pinned_mails(tx)?;
+    if pinned.is_empty() {
+        return Ok(());
+    }
+    let pin_time: std::collections::HashMap<String, i64> = pinned.iter().cloned().collect();
+    let mut pinned_roots: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for (mail_id, ts) in &pinned {
+        let root: Option<String> = tx
+            .query_row(
+                "SELECT root FROM conversation_members WHERE mail_id=?1",
+                [mail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if let Some(root) = root {
+            let entry = pinned_roots.entry(root).or_insert(*ts);
+            if *ts > *entry {
+                *entry = *ts;
+            }
+        }
+    }
+    if pinned_roots.is_empty() {
+        return Ok(());
+    }
+    for m in messages.iter_mut() {
+        if pinned_roots.contains_key(&m.conversation_id) || pin_time.contains_key(&m.id) {
+            m.pinned = true;
+        }
+    }
+    if cursor.is_some() {
+        messages.retain(|m| !m.pinned);
+        return Ok(());
+    }
+    let cte = units_ex(request, false, readable_all);
+    let mut vals = bindings(request, from, before, false);
+    let root_placeholders = pinned_roots
+        .keys()
+        .enumerate()
+        .map(|(i, _)| format!("?{}", vals.len() + i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    for root in pinned_roots.keys() {
+        vals.push(root.clone().into());
+    }
+    let sql = format!(
+        "{cte} SELECT listing.data,u.is_read,u.starred,u.has_attachments,u.root,u.count \
+         FROM units u JOIN message_listing listing ON listing.id=u.id \
+         WHERE u.root IN ({root_placeholders})"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(vals.iter())).map_err(err)?;
+    let mut promoted: Vec<(i64, Mail)> = Vec::new();
+    while let Some(row) = rows.next().map_err(err)? {
+        let data: String = row.get(0).map_err(err)?;
+        let mut mail: Mail = serde_json::from_str(&data).map_err(err)?;
+        mail.is_read = row.get(1).map_err(err)?;
+        mail.starred = row.get(2).map_err(err)?;
+        mail.has_attachments = row.get(3).map_err(err)?;
+        mail.conversation_id = row.get(4).map_err(err)?;
+        mail.conversation_count = row.get(5).map_err(err)?;
+        mail.pinned = true;
+        let ts = pinned_roots.get(&mail.conversation_id).copied().unwrap_or(0);
+        promoted.push((ts, mail));
+    }
+    if promoted.is_empty() {
+        return Ok(());
+    }
+    promoted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.date.cmp(&a.1.date)));
+    let promoted_count = promoted.len();
+    let promoted_roots: std::collections::HashSet<String> =
+        promoted.iter().map(|(_, m)| m.conversation_id.clone()).collect();
+    messages.retain(|m| !promoted_roots.contains(&m.conversation_id));
+    let has_unpinned = !messages.is_empty();
+    let mut combined: Vec<Mail> = promoted.into_iter().map(|(_, m)| m).collect();
+    combined.append(messages);
+    let keep = if has_unpinned {
+        size.max(promoted_count + 1)
+    } else {
+        size.max(promoted_count)
+    };
+    let overflowed = combined.len() > keep;
+    if overflowed {
+        combined.truncate(keep);
+        if let Some(last_unpinned) = combined.iter().rev().find(|m| !m.pinned) {
+            let instant: Option<f64> = tx
+                .query_row(
+                    "SELECT instant FROM search_documents WHERE mail_id=?1",
+                    [&last_unpinned.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            let c = Cursor {
+                version: 1,
+                revision,
+                scope: fingerprint.to_string(),
+                instant,
+                id: last_unpinned.id.clone(),
+            };
+            *next_cursor =
+                Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default()));
+        }
+    }
+    *messages = combined;
+    Ok(())
+}
+
+fn apply_pin_order_for_messages(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    cursor: Option<&Cursor>,
+    size: usize,
+    revision: i64,
+    fingerprint: &str,
+    messages: &mut Vec<Mail>,
+    next_cursor: &mut Option<String>,
+) -> Result<()> {
+    let pinned = load_pinned_mails(tx)?;
+    if pinned.is_empty() {
+        return Ok(());
+    }
+    let pin_time: std::collections::HashMap<String, i64> = pinned.iter().cloned().collect();
+    for m in messages.iter_mut() {
+        if pin_time.contains_key(&m.id) {
+            m.pinned = true;
+        }
+    }
+    if cursor.is_some() {
+        messages.retain(|m| !pin_time.contains_key(&m.id));
+        return Ok(());
+    }
+    let cte = units_ex(request, false, readable_all);
+    let mut vals = bindings(request, from, before, false);
+    let id_placeholders = pinned
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("?{}", vals.len() + i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (id, _) in &pinned {
+        vals.push(id.clone().into());
+    }
+    let sql = format!(
+        "{cte} SELECT listing.data,u.is_read,u.starred,u.has_attachments,u.root,u.count \
+         FROM units u JOIN message_listing listing ON listing.id=u.id \
+         WHERE u.id IN ({id_placeholders})"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(vals.iter())).map_err(err)?;
+    let mut promoted: Vec<(i64, Mail)> = Vec::new();
+    while let Some(row) = rows.next().map_err(err)? {
+        let data: String = row.get(0).map_err(err)?;
+        let mut mail: Mail = serde_json::from_str(&data).map_err(err)?;
+        mail.is_read = row.get(1).map_err(err)?;
+        mail.starred = row.get(2).map_err(err)?;
+        mail.has_attachments = row.get(3).map_err(err)?;
+        mail.conversation_id = row.get(4).map_err(err)?;
+        mail.conversation_count = row.get(5).map_err(err)?;
+        mail.pinned = true;
+        let ts = pin_time.get(&mail.id).copied().unwrap_or(0);
+        promoted.push((ts, mail));
+    }
+    if promoted.is_empty() {
+        return Ok(());
+    }
+    promoted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.date.cmp(&a.1.date)));
+    let promoted_count = promoted.len();
+    let promoted_ids: std::collections::HashSet<String> =
+        promoted.iter().map(|(_, m)| m.id.clone()).collect();
+    messages.retain(|m| !promoted_ids.contains(&m.id));
+    let has_unpinned = !messages.is_empty();
+    let mut combined: Vec<Mail> = promoted.into_iter().map(|(_, m)| m).collect();
+    combined.append(messages);
+    let keep = if has_unpinned {
+        size.max(promoted_count + 1)
+    } else {
+        size.max(promoted_count)
+    };
+    if combined.len() > keep {
+        combined.truncate(keep);
+        if let Some(last_unpinned) = combined.iter().rev().find(|m| !m.pinned) {
+            let instant: Option<f64> = tx
+                .query_row(
+                    "SELECT instant FROM search_documents WHERE mail_id=?1",
+                    [&last_unpinned.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            let c = Cursor {
+                version: 1,
+                revision,
+                scope: fingerprint.to_string(),
+                instant,
+                id: last_unpinned.id.clone(),
+            };
+            *next_cursor =
+                Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default()));
+        }
+    }
+    *messages = combined;
+    Ok(())
+}
+
 impl Store {
     /// Jump next to the current reader without replaying every earlier page.
     /// The anchor may have left an unread filter; results still obey the current
@@ -994,17 +1288,11 @@ impl Store {
         revision: i64,
         fingerprint: &str,
     ) -> Result<Option<u64>> {
-        if let Some((cached_revision, scope, total)) =
-            self.conv_total_cache.lock().map_err(err)?.as_ref()
-        {
-            if *cached_revision == revision && scope.as_str() == fingerprint {
-                return Ok(Some(*total));
-            }
+        if let Some(total) = cache_get_total(&self.conv_total_cache, revision, fingerprint) {
+            return Ok(Some(total));
         }
-        let store_total = |total: u64, cache: &std::sync::Mutex<Option<(i64, String, u64)>>| {
-            if let Ok(mut slot) = cache.lock() {
-                *slot = Some((revision, fingerprint.to_string(), total));
-            }
+        let store_total = |total: u64, cache: &std::sync::Mutex<Vec<(i64, String, u64)>>| {
+            cache_put_total(cache, revision, fingerprint, total);
             total
         };
         if default_conversation_scope(&request.query, from, before, readable_all) {
@@ -1055,9 +1343,7 @@ impl Store {
                             None => compute_conv_total(&db, &req, from, before, readable_all),
                         };
                         if let Ok(total) = computed {
-                            if let Ok(mut slot) = store.conv_total_cache.lock() {
-                                *slot = Some((revision, scope, total));
-                            }
+                            cache_put_total(&store.conv_total_cache, revision, &scope, total);
                         }
                     }
                     if let Ok(mut inflight) = store.conv_total_inflight.lock() {
@@ -1114,12 +1400,7 @@ impl Store {
             "{}\u{1}{folder}\u{1}{trashed}\u{1}{from:?}\u{1}{before:?}",
             request.query.account_id
         );
-        let cached = {
-            let cache = self.folder_candidates_cache.lock().map_err(err)?;
-            cache
-                .as_ref()
-                .and_then(|(rev, k, list)| (*rev == revision && *k == key).then(|| list.clone()))
-        };
+        let cached = cache_get_folder_candidates(&self.folder_candidates_cache, revision, &key);
         let secondary = match cached {
             Some(list) => list,
             None => {
@@ -1152,9 +1433,7 @@ impl Store {
                     }
                 });
                 let list = std::sync::Arc::new(found);
-                if let Ok(mut cache) = self.folder_candidates_cache.lock() {
-                    *cache = Some((revision, key, list.clone()));
-                }
+                cache_put_folder_candidates(&self.folder_candidates_cache, revision, key, list.clone());
                 list
             }
         };
@@ -1316,29 +1595,45 @@ impl Store {
             });
             messages.push(mail);
         }
-        let next_cursor = if more {
+        let mut next_cursor = if more {
             last.map(|c| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&c).unwrap_or_default()))
         } else {
             None
         };
+        apply_pin_order_for_conversations(
+            tx,
+            request,
+            from,
+            before,
+            readable_all,
+            cursor,
+            size,
+            revision,
+            fingerprint,
+            &mut messages,
+            &mut next_cursor,
+        )?;
         let matched = total.unwrap_or(0);
         let t_data = t0.elapsed().as_millis();
         let snapshot = self.snapshot_metadata(tx, messages, matched, false)?;
-        let _ = self.log_diagnostic(
-            "INFO",
-            "perf",
-            &format!(
-                "mail_page.fast path={} total={}ms reps={}ms agg={}ms data={}ms snapshot={}ms pending={} reps_n={}",
-                if scope.is_some() { "folder" } else { "global" },
-                t_total,
-                t_reps,
-                t_agg,
-                t_data,
-                t0.elapsed().as_millis(),
-                total.is_none(),
-                reps.len(),
-            ),
-        );
+        let total_ms = t0.elapsed().as_millis();
+        if total_ms >= 150 || std::env::var("ANSER_SQL_DEBUG").is_ok() {
+            let _ = self.log_diagnostic(
+                "INFO",
+                "perf",
+                &format!(
+                    "mail_page.fast path={} total={}ms reps={}ms agg={}ms data={}ms snapshot={}ms pending={} reps_n={}",
+                    if scope.is_some() { "folder" } else { "global" },
+                    t_total,
+                    t_reps,
+                    t_agg,
+                    t_data,
+                    total_ms,
+                    total.is_none(),
+                    reps.len(),
+                ),
+            );
+        }
         Ok(Page {
             snapshot,
             next_cursor,
@@ -1392,18 +1687,22 @@ impl Store {
                     r.get(0)
                 })
                 .unwrap_or(false);
-            let diag_pragmas: String = tx
-                .query_row(
-                    "SELECT 'temp_store='||(SELECT * FROM pragma_temp_store())||',cache='||(SELECT * FROM pragma_cache_size())",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|e| format!("pragma err {e}"));
-            self.log_diagnostic(
-                "INFO",
-                "perf",
-                &format!("mail_page.env readable_all={readable_all} {diag_pragmas}"),
-            );
+            if !LOGGED_PAGE_ENV.swap(true, std::sync::atomic::Ordering::Relaxed)
+                || std::env::var("ANSER_SQL_DEBUG").is_ok()
+            {
+                let diag_pragmas: String = tx
+                    .query_row(
+                        "SELECT 'temp_store='||(SELECT * FROM pragma_temp_store())||',cache='||(SELECT * FROM pragma_cache_size())",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|e| format!("pragma err {e}"));
+                self.log_diagnostic(
+                    "INFO",
+                    "perf",
+                    &format!("mail_page.env readable_all={readable_all} {diag_pragmas}"),
+                );
+            }
             let cte = units_ex(request, true, readable_all);
             let size = request.query.limit.clamp(1, 200) as usize;
             if !searching && request.query.list_mode == ListMode::Conversations {
@@ -1503,7 +1802,7 @@ impl Store {
                 messages.push(mail);
                 current = rows.next().map_err(err)?;
             }
-            let next_cursor = if more {
+            let mut next_cursor = if more {
                 Some(
                     URL_SAFE_NO_PAD
                         .encode(serde_json::to_vec(&last.ok_or("分页内部状态无效")?).map_err(err)?),
@@ -1511,6 +1810,35 @@ impl Store {
             } else {
                 None
             };
+            if request.query.list_mode == ListMode::Conversations {
+                apply_pin_order_for_conversations(
+                    &tx,
+                    request,
+                    from,
+                    before,
+                    readable_all,
+                    cursor,
+                    size,
+                    revision,
+                    &fingerprint,
+                    &mut messages,
+                    &mut next_cursor,
+                )?;
+            } else {
+                apply_pin_order_for_messages(
+                    &tx,
+                    request,
+                    from,
+                    before,
+                    readable_all,
+                    cursor,
+                    size,
+                    revision,
+                    &fingerprint,
+                    &mut messages,
+                    &mut next_cursor,
+                )?;
+            }
             let body_coverage = if !request.query.search.trim().is_empty()
                 && (request.query.search_field.is_empty()
                     || request.query.search_field == "body")
@@ -3810,5 +4138,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pinned_mails_promote_to_top_paginate_without_dupes_and_unpin_cleanly() {
+        let (_dir, store) = seed(6);
+        let db = store.db().unwrap();
+        // Give each message a distinct strictly decreasing instant so order is deterministic.
+        for i in 0..6 {
+            let id = format!("fictional-{i:05}");
+            let instant = 2461400.0 - (i as f64) * 0.01;
+            db.execute(
+                "UPDATE search_documents SET instant=?1 WHERE mail_id=?2",
+                params![instant, id],
+            )
+            .unwrap();
+        }
+        materialize_graph(&db).unwrap();
+        drop(db);
+
+        let all_chrono = |mode: ListMode| -> Vec<String> {
+            let mut req = request(mode, 2);
+            req.query.view = "all".into();
+            let mut ids = Vec::new();
+            let mut cursor = String::new();
+            for _ in 0..10 {
+                req.cursor = cursor.clone();
+                let page = store.mail_page(&req).unwrap();
+                ids.extend(page.snapshot.messages.into_iter().map(|m| m.id));
+                match page.next_cursor {
+                    Some(c) if !c.is_empty() => cursor = c,
+                    _ => break,
+                }
+            }
+            ids
+        };
+
+        for mode in [ListMode::Conversations, ListMode::Messages] {
+            let baseline = all_chrono(mode);
+            assert_eq!(baseline.len(), 6, "mode={mode:?} baseline");
+            let oldest = baseline.last().unwrap().clone();
+            let second_oldest = baseline[baseline.len() - 2].clone();
+
+            // Pin the oldest mail -> must jump to index 0 on page 1.
+            store.change_mail(&oldest, "pin", "true").unwrap();
+            let pinned_ids = all_chrono(mode);
+            assert_eq!(pinned_ids.len(), 6, "mode={mode:?} len after pin");
+            assert_eq!(pinned_ids[0], oldest, "mode={mode:?} promoted oldest");
+            let unique: HashSet<&String> = pinned_ids.iter().collect();
+            assert_eq!(unique.len(), 6, "mode={mode:?} zero duplicates after pin");
+
+            // Check pinned flag is surfaced on the returned Mail DTO.
+            let mut req = request(mode, 2);
+            req.query.view = "all".into();
+            let p1 = store.mail_page(&req).unwrap();
+            assert!(p1.snapshot.messages[0].pinned);
+
+            // Pin a second older mail -> most recently pinned sits first, zero dupes across pages.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            store.change_mail(&second_oldest, "pin", "true").unwrap();
+            let two_pinned = all_chrono(mode);
+            assert_eq!(two_pinned.len(), 6, "mode={mode:?} len with 2 pinned");
+            let unique2: HashSet<&String> = two_pinned.iter().collect();
+            assert_eq!(unique2.len(), 6, "mode={mode:?} zero dupes with 2 pinned");
+            assert!(two_pinned[..2].contains(&oldest));
+            assert!(two_pinned[..2].contains(&second_oldest));
+
+            // Unpin both -> exact chronological order restored.
+            store.change_mail(&oldest, "pin", "false").unwrap();
+            store.change_mail(&second_oldest, "pin", "false").unwrap();
+            let restored = all_chrono(mode);
+            assert_eq!(restored, baseline, "mode={mode:?} restored after unpin");
+        }
+    }
+
+    #[test]
+    fn folder_candidates_cache_retains_multiple_folders_lru() {
+        let cache: std::sync::Mutex<Vec<(i64, String, std::sync::Arc<Vec<ConvRow>>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let make_row = |id: &str| {
+            std::sync::Arc::new(vec![ConvRow {
+                id: id.into(),
+                instant: Some(1.0),
+                root: id.into(),
+            }])
+        };
+        cache_put_folder_candidates(&cache, 7, "INBOX".into(), make_row("inbox"));
+        cache_put_folder_candidates(&cache, 7, "Work".into(), make_row("work"));
+        cache_put_folder_candidates(&cache, 7, "Reports".into(), make_row("reports"));
+
+        assert_eq!(
+            cache_get_folder_candidates(&cache, 7, "INBOX")
+                .unwrap()
+                .first()
+                .unwrap()
+                .id,
+            "inbox"
+        );
+        assert_eq!(
+            cache_get_folder_candidates(&cache, 7, "Work")
+                .unwrap()
+                .first()
+                .unwrap()
+                .id,
+            "work"
+        );
+        assert_eq!(
+            cache_get_folder_candidates(&cache, 7, "Reports")
+                .unwrap()
+                .first()
+                .unwrap()
+                .id,
+            "reports"
+        );
+        // Revision bump invalidates stale entries.
+        assert!(cache_get_folder_candidates(&cache, 8, "INBOX").is_none());
+    }
+
+    #[test]
+    fn ingest_preserves_pinned_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        let raw_bytes = raw();
+        assert!(store.ingest(&a, "INBOX", "10:1", &raw_bytes, false).unwrap());
+        let mut req = request(ListMode::Messages, 10);
+        req.query.view = "all".into();
+        let mail_id = store.mail_page(&req).unwrap().snapshot.messages[0].id.clone();
+
+        store.change_mail(&mail_id, "pin", "true").unwrap();
+        // Re-ingest same message payload (e.g., from another folder / flag sync).
+        let _ = store.ingest(&a, "INBOX", "10:1", &raw_bytes, true).unwrap();
+        let after = store.mail_page(&req).unwrap().snapshot.messages;
+        let updated = after.iter().find(|m| m.id == mail_id).unwrap();
+        assert!(updated.pinned, "re-ingest must preserve pinned flag");
     }
 }

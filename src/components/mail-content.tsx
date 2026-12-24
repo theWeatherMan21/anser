@@ -185,6 +185,14 @@ export function MailContent({
       cleanup.current();
     };
   }, [srcDoc, inspectable]);
+  // Release detached WKWebView iframe DOM, stylesheets, and decoded bitmaps
+  // immediately on unmount so multi-hour sessions do not retain stale pages.
+  useEffect(() => {
+    const el = frame.current;
+    return () => {
+      if (el) el.srcdoc = "";
+    };
+  }, []);
   function loaded() {
     const iframe = frame.current;
     const doc = iframe?.contentDocument;

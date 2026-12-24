@@ -35,7 +35,7 @@ const demoPager = new DemoPager();
 function readDemoPreferences(): Preferences {
   return JSON.parse(
     demoStorage.getItem(key + "-preferences") ||
-      '{"syncIntervalMinutes":5,"showWorkbench":true,"newMailNotifications":true,"sendResultNotifications":true,"readingCacheDays":30,"readingCacheLimitMb":1024,"englishQuoteHeader":false}',
+      '{"syncIntervalMinutes":5,"showWorkbench":true,"newMailNotifications":true,"sendResultNotifications":true,"readingCacheDays":30,"readingCacheLimitMb":1024,"englishQuoteHeader":false,"previewLines":4,"composeFontFamily":"","composeFontSize":14,"composeTextColor":"","composeLineHeight":"1.65"}',
   );
 }
 function workItemForStorage(item: WorkItem) {
@@ -172,7 +172,9 @@ export async function snapshot(query: Query): Promise<Snapshot> {
           .includes(query.search.toLowerCase()),
     );
     messages.sort(
-      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+      (a, b) =>
+        Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+        new Date(b.date).getTime() - new Date(a.date).getTime(),
     );
     const summaries =
       query.listMode === "messages"
@@ -477,6 +479,7 @@ export async function call<T = void>(
         )) {
           if (args.action === "read") m.isRead = args.value === "true";
           if (args.action === "star") m.starred = args.value === "true";
+          if (args.action === "pin") m.pinned = args.value === "true";
           if (args.action === "trash") m.trashed = args.value === "true";
           if (args.action === "folder") m.localFolder = String(args.value);
         }

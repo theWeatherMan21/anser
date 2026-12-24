@@ -506,3 +506,48 @@ it("R26：带子夹的父目录斜向拖动到同层后面，整棵子树一起�
   await act(async () => root.unmount());
   host.remove();
 });
+
+it("renders flat account-prefixed folder labels when accountPrefix is provided", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const folders: RemoteFolder[] = [
+    {
+      accountId: "a",
+      name: "INBOX",
+      displayName: "收件箱",
+      delimiter: "/",
+      selectable: true,
+      roles: ["inbox"],
+    },
+    {
+      accountId: "a",
+      name: "Work",
+      displayName: "Work",
+      delimiter: "/",
+      selectable: true,
+    },
+  ];
+  await act(async () =>
+    root.render(
+      <RemoteFolderList
+        folders={folders}
+        selected="INBOX"
+        accountPrefix="Network Management"
+        accountColor={2}
+        onSelect={() => {}}
+      />,
+    ),
+  );
+  const labels = [...host.querySelectorAll(".folder-item")].map(
+    (el) => el.querySelector("span:not(.account-dot-inline)")?.textContent,
+  );
+  expect(labels).toEqual([
+    "Network Management - 收件箱",
+    "Network Management - Work",
+  ]);
+  expect(host.querySelector(".account-dot-inline")).toBeTruthy();
+  await act(async () => root.unmount());
+  host.remove();
+});

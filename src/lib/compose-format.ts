@@ -7,6 +7,7 @@ import {
   composeTaskStyle,
   composeTaskSymbol,
   styleComposeCanvas,
+  type ComposeStyleDefaults,
 } from "./compose-presentation";
 import {
   ComposeMarkdownRenderer,
@@ -370,18 +371,22 @@ function authoredContent(
   source: Document,
   visual: boolean,
   dark: boolean,
+  composeDefaults?: ComposeStyleDefaults,
 ) {
   const content = target.createElement("div");
   content.setAttribute("data-anser-authored", "true");
   for (const attribute of source.body.attributes)
     content.setAttribute(attribute.name, attribute.value);
-  if (visual) styleComposeCanvas(content, dark);
+  if (visual) styleComposeCanvas(content, dark, composeDefaults);
   else {
     content.style.fontFamily ||=
+      composeDefaults?.fontFamily?.trim() ||
       "'Helvetica Neue',-apple-system,BlinkMacSystemFont,Arial,sans-serif";
-    content.style.fontSize ||= "14px";
-    content.style.lineHeight ||= "1.7";
-    content.style.color ||= "#242424";
+    content.style.fontSize ||= composeDefaults?.fontSize
+      ? `${composeDefaults.fontSize}pt`
+      : "14px";
+    content.style.lineHeight ||= composeDefaults?.lineHeight?.trim() || "1.7";
+    content.style.color ||= composeDefaults?.textColor?.trim() || "#242424";
   }
   content.append(...source.body.childNodes);
   return content;
@@ -389,6 +394,7 @@ function authoredContent(
 
 export interface PrepareComposeOptions {
   englishQuoteHeader?: boolean;
+  composeDefaults?: ComposeStyleDefaults;
 }
 
 // Preserve the editable text separately; scheduling/cancellation must not quote twice.
@@ -416,7 +422,9 @@ export function prepareCompose(
     let deliveryHtml = ownHtml;
     if (ownHtml && visual) {
       const doc = parser.parseFromString(ownHtml, "text/html");
-      doc.body.append(authoredContent(doc, doc, visual, dark));
+      doc.body.append(
+        authoredContent(doc, doc, visual, dark, options.composeDefaults),
+      );
       normalizeColors(doc);
       deliveryHtml = doc.documentElement.outerHTML;
     }
@@ -441,7 +449,13 @@ export function prepareCompose(
     ownHtml || textToHtml(signed.body),
     "text/html",
   );
-  const content = authoredContent(original, authored, visual, dark);
+  const content = authoredContent(
+    original,
+    authored,
+    visual,
+    dark,
+    options.composeDefaults,
+  );
   content.style.marginBottom = "24px";
   for (const style of authored.head.querySelectorAll("style"))
     original.head.append(original.importNode(style, true));

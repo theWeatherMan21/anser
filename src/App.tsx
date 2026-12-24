@@ -18,6 +18,11 @@ import {
 import { LanguageSettings } from "./components/language-settings";
 import { WorkspaceSettings } from "./components/workspace-settings";
 import { ComposeQuoteSettings } from "./components/compose-quote-settings";
+import {
+  ComposeDefaultsSettings,
+  SYSTEM_COMPOSE_DEFAULTS,
+  type ReadingComposeDefaults,
+} from "./components/compose-defaults-settings";
 import { OpenPgpSettings } from "./components/openpgp-settings";
 import { OpenPgpIndicator } from "./components/openpgp-banner";
 import { TaskCellText, TaskDataTable } from "./components/task-data-table";
@@ -69,6 +74,9 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "./components/ui/context-menu";
 import {
@@ -116,6 +124,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
@@ -148,6 +157,8 @@ import {
   ListChecks,
   Paperclip,
   PauseCircle,
+  Pin,
+  PinOff,
   Plus,
   Printer,
   Square,
@@ -362,7 +373,6 @@ export default function App({
       excludeSent: true,
       listMode: savedListMode(),
     }),
-    [expandedAccounts, setExpandedAccounts] = useState<string[]>([]),
     [folderLoading, setFolderLoading] = useState<string[]>([]),
     [folderErrors, setFolderErrors] = useState<Record<string, string>>({}),
     [loadedFolders, setLoadedFolders] = useState<
@@ -481,7 +491,11 @@ export default function App({
     [workbenchPreferenceReady, setWorkbenchPreferenceReady] = useState(false),
     [savingWorkbenchPreference, setSavingWorkbenchPreference] = useState(false),
     [englishQuoteHeader, setEnglishQuoteHeader] = useState(false),
-    [savingQuotePreference, setSavingQuotePreference] = useState(false);
+    [savingQuotePreference, setSavingQuotePreference] = useState(false),
+    [composeDefaults, setComposeDefaults] = useState<ReadingComposeDefaults>(
+      () => ({ ...SYSTEM_COMPOSE_DEFAULTS }),
+    ),
+    [savingComposeDefaults, setSavingComposeDefaults] = useState(false);
   const aiPreference = useAiPreference(demo);
   const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>({});
   const folderOrderSaveQueue = useRef<Promise<void>>(Promise.resolve());
@@ -517,6 +531,21 @@ export default function App({
         if (!live) return;
         setShowWorkbench(preferences.showWorkbench ?? true);
         setEnglishQuoteHeader(preferences.englishQuoteHeader ?? false);
+        setComposeDefaults({
+          previewLines:
+            typeof preferences.previewLines === "number"
+              ? Math.max(0, Math.min(5, Math.round(preferences.previewLines)))
+              : 4,
+          fontFamily: preferences.composeFontFamily ?? "",
+          fontSize:
+            typeof preferences.composeFontSize === "number" &&
+            preferences.composeFontSize >= 8 &&
+            preferences.composeFontSize <= 72
+              ? preferences.composeFontSize
+              : 14,
+          textColor: preferences.composeTextColor ?? "",
+          lineHeight: preferences.composeLineHeight || "1.65",
+        });
         setFolderOrder(preferences.folderOrder ?? {});
         setWorkbenchPreferenceReady(true);
       })
@@ -696,6 +725,43 @@ export default function App({
   // away. The background sweep fills previews from the oldest UID upwards, so
   // on a big archive the top of the list stays blank for days; ask for the
   // newest N once per folder visit instead.
+  // Bounded LRU caches for instant folder switches and 0ms re-opening of read mail.
+  const pageCacheRef = useRef<Map<string, MailPage>>(new Map());
+  const detailCacheRef = useRef<
+    Map<string, { detail: Detail; approxBytes: number }>
+  >(new Map());
+  const detailCacheBytesRef = useRef(0);
+  const putPageCache = (scope: string, snapshot: MailPage) => {
+    const cache = pageCacheRef.current;
+    cache.delete(scope);
+    cache.set(scope, snapshot);
+    while (cache.size > 16) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
+  const putDetailCache = (value: Detail) => {
+    if (!value.mail.hash) return;
+    const key = `${value.mail.id}\0${value.mail.hash}`;
+    const approxBytes = (value.html?.length || 0) + (value.mail.body?.length || 0);
+    if (approxBytes > 6 * 1024 * 1024) return;
+    const cache = detailCacheRef.current;
+    const prev = cache.get(key);
+    if (prev) {
+      detailCacheBytesRef.current -= prev.approxBytes;
+      cache.delete(key);
+    }
+    cache.set(key, { detail: value, approxBytes });
+    detailCacheBytesRef.current += approxBytes;
+    while (cache.size > 32 || detailCacheBytesRef.current > 12 * 1024 * 1024) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      const removed = cache.get(oldest);
+      cache.delete(oldest);
+      if (removed) detailCacheBytesRef.current -= removed.approxBytes;
+    }
+  };
   const previewFilled = useRef<Set<string>>(new Set());
   const previewInFlight = useRef<Set<string>>(new Set());
   const previewRetryAfter = useRef<Map<string, number>>(new Map());
@@ -758,6 +824,10 @@ export default function App({
           } else {
             previewRetryAfter.current.delete(key);
             previewFilled.current.add(key);
+            if (previewFilled.current.size > 128) {
+              const oldest = previewFilled.current.values().next().value;
+              if (oldest !== undefined) previewFilled.current.delete(oldest);
+            }
           }
           return result.filled;
         } catch {
@@ -874,6 +944,17 @@ export default function App({
     }
     const seq = ++request.current;
     const currentQuery = queryRef.current;
+    const targetScope = queryScope(currentQuery);
+    const cachedPage =
+      dataScope.current !== targetScope
+        ? pageCacheRef.current.get(targetScope)
+        : undefined;
+    if (cachedPage) {
+      dataScope.current = targetScope;
+      dataRef.current = cachedPage;
+      setData(cachedPage);
+      setLoading(false);
+    }
     const settledChanges = new Map(localChanges.current);
     try {
       const value = await mailPage({ ...currentQuery, limit: 200 });
@@ -885,7 +966,7 @@ export default function App({
       }
       if (seq === request.current && currentQuery === queryRef.current) {
         const same =
-          dataScope.current === queryScope(currentQuery) &&
+          dataScope.current === targetScope &&
           dataRef.current.revision === value.revision;
         const previous = dataRef.current;
         const merged =
@@ -908,8 +989,9 @@ export default function App({
           )
             localChanges.current.delete(id);
         }
-        dataScope.current = queryScope(currentQuery);
+        dataScope.current = targetScope;
         dataRef.current = merged;
+        putPageCache(targetScope, merged);
         setData(merged);
       }
       const reading = selectionRef.current;
@@ -992,7 +1074,14 @@ export default function App({
     // Keep its content during list refreshes, and clear only on selection changes.
     setDetail((current) => (current?.mail.id === selected ? current : null));
     setDetailError(null);
-    if (selected)
+    if (selected) {
+      const listedMail = dataRef.current.messages.find((m) => m.id === selected);
+      if (listedMail?.hash && detailRetry === 0) {
+        const hit = detailCacheRef.current.get(
+          `${selected}\0${listedMail.hash}`,
+        );
+        if (hit) setDetail(hit.detail);
+      }
       void call<Detail>("mail_detail", { id: selected })
         .then((d) => {
           if (live) {
@@ -1006,14 +1095,16 @@ export default function App({
               setDetailRetry((n) => n + 1);
               return;
             }
-            setDetail({
+            const nextDetail: Detail = {
               ...d,
               mail: {
                 ...metadata,
                 body: d.mail.body,
                 hasAttachments: d.mail.hasAttachments,
               },
-            });
+            };
+            putDetailCache(nextDetail);
+            setDetail(nextDetail);
             if (notificationReading.current === d.mail.id) {
               notificationReading.current = "";
               if (!d.mail.isRead)
@@ -1029,6 +1120,7 @@ export default function App({
             toast.error(String(e));
           }
         });
+    }
     return () => {
       live = false;
     };
@@ -1042,9 +1134,12 @@ export default function App({
     const metadataAtStart = refreshedReaderMetadata.current;
     setHeaderMail((current) => (current?.id === selected ? current : null));
     const listed = dataRef.current.messages.find((m) => m.id === selected);
-    if (listed) setHeaderMail(listed);
-    // Header metadata is local and cheap; this also covers messages opened
-    // from notifications before the current list has caught up.
+    if (listed) {
+      setHeaderMail(listed);
+      return;
+    }
+    // Header metadata is local and cheap; only needed when the list does not
+    // already contain the message (e.g., opened from a notification).
     void call<Mail>("mail_metadata", { id: selected })
       .then((mail) => {
         if (live && refreshedReaderMetadata.current === metadataAtStart)
@@ -1305,6 +1400,39 @@ export default function App({
       toast.error(String(error));
     } finally {
       setSavingQuotePreference(false);
+    }
+  }
+  const autoLoadedAccountsKey = data.accounts.map((a) => a.id).join("\0");
+  useEffect(() => {
+    for (const account of data.accounts) {
+      if (!foldersFetchedInSession.current.has(account.id)) {
+        void loadFolders(account.id);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLoadedAccountsKey]);
+  async function changeComposeDefaults(next: ReadingComposeDefaults) {
+    if (savingComposeDefaults || !workbenchPreferenceReady) return;
+    const previous = composeDefaults;
+    setComposeDefaults(next);
+    setSavingComposeDefaults(true);
+    try {
+      const preferences = await call<Preferences>("get_preferences");
+      await call("save_preferences", {
+        preferences: {
+          ...preferences,
+          previewLines: next.previewLines,
+          composeFontFamily: next.fontFamily ?? "",
+          composeFontSize: next.fontSize ?? 14,
+          composeTextColor: next.textColor ?? "",
+          composeLineHeight: next.lineHeight ?? "1.65",
+        },
+      });
+    } catch (error) {
+      setComposeDefaults(previous);
+      toast.error(String(error));
+    } finally {
+      setSavingComposeDefaults(false);
     }
   }
   const compose = useCallback(
@@ -1655,12 +1783,32 @@ export default function App({
             ? String(m.isRead)
             : action === "star"
               ? String(m.starred)
-              : action === "trash"
-                ? String(m.trashed)
-                : m.localFolder,
+              : action === "pin"
+                ? String(Boolean(m.pinned))
+                : action === "trash"
+                  ? String(m.trashed)
+                  : m.localFolder,
       }));
     try {
-      for (const id of ids) await updateMail(id, action, value);
+      if (action === "pin" && value === "false" && !whole && grouped) {
+        const threadIds = await Promise.all(
+          ids.map((id) =>
+            call<Mail[]>("mail_conversation", { id }).catch(() => []),
+          ),
+        );
+        const allIds = [
+          ...new Set([
+            ...ids,
+            ...threadIds.flat().filter((m) => m.pinned).map((m) => m.id),
+          ]),
+        ];
+        for (const id of allIds) await updateMail(id, action, value);
+      } else {
+        for (const id of ids) await updateMail(id, action, value);
+      }
+      pageCacheRef.current.clear();
+      detailCacheRef.current.clear();
+      detailCacheBytesRef.current = 0;
       await refresh();
       setChecked([]);
       toast.success(t("app.messageUpdated"), {
@@ -1671,6 +1819,9 @@ export default function App({
               try {
                 for (const old of before)
                   await updateMail(old.id, action, old.value);
+                pageCacheRef.current.clear();
+                detailCacheRef.current.clear();
+                detailCacheBytesRef.current = 0;
                 await refresh();
               } catch (e) {
                 toast.error(String(e));
@@ -2072,6 +2223,7 @@ export default function App({
     } finally {
       setSyncing(false);
       setSyncEmail("");
+      pageCacheRef.current.clear();
       void refresh();
     }
   }
@@ -2084,6 +2236,7 @@ export default function App({
         folder: "INBOX",
       });
       toast.success(t("mail.sync.mailCheckedNewMessages", { value0: count }));
+      pageCacheRef.current.clear();
       await refresh();
     } catch (error) {
       toast.error(String(error), { duration: 8000 });
@@ -2118,6 +2271,7 @@ export default function App({
     setSyncingAll(true);
     try {
       const outcome = await call<SyncAllOutcome>("sync_all_folders");
+      pageCacheRef.current.clear();
       await refresh();
       if (stopAllRequested.current || outcome.status === "cancelled") {
         toast.info(
@@ -2174,9 +2328,6 @@ export default function App({
       ...all.filter((folder) => folder.accountId !== accountId),
       ...folders,
     ]);
-    setExpandedAccounts((ids) =>
-      ids.includes(accountId) ? ids : [...ids, accountId],
-    );
   }
   function chooseRemoteFolderAction(
     folder: RemoteFolder,
@@ -3429,297 +3580,198 @@ export default function App({
                       accountDrag?.scope === "sidebar" &&
                       accountDrag.sourceId === a.id;
                     const colorIndex = accountColorIndex.get(a.id) ?? i % 4;
+                    const accountMenuItems = (
+                      <>
+                        <ContextMenuItem
+                          onSelect={() => {
+                            setEditingAccount(a);
+                            setAccountDialog(true);
+                          }}
+                        >
+                          {t("account.editAccountSettings")}
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          disabled={
+                            publicPreview ||
+                            demo ||
+                            !a.enabled ||
+                            a.protocol !== "imap"
+                          }
+                          onSelect={() => setCreateRemoteFolderAccount(a)}
+                        >
+                          {t("account.createRemoteFolder")}
+                        </ContextMenuItem>
+                        {a.protocol === "imap" && (
+                          <ContextMenuItem
+                            onSelect={() => setMappingAccount(a)}
+                          >
+                            {t("mail.folder.specialFolders")}
+                          </ContextMenuItem>
+                        )}
+                        <ContextMenuItem
+                          disabled={
+                            publicPreview || demo || !a.enabled || syncing
+                          }
+                          onSelect={() => void syncAccount(a)}
+                        >
+                          {t("account.checkNow")}
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          disabled={publicPreview || demo || reconLoading}
+                          onSelect={() => void openRecon(a)}
+                        >
+                          {t("account.reconcile")}
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          disabled={publicPreview || demo}
+                          onSelect={() => void toggleAccount(a)}
+                        >
+                          {a.enabled
+                            ? t("mail.sync.pauseMailChecks")
+                            : t("mail.sync.enableMailChecks")}
+                        </ContextMenuItem>
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          onSelect={() => {
+                            setRetentionIntro(false);
+                            setRetentionAccount(a);
+                          }}
+                        >
+                          {t("archive.localStorageSettings")}
+                        </ContextMenuItem>
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          variant="destructive"
+                          onSelect={() => setRemovingAccount(a)}
+                        >
+                          {t("mail.list.removeAccount")}
+                        </ContextMenuItem>
+                      </>
+                    );
+                    const hasFlatFolders =
+                      !folderErrors[a.id] && foldersForAccount.length > 0;
                     return (
                       <div
                         key={a.id}
-                        className="account-nav-group"
+                        className="account-nav-group account-nav-flat"
                         data-account-drag-id={a.id}
                         data-drag-ghost={dragging ? "true" : undefined}
                       >
-                        <Collapsible
-                          open={expandedAccounts.includes(a.id)}
-                          onOpenChange={(open) => {
-                            setExpandedAccounts((ids) =>
-                              open
-                                ? ids.includes(a.id)
-                                  ? ids
-                                  : [...ids, a.id]
-                                : ids.filter((id) => id !== a.id),
-                            );
-                            if (open) void loadFolders(a.id);
-                          }}
-                        >
+                        {hasFlatFolders ? (
+                          <div className="remote-folder-list">
+                            <RemoteFolderList
+                              folders={foldersForAccount}
+                              order={folderOrder[a.id] ?? []}
+                              onReorder={(names) => saveFolderOrder(a.id, names)}
+                              accountPrefix={a.name}
+                              accountColor={colorIndex}
+                              accountMenuItems={accountMenuItems}
+                              selected={
+                                query.accountId === a.id
+                                  ? query.remoteFolder || ""
+                                  : ""
+                              }
+                              selectedTree={!!query.remoteFolderTree}
+                              starredSelected={
+                                query.accountId === a.id &&
+                                query.view === "starred"
+                              }
+                              unread={remoteFolderUnreadByAccount[a.id] || {}}
+                              starredUnread={
+                                accountStarredUnreadByAccount[a.id] || 0
+                              }
+                              onSelect={(name, tree, delimiter) =>
+                                void openRemoteFolder(a.id, name, tree, delimiter)
+                              }
+                              onSelectStarred={() => navigate("starred", a.id)}
+                              onMarkRead={(name, tree, delimiter, starred) =>
+                                void markRemoteFolderRead(
+                                  a.id,
+                                  name,
+                                  tree,
+                                  delimiter,
+                                  starred,
+                                )
+                              }
+                              onRenameFolder={
+                                publicPreview || demo
+                                  ? undefined
+                                  : (folder) =>
+                                      chooseRemoteFolderAction(folder, "rename")
+                              }
+                              onDeleteFolder={
+                                publicPreview || demo
+                                  ? undefined
+                                  : (folder) =>
+                                      chooseRemoteFolderAction(folder, "delete")
+                              }
+                            />
+                          </div>
+                        ) : (
                           <ContextMenu>
                             <ContextMenuTrigger asChild>
                               <div
-                                className={`account-navigation ${page === "mail" && query.accountId === a.id && !query.folder && !query.remoteFolder && query.view !== "starred" ? "active" : ""}`}
+                                className="flat-account-fallback"
                                 onPointerDown={(event) =>
                                   beginAccountDrag(event, "sidebar", a.id)
                                 }
-                                onClickCapture={(event) => {
-                                  if (
-                                    suppressedAccountClick.current !== a.id ||
-                                    event.detail === 0
-                                  )
-                                    return;
-                                  suppressedAccountClick.current = null;
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                }}
                               >
-                                <CollapsibleTrigger asChild>
-                                  <Button
-                                    variant="ghost"
-                                    className="nav-item account-item"
-                                    onClick={() => navigate("all", a.id)}
-                                  >
-                                    <span
-                                      className={`account-dot color-${colorIndex}`}
-                                    />
-                                    <span>
-                                      <span
-                                        className="account-text"
-                                        ref={accountTextFade}
-                                        title={a.name}
-                                      >
-                                        <span>{a.name}</span>
-                                      </span>
-                                      <small
-                                        className="account-text"
-                                        ref={accountTextFade}
-                                        title={a.email}
-                                      >
-                                        <span>{a.email}</span>
-                                      </small>
-                                    </span>
-                                    {!a.enabled && (
-                                      <PauseCircle
-                                        size={13}
-                                        className="paused-account-icon shrink-0 text-muted-foreground"
-                                        aria-label={t("account.paused")}
-                                      />
-                                    )}
-                                  </Button>
-                                </CollapsibleTrigger>
-                                {sidebarAccountError(a, serverFolders) && (
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <Button
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        data-no-account-drag=""
-                                        onClick={() => {
-                                          setSettingsSection("tasks");
-                                          setPage("settings");
-                                        }}
-                                        aria-label={t("mail.sync.mailFailed", {
-                                          value0: a.name,
-                                        })}
-                                      >
-                                        <AlertCircle
-                                          size={14}
-                                          className="text-destructive"
-                                        />
-                                      </Button>
-                                    </TooltipTrigger>
-                                    <TooltipContent
-                                      side="right"
-                                      className="max-w-80 break-words"
-                                    >
-                                      <p>{a.email}</p>
-                                      <p>
-                                        {sidebarAccountError(a, serverFolders)}
-                                      </p>
-                                    </TooltipContent>
-                                  </Tooltip>
-                                )}
-                                <CollapsibleTrigger asChild>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-sm"
-                                    data-no-account-drag=""
-                                    aria-label={t(
-                                      "mail.folder.expandServerFolders",
-                                      {
-                                        value0: a.name,
-                                      },
-                                    )}
-                                    title={t("mail.folder.serverFolders")}
-                                  >
-                                    <ChevronRight
-                                      size={13}
-                                      className={
-                                        expandedAccounts.includes(a.id)
-                                          ? "rotate-90"
-                                          : ""
-                                      }
-                                    />
-                                  </Button>
-                                </CollapsibleTrigger>
-                              </div>
-                            </ContextMenuTrigger>
-                            <ContextMenuContent className="w-56">
-                              <ContextMenuItem
-                                onSelect={() => {
-                                  setEditingAccount(a);
-                                  setAccountDialog(true);
-                                }}
-                              >
-                                {t("account.editAccountSettings")}
-                              </ContextMenuItem>
-                              <ContextMenuItem
-                                disabled={
-                                  publicPreview ||
-                                  demo ||
-                                  !a.enabled ||
-                                  a.protocol !== "imap"
-                                }
-                                onSelect={() => setCreateRemoteFolderAccount(a)}
-                              >
-                                {t("account.createRemoteFolder")}
-                              </ContextMenuItem>
-                              {a.protocol === "imap" && (
-                                <ContextMenuItem
-                                  onSelect={() => setMappingAccount(a)}
+                                <Button
+                                  variant="ghost"
+                                  className={`nav-item folder-item ${page === "mail" && query.accountId === a.id && !query.folder && !query.remoteFolder && query.view !== "starred" ? "active" : ""}`}
+                                  title={a.email}
+                                  onClick={() => navigate("all", a.id)}
                                 >
-                                  {t("mail.folder.specialFolders")}
-                                </ContextMenuItem>
-                              )}
-                              <ContextMenuItem
-                                disabled={
-                                  publicPreview || demo || !a.enabled || syncing
-                                }
-                                onSelect={() => void syncAccount(a)}
-                              >
-                                {t("account.checkNow")}
-                              </ContextMenuItem>
-                              <ContextMenuItem
-                                disabled={publicPreview || demo || reconLoading}
-                                onSelect={() => void openRecon(a)}
-                              >
-                                {t("account.reconcile")}
-                              </ContextMenuItem>
-                              <ContextMenuItem
-                                disabled={publicPreview || demo}
-                                onSelect={() => void toggleAccount(a)}
-                              >
-                                {a.enabled
-                                  ? t("mail.sync.pauseMailChecks")
-                                  : t("mail.sync.enableMailChecks")}
-                              </ContextMenuItem>
-                              <ContextMenuSeparator />
-                              <ContextMenuItem
-                                onSelect={() => {
-                                  setRetentionIntro(false);
-                                  setRetentionAccount(a);
-                                }}
-                              >
-                                {t("archive.localStorageSettings")}
-                              </ContextMenuItem>
-                              <ContextMenuSeparator />
-                              <ContextMenuItem
-                                variant="destructive"
-                                onSelect={() => setRemovingAccount(a)}
-                              >
-                                {t("mail.list.removeAccount")}
-                              </ContextMenuItem>
-                            </ContextMenuContent>
-                          </ContextMenu>
-                          <CollapsibleContent className="remote-folder-list">
-                            {folderLoading.includes(a.id) ? (
-                              <div
-                                role="status"
-                                aria-label={t(
-                                  "mail.folder.loadingServerFolders",
-                                )}
-                              >
-                                <Skeleton className="h-6 mb-2" />
-                                <Skeleton className="h-6" />
-                              </div>
-                            ) : (
-                              <>
+                                  <span
+                                    className={`account-dot account-dot-inline color-${colorIndex}`}
+                                  />
+                                  <span className="truncate">{a.name}</span>
+                                  {!a.enabled && (
+                                    <PauseCircle
+                                      size={13}
+                                      className="paused-account-icon shrink-0 text-muted-foreground"
+                                      aria-label={t("account.paused")}
+                                    />
+                                  )}
+                                </Button>
                                 {folderErrors[a.id] ? (
                                   <Button
                                     variant="ghost"
-                                    size="sm"
+                                    size="icon-xs"
+                                    aria-label={t("app.loadRetryFailed")}
                                     onClick={() =>
                                       void loadFolders(a.id, { force: true })
                                     }
                                   >
-                                    {t("app.loadRetryFailed")}
+                                    <RefreshCw size={12} />
                                   </Button>
                                 ) : (
-                                  <RemoteFolderList
-                                    folders={foldersForAccount}
-                                    order={folderOrder[a.id] ?? []}
-                                    onReorder={(names) =>
-                                      saveFolderOrder(a.id, names)
-                                    }
-                                    selected={
-                                      query.accountId === a.id
-                                        ? query.remoteFolder || ""
-                                        : ""
-                                    }
-                                    selectedTree={!!query.remoteFolderTree}
-                                    starredSelected={
-                                      query.accountId === a.id &&
-                                      query.view === "starred"
-                                    }
-                                    unread={
-                                      remoteFolderUnreadByAccount[a.id] || {}
-                                    }
-                                    starredUnread={
-                                      accountStarredUnreadByAccount[a.id] || 0
-                                    }
-                                    onSelect={(name, tree, delimiter) =>
-                                      void openRemoteFolder(
-                                        a.id,
-                                        name,
-                                        tree,
-                                        delimiter,
-                                      )
-                                    }
-                                    onSelectStarred={() =>
-                                      navigate("starred", a.id)
-                                    }
-                                    onMarkRead={(
-                                      name,
-                                      tree,
-                                      delimiter,
-                                      starred,
-                                    ) =>
-                                      void markRemoteFolderRead(
-                                        a.id,
-                                        name,
-                                        tree,
-                                        delimiter,
-                                        starred,
-                                      )
-                                    }
-                                    onRenameFolder={
-                                      publicPreview || demo
-                                        ? undefined
-                                        : (folder) =>
-                                            chooseRemoteFolderAction(
-                                              folder,
-                                              "rename",
-                                            )
-                                    }
-                                    onDeleteFolder={
-                                      publicPreview || demo
-                                        ? undefined
-                                        : (folder) =>
-                                            chooseRemoteFolderAction(
-                                              folder,
-                                              "delete",
-                                            )
-                                    }
-                                  />
+                                  sidebarAccountError(a, serverFolders) && (
+                                    <Button
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      onClick={() => {
+                                        setSettingsSection("tasks");
+                                        setPage("settings");
+                                      }}
+                                      aria-label={t("mail.sync.mailFailed", {
+                                        value0: a.name,
+                                      })}
+                                    >
+                                      <AlertCircle
+                                        size={14}
+                                        className="text-destructive"
+                                      />
+                                    </Button>
+                                  )
                                 )}
-                              </>
-                            )}
-                          </CollapsibleContent>
-                        </Collapsible>
+                              </div>
+                            </ContextMenuTrigger>
+                            <ContextMenuContent className="w-56">
+                              {accountMenuItems}
+                            </ContextMenuContent>
+                          </ContextMenu>
+                        )}
                       </div>
                     );
                   })}
@@ -4537,6 +4589,12 @@ export default function App({
                     <div className="settings-section-heading">
                       <h2>{t("reader.readingComposing")}</h2>
                     </div>
+                    <ComposeDefaultsSettings
+                      value={composeDefaults}
+                      ready={workbenchPreferenceReady}
+                      saving={savingComposeDefaults}
+                      onChange={(next) => void changeComposeDefaults(next)}
+                    />
                     <ComposeQuoteSettings
                       englishQuoteHeader={englishQuoteHeader}
                       ready={workbenchPreferenceReady}
@@ -5151,7 +5209,18 @@ export default function App({
                       </Button>
                     </div>
                   )}
-                  <div className="mail-rows" ref={mailListScrollFade}>
+                  <div
+                    className="mail-rows"
+                    ref={mailListScrollFade}
+                    data-preview-lines={composeDefaults.previewLines}
+                    style={
+                      {
+                        "--mail-preview-lines": String(
+                          composeDefaults.previewLines,
+                        ),
+                      } as CSSProperties
+                    }
+                  >
                     {loading ? (
                       <MailListSkeleton />
                     ) : data.messages.length ? (
@@ -5610,6 +5679,20 @@ export default function App({
                               <DropdownMenuLabel>
                                 {t("archive.localMessageActions")}
                               </DropdownMenuLabel>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  void mutate(
+                                    [activeMail.id],
+                                    "pin",
+                                    String(!activeMail.pinned),
+                                  )
+                                }
+                              >
+                                {activeMail.pinned ? <PinOff /> : <Pin />}
+                                {activeMail.pinned
+                                  ? t("mail.unpin")
+                                  : t("mail.pin")}
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onSelect={() =>
                                   openTagManager([activeMail.id], grouped, [
@@ -6115,6 +6198,7 @@ export default function App({
       <ComposeDialog
         dark={dark}
         englishQuoteHeader={englishQuoteHeader}
+        composeDefaults={composeDefaults}
         draft={draft}
         onClose={() => {
           setDraft(null);
