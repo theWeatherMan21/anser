@@ -335,11 +335,16 @@ it("keeps icon-only cancel, retry and hide actions working without applying canc
   expect(mock.docs[0].querySelector("[data-anser-translation]")).toBeNull();
   await act(async () => current([{ id: "p0_t0", text: "你好" }]));
   expect(mock.docs[0].body.textContent).toBe("Hello你好");
-  expect(actions.querySelectorAll("button")).toHaveLength(2);
+  expect(actions.querySelectorAll("button")).toHaveLength(3);
+  expect(
+    actions.querySelector('button[aria-label="翻译目标语言"]'),
+  ).not.toBeNull();
   expect(
     actions.querySelector('button[aria-label="生成邮件摘要"]'),
   ).not.toBeNull();
-  expect(actions.querySelector("button")?.textContent).toBe("");
+  expect(actions.querySelector('button[aria-label="隐藏译文"]')?.textContent).toBe(
+    "",
+  );
   await click("隐藏译文");
   expect(mock.docs[0].body.textContent).toBe("Hello");
   expect(actions.querySelector('button[aria-label="翻译"]')).not.toBeNull();
@@ -475,4 +480,57 @@ it("summarizes only the selected message, reopens a cached result and ignores la
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("renders per-message translation controls that translate only the latest reply without quoted history and supports target language switching", async () => {
+  const messageHeader = document.createElement("div");
+  document.body.append(messageHeader);
+  const html =
+    "<p>Latest reply only.</p>" +
+    '<div class="gmail_quote"><p>Quoted history that should be skipped.</p></div>';
+  await act(async () =>
+    root.render(
+      <MailSummaryLayer>
+        <div className="test-mail-scroll">
+          <TranslatableMailBody
+            html={html}
+            mailId="reply-mail"
+            subject="Original subject"
+            subjectContainer={actions}
+            mailDate="2026-12-23T21:07:35+08:00"
+            body=""
+            actionsContainer={actions}
+            messageActionsContainer={messageHeader}
+            onOpenLink={() => {}}
+          />
+        </div>
+      </MailSummaryLayer>,
+    ),
+  );
+  // Both top header and per-message header expose target language selection.
+  expect(
+    actions.querySelector('button[aria-label="翻译目标语言"]'),
+  ).not.toBeNull();
+  expect(
+    messageHeader.querySelector('button[aria-label="翻译目标语言"]'),
+  ).not.toBeNull();
+
+  // Clicking the per-message button translates ONLY the latest reply (excludes .gmail_quote & subject).
+  const msgBtn = messageHeader.querySelector<HTMLButtonElement>(
+    'button[aria-label="翻译本封邮件（仅最新回复）"]',
+  )!;
+  expect(msgBtn).not.toBeNull();
+  await act(async () => msgBtn.click());
+  const msgCall = mock.call.mock.calls.find(
+    (c) => c[0] === "translate_mail_parts",
+  )![1];
+  expect(msgCall.targetLanguage).toBe("zh-CN");
+  expect(msgCall.parts).toEqual([{ id: "p0_t0", text: "Latest reply only." }]);
+  await act(async () =>
+    pending!([{ id: "p0_t0", text: "仅翻译最新回复。" }]),
+  );
+  expect(mock.docs[0].body.textContent).toContain("仅翻译最新回复。");
+  expect(mock.docs[0].body.textContent).not.toContain("Quoted history that should be skipped.仅");
+  expect(actions.querySelector(".mail-subject-translation")).toBeNull();
+  messageHeader.remove();
 });

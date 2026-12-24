@@ -13,7 +13,9 @@ import {
 import { useTheme } from "@/lib/theme";
 import { call } from "@/lib/api";
 import {
+  getCachedTranslationLanguage,
   planMailTranslation,
+  setCachedTranslationLanguage,
   subjectTranslationParts,
   translationBatches,
   translationLanguages,
@@ -25,6 +27,8 @@ import type { WorkItem } from "@/lib/workbench";
 import { useMailOverlayHost, useMailSummary } from "./mail-summary";
 import { MailContent } from "./mail-content";
 import { Button } from "./ui/button";
+import { Select, SelectContent, SelectGroup, SelectTrigger } from "./ui/select";
+import { SelectOption } from "./ui/select-field";
 import {
   Tooltip,
   TooltipContent,
@@ -33,6 +37,21 @@ import {
 } from "./ui/tooltip";
 
 type Plan = ReturnType<typeof planMailTranslation>;
+type TranslationScope = {
+  latestReplyOnly: boolean;
+  includeSubject: boolean;
+  overlayMode: "top" | "local";
+};
+const TOP_SCOPE: TranslationScope = {
+  latestReplyOnly: false,
+  includeSubject: true,
+  overlayMode: "top",
+};
+const MESSAGE_SCOPE: TranslationScope = {
+  latestReplyOnly: true,
+  includeSubject: false,
+  overlayMode: "local",
+};
 export function TranslatableMailBody({
   html,
   body,
@@ -41,6 +60,7 @@ export function TranslatableMailBody({
   subject = "",
   subjectContainer,
   actionsContainer,
+  messageActionsContainer = null,
   mailId,
   mailDate,
   onAddWorkItem,
@@ -52,6 +72,7 @@ export function TranslatableMailBody({
   onAddWorkItem?: (item: WorkItem) => void;
   onBodyReady?: () => void;
   actionsContainer: HTMLElement | null;
+  messageActionsContainer?: HTMLElement | null;
   html: string;
   body: string;
   title?: string;
@@ -84,7 +105,10 @@ export function TranslatableMailBody({
   const [translatedSubject, setTranslatedSubject] = useState("");
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [error, setError] = useState("");
-  const [language, setLanguage] = useState("zh-CN");
+  const [language, setLanguage] = useState(() => getCachedTranslationLanguage());
+  const userSelectedLanguage = useRef(false);
+  const lastScope = useRef<TranslationScope>(TOP_SCOPE);
+  const [overlayMode, setOverlayMode] = useState<"top" | "local">("top");
   const { dark } = useTheme();
   const [originalColors, setOriginalColors] = useState(false);
   const cancel = useCallback(() => {
@@ -121,9 +145,17 @@ export function TranslatableMailBody({
     [reset],
   );
   useEffect(() => {
-    window.addEventListener("anser-translation-config-changed", reset);
+    const onConfigChanged = () => {
+      reset();
+      userSelectedLanguage.current = false;
+      setLanguage(getCachedTranslationLanguage());
+    };
+    window.addEventListener("anser-translation-config-changed", onConfigChanged);
     return () => {
-      window.removeEventListener("anser-translation-config-changed", reset);
+      window.removeEventListener(
+        "anser-translation-config-changed",
+        onConfigChanged,
+      );
       cancel();
       plan.current?.dispose();
     };
@@ -133,9 +165,25 @@ export function TranslatableMailBody({
     documentReady(plain.current?.ownerDocument || null);
     return () => documentReady(null);
   }, [html, body, documentReady]);
-  async function translate() {
+  async function translate(
+    options: Partial<TranslationScope> & { targetLanguage?: string } = {},
+  ) {
     if (!aiEnabled) return;
+    const scope: TranslationScope = {
+      latestReplyOnly:
+        options.latestReplyOnly ?? lastScope.current.latestReplyOnly,
+      includeSubject:
+        options.includeSubject ??
+        (options.latestReplyOnly !== undefined
+          ? !options.latestReplyOnly
+          : lastScope.current.includeSubject),
+      overlayMode:
+        options.overlayMode ??
+        (options.latestReplyOnly ? "local" : "top"),
+    };
+    lastScope.current = scope;
     reset();
+    setOverlayMode(scope.overlayMode);
     const current = generation.current;
     const active = () => generation.current === current;
     const currentDoc = doc.current;
@@ -148,17 +196,23 @@ export function TranslatableMailBody({
       if (!active()) return;
       if (!config)
         throw new Error(t("reader.translation.saveModelConfigurationSettings"));
-      setLanguage(config.targetLanguage);
+      if (config.targetLanguage) {
+        setCachedTranslationLanguage(config.targetLanguage);
+      }
+      const effectiveLanguage =
+        options.targetLanguage ??
+        (userSelectedLanguage.current ? language : config.targetLanguage);
+      setLanguage(effectiveLanguage);
       const next = planMailTranslation(
         currentDoc,
-        config.targetLanguage,
+        effectiveLanguage,
         html ? undefined : plain.current!,
+        { latestReplyOnly: scope.latestReplyOnly },
       );
       plan.current = next;
-      const subjectParts = subjectTranslationParts(
-        subject,
-        config.targetLanguage,
-      );
+      const subjectParts = scope.includeSubject
+        ? subjectTranslationParts(subject, effectiveLanguage)
+        : [];
       const allParts = [...subjectParts, ...next.parts];
       if (!allParts.length)
         throw new Error(t("reader.translation.noVisibleBodyText"));
@@ -172,7 +226,12 @@ export function TranslatableMailBody({
         request.current = requestId;
         const translated = await call<TranslationPart[]>(
           "translate_mail_parts",
-          { requestId, revision: config.revision, parts },
+          {
+            requestId,
+            revision: config.revision,
+            parts,
+            targetLanguage: effectiveLanguage,
+          },
         );
         if (!active()) return;
         request.current = "";
@@ -201,6 +260,17 @@ export function TranslatableMailBody({
       }
     }
   }
+  function handleTargetLanguageChange(
+    nextLanguage: string,
+    scope: TranslationScope,
+  ) {
+    if (!(nextLanguage in translationLanguages)) return;
+    userSelectedLanguage.current = true;
+    setLanguage(nextLanguage);
+    if (shown && !busy) {
+      void translate({ ...scope, targetLanguage: nextLanguage });
+    }
+  }
   const actionLabel = busy
     ? t("reader.translation.cancelTranslation")
     : error
@@ -208,6 +278,13 @@ export function TranslatableMailBody({
       : shown
         ? t("reader.translation.hideTranslation")
         : t("reader.translation.translate");
+  const messageActionLabel = busy
+    ? t("reader.translation.cancelTranslation")
+    : error
+      ? t("reader.translation.retryTranslation")
+      : shown
+        ? t("reader.translation.hideTranslation")
+        : t("reader.translation.translateLatestReply");
   const status = busy
     ? t("reader.translation.translating", {
         value0: progress.done,
@@ -217,7 +294,7 @@ export function TranslatableMailBody({
       ? error
       : shown
         ? t("reader.translation.textSegments", {
-            value0: translationLanguages[language],
+            value0: translationLanguages[language] ?? language,
             value1: progress.done,
             value2: progress.total,
           })
@@ -249,7 +326,7 @@ export function TranslatableMailBody({
       data-mail-translation-state="error"
       aria-label={`${error} · ${t("reader.translation.retryTranslation")}`}
       title={error}
-      onClick={() => void translate()}
+      onClick={() => void translate(lastScope.current)}
     >
       <RotateCcw aria-hidden="true" />
       <span className="mail-status-detail">{error}</span>
@@ -258,6 +335,105 @@ export function TranslatableMailBody({
       </span>
     </Button>
   ) : null;
+  const renderTranslationControls = (
+    scope: TranslationScope,
+    idleLabel: string,
+    inline: boolean,
+  ) => (
+    <div
+      className={
+        inline
+          ? "mail-translate-group mail-translate-group-inline"
+          : "mail-translate-group"
+      }
+    >
+      <Select
+        value={language}
+        disabled={!ready || encrypted || busy}
+        onValueChange={(nextLanguage) =>
+          handleTargetLanguageChange(nextLanguage, scope)
+        }
+      >
+        <SelectTrigger
+          size="sm"
+          className="mail-translate-lang-trigger"
+          aria-label={t("reader.translation.targetLanguage")}
+        >
+          <span>{translationLanguages[language] ?? language}</span>
+        </SelectTrigger>
+        <SelectContent position="popper" align="end">
+          <SelectGroup>
+            {Object.entries(translationLanguages).map(([value, label]) => (
+              <SelectOption key={value} value={value}>
+                {label}
+              </SelectOption>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+      {shown && error && !busy && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("reader.translation.hideTranslation")}
+              onClick={reset}
+            >
+              <EyeOff aria-hidden="true" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {t("reader.translation.hideTranslation")}
+          </TooltipContent>
+        </Tooltip>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>
+            <Button
+              variant={shown && !busy && !error ? "secondary" : "ghost"}
+              size="icon-sm"
+              aria-label={
+                encrypted
+                  ? t("reader.translation.encryptedMessagesNotSent")
+                  : idleLabel
+              }
+              aria-pressed={shown}
+              disabled={!ready || encrypted}
+              onClick={() => {
+                if (encrypted) return;
+                if (busy) {
+                  cancel();
+                  setBusy(false);
+                  setError(
+                    t("reader.translation.canceledCompletedParagraphsRemain"),
+                  );
+                } else if (shown && !error) reset();
+                else void translate(scope);
+              }}
+            >
+              {busy ? (
+                <LoaderCircle aria-hidden="true" className="animate-spin" />
+              ) : error ? (
+                <RotateCcw aria-hidden="true" />
+              ) : (
+                <Languages aria-hidden="true" />
+              )}
+            </Button>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>
+          {encrypted
+            ? t("reader.translation.encryptedMessagesNotSent")
+            : status
+              ? `${status} · ${idleLabel}`
+              : idleLabel}
+        </TooltipContent>
+      </Tooltip>
+    </div>
+  );
+  const useTopOverlay = overlayMode === "top" && !!overlayHost;
   const subjectTranslation = aiEnabled &&
     translatedSubject &&
     translatedSubject !== subject.trim() && (
@@ -308,73 +484,7 @@ export function TranslatableMailBody({
               )}
               {aiEnabled && (
                 <>
-                  {shown && error && !busy && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t("reader.translation.hideTranslation")}
-                          onClick={reset}
-                        >
-                          <EyeOff aria-hidden="true" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        {t("reader.translation.hideTranslation")}
-                      </TooltipContent>
-                    </Tooltip>
-                  )}
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span>
-                        <Button
-                          variant={
-                            shown && !busy && !error ? "secondary" : "ghost"
-                          }
-                          size="icon-sm"
-                          aria-label={
-                            encrypted
-                              ? t("reader.translation.encryptedMessagesNotSent")
-                              : actionLabel
-                          }
-                          aria-pressed={shown}
-                          disabled={!ready || encrypted}
-                          onClick={() => {
-                            if (encrypted) return;
-                            if (busy) {
-                              cancel();
-                              setBusy(false);
-                              setError(
-                                t(
-                                  "reader.translation.canceledCompletedParagraphsRemain",
-                                ),
-                              );
-                            } else if (shown && !error) reset();
-                            else void translate();
-                          }}
-                        >
-                          {busy ? (
-                            <LoaderCircle
-                              aria-hidden="true"
-                              className="animate-spin"
-                            />
-                          ) : error ? (
-                            <RotateCcw aria-hidden="true" />
-                          ) : (
-                            <Languages aria-hidden="true" />
-                          )}
-                        </Button>
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      {encrypted
-                        ? t("reader.translation.encryptedMessagesNotSent")
-                        : status
-                          ? `${status} · ${actionLabel}`
-                          : actionLabel}
-                    </TooltipContent>
-                  </Tooltip>
+                  {renderTranslationControls(TOP_SCOPE, actionLabel, false)}
                   {!encrypted &&
                     summary.trigger(ready && !!(body.trim() || html))}
                 </>
@@ -383,9 +493,17 @@ export function TranslatableMailBody({
           </TooltipProvider>,
           actionsContainer,
         )}
+      {aiEnabled &&
+        messageActionsContainer &&
+        createPortal(
+          <TooltipProvider>
+            {renderTranslationControls(MESSAGE_SCOPE, messageActionLabel, true)}
+          </TooltipProvider>,
+          messageActionsContainer,
+        )}
       {aiEnabled && summary.overlay}
       {aiEnabled &&
-        overlayHost &&
+        useTopOverlay &&
         translationOverlay &&
         createPortal(translationOverlay, overlayHost)}
       <span
@@ -403,11 +521,11 @@ export function TranslatableMailBody({
           title={title}
           onOpenLink={onOpenLink}
           onDocumentReady={documentReady}
-          statusOverlay={overlayHost ? null : translationOverlay}
+          statusOverlay={useTopOverlay ? null : translationOverlay}
         />
       ) : (
         <div className="relative min-w-0">
-          {!overlayHost && translationOverlay && (
+          {!useTopOverlay && translationOverlay && (
             <div className="mail-body-status-stack">{translationOverlay}</div>
           )}
           <div className="message-body" data-mail-debug-region="" ref={plain}>

@@ -3,6 +3,18 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 19（单封邮件上方 AI 翻译、目标语言快捷选择与仅翻译最新回复）
+
+- **每封邮件上方新增独立 AI 翻译与目标语言选择**：
+  - `src/components/conversation-reader.tsx`、`src/components/translatable-mail-body.tsx`、`src/index.css`、`src/locales/{zh-CN,en}.json`：在会话内每一封邮件头部（`.turn-byline` 时间左侧）嵌入目标语言下拉框（简体中文 / 繁體中文 / English / 日本語）与翻译按钮；顶部标题栏（`.message-title-row`）同样新增目标语言下拉选择。已显示译文时切换目标语言自动按新语言重译。
+- **单封邮件翻译默认仅翻译最新回复，自动排除历史引用**：
+  - `src/lib/mail-translation.ts`：`planMailTranslation` 新增 `latestReplyOnly` 选项，覆盖 Outlook（`border-top` 头部 / `#appendonsend` / `#divRplyFwdMsg`）、Gmail（`.gmail_quote`）、Apple Mail（`<blockquote type="cite">`）、Foxmail/QQ 邮箱（`------------------ 原始邮件 ------------------` / `发件人:` 块）、多语言 `On ... wrote:` / `在 ... 写道：` 与纯文本 `>` 引用行；单封按钮默认开启，彻底避免一封回信拉出数百段历史邮件一起翻译；纯转发无前置正文时自动兜底翻译转发正文。
+- **后端支持按请求覆盖目标语言并分语种缓存**：
+  - `src-tauri/src/translation.rs`：`translate_mail_parts` 新增可选 `target_language` 参数（严格白名单校验 `zh-CN` / `zh-TW` / `en` / `ja`），覆盖本次请求 Prompt 并自动纳入 `cache_key` 独立缓存（不改表结构）。
+- **验证通过**：
+  - Rust：`cargo check --all-targets` **0 警告**，`translation::tests` **24/24** 通过（含 `target_language` 覆盖与分语种缓存新用例）。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,391 对双语 key）、`tsc -b`、`mail-translation.test.ts` **22/22**、`translatable-mail-body.test.tsx` **12/12**、`mail-translation-settings.test.tsx` **7/7**、`conversation-reader.test.tsx` **11/11**、`batch3-actions.test.tsx` **3/3**、`App.test.tsx`（`title translation action` **2/2**）。
+
 ## 2026-12-24 · Batch 18.1（侧边栏 Apple Mail 舒展行距与账号分组标题防截断）
 
 - **对标 macOS Mail 侧边栏视觉节奏**：

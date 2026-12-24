@@ -710,6 +710,13 @@ describe("title translation action", () => {
               mail: { ...detail.mail, body: `Body for ${detail.mail.id}` },
             } as T;
           }
+          if (command === "mail_details_batch" && Array.isArray(result)) {
+            return (result as Detail[]).map((detail) => ({
+              ...detail,
+              html: "",
+              mail: { ...detail.mail, body: `Body for ${detail.mail.id}` },
+            })) as T;
+          }
           return result;
         },
       );
@@ -740,6 +747,7 @@ describe("title translation action", () => {
         action.textContent,
       ]),
     ).toEqual([
+      ["翻译目标语言", "简体中文"],
       ["翻译", ""],
       ["生成邮件摘要", ""],
     ]);
@@ -756,10 +764,19 @@ describe("title translation action", () => {
     await click(host.querySelector("button.mail-row-main"));
     const turns = [...host.querySelectorAll(".conversation-turn")];
     expect(turns).toHaveLength(2);
-    // In the unified single-toolbar reader, only the actively read turn mounts its
-    // translate button into the title row portal (no duplicate inline buttons on other turns).
+    // Every turn exposes per-message translation controls + target language selector above the card,
+    // while the top title row controls the active turn.
     const activeTurn = turns[turns.length - 1];
     const other = turns[0];
+    expect(
+      other.querySelector('button[aria-label="翻译本封邮件（仅最新回复）"]'),
+    ).not.toBeNull();
+    expect(
+      other.querySelector('button[aria-label="翻译目标语言"]'),
+    ).not.toBeNull();
+    expect(
+      activeTurn.querySelector('button[aria-label="翻译本封邮件（仅最新回复）"]'),
+    ).not.toBeNull();
     await click(
       host.querySelector('.message-title-row button[aria-label="翻译"]'),
     );
@@ -767,20 +784,32 @@ describe("title translation action", () => {
       activeTurn.querySelectorAll("[data-anser-translation]"),
     ).toHaveLength(1);
     expect(other.querySelector("[data-anser-translation]")).toBeNull();
+    // Clicking the earlier turn's per-message translate button translates only that turn.
+    await click(
+      other.querySelector('button[aria-label="翻译本封邮件（仅最新回复）"]'),
+    );
+    expect(other.querySelectorAll("[data-anser-translation]")).toHaveLength(1);
     const requests = calls.mock.calls.filter(
       ([command]) => command === "translate_mail_parts",
     );
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(2);
     expect(requests[0][1]?.parts).toEqual([
       {
         id: "p0_t0",
         text: `Body for ${activeTurn.getAttribute("data-mail-id")}`,
       },
     ]);
+    expect(requests[1][1]?.parts).toEqual([
+      {
+        id: "p0_t0",
+        text: `Body for ${other.getAttribute("data-mail-id")}`,
+      },
+    ]);
     await click(
       host.querySelector('.message-title-row button[aria-label="隐藏译文"]'),
     );
     expect(activeTurn.querySelector("[data-anser-translation]")).toBeNull();
+    expect(other.querySelectorAll("[data-anser-translation]")).toHaveLength(1);
   });
 });
 describe("draft list after composing", () => {

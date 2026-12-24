@@ -16,6 +16,206 @@ export const translationLanguages: Record<string, string> = {
   en: "English",
   ja: "日本語",
 };
+
+let cachedTranslationLanguage = "zh-CN";
+
+export function getCachedTranslationLanguage(): string {
+  return cachedTranslationLanguage;
+}
+
+export function setCachedTranslationLanguage(language: string) {
+  if (language in translationLanguages) {
+    cachedTranslationLanguage = language;
+  }
+}
+
+export interface PlanMailTranslationOptions {
+  /** Only translate the message's latest reply, excluding quoted / included history emails. */
+  latestReplyOnly?: boolean;
+}
+
+const quoteContainerSelector = [
+  "blockquote",
+  ".gmail_quote",
+  ".gmail_extra",
+  ".gmail_quote_container",
+  ".x_gmail_quote",
+  ".yahoo_quoted",
+  "[class*='yahoo_quoted']",
+  ".Apple-mail-quote",
+  ".apple-mail-quote",
+  ".moz-forward-container",
+  ".protonmail_quote",
+  ".zmail_extra",
+  ".zm_quote",
+  ".spark_quote",
+  ".foxmail_quote",
+  ".netease_mail_quote",
+  ".qqmail_quote",
+].join(",");
+
+const historyDividerSelector = [
+  "#appendonsend",
+  "#x_appendonsend",
+  "#divRplyFwdMsg",
+  "#x_divRplyFwdMsg",
+  "#mail-editor-reference-message-container",
+  "#_Foxmail_Quote",
+  "#FoxmailQuote",
+  "#foxmail_quote",
+  "#divNeteaseSir",
+  "#isForwardContent",
+  ".OutlookMessageHeader",
+  ".moz-cite-prefix",
+  ".gmail_attr",
+].join(",");
+
+function normalizeQuoteLine(text: string): string {
+  return text.replace(/[\u00a0\u200b\ufeff]/g, " ").trim();
+}
+
+function isReplySeparatorLine(line: string): boolean {
+  const s = normalizeQuoteLine(line);
+  if (!s || s.length > 200) return false;
+  if (
+    /^[-_=~—–*]{3,}\s*(?:original\s+message|forwarded\s+message|original|forwarded|begin\s+forwarded\s+message|原始邮件|转发邮件|邮件原文|转寄的邮件|原邮件|元のメッセージ|転送されたメッセージ)\s*[-_=~—–*]*$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  return /^(?:begin\s+forwarded\s+message|转发的邮件|转发邮件)\s*[:：]$/i.test(s);
+}
+
+function isHorizontalDashLine(line: string): boolean {
+  const s = normalizeQuoteLine(line);
+  return /^[-_=—–]{10,}$/.test(s);
+}
+
+function isReplyAttributionLine(line: string): boolean {
+  const s = normalizeQuoteLine(line).replace(/\s+/g, " ");
+  if (!s || s.length > 320) return false;
+  return (
+    /^On\s+.{4,240}\bwrote\s*[:：]$/i.test(s) ||
+    /^At\s+\d{4}[-/年].{2,220}\bwrote\s*[:：]$/i.test(s) ||
+    /^In\s+a\s+message\s+dated\s+.{4,220}\bwrites\s*[:：]$/i.test(s) ||
+    /^在\s*.{4,220}(?:写道|回复道|说)\s*[:：]$/.test(s) ||
+    /^.{1,100}\s*于\s*\d{4}[-/年].{2,160}(?:写道|写到|发送)\s*[:：]?$/.test(s) ||
+    /^\d{4}[年/-].{2,180}(?:のメッセージ|書きました)\s*[:：]?$/.test(s) ||
+    /^Am\s+.{4,220}\bschrieb\s+.{1,120}[:：]$/i.test(s) ||
+    /^Le\s+.{4,220}\ba\s+écrit\s*[:：]$/i.test(s) ||
+    /^El\s+.{4,220}\bescribió\s*[:：]$/i.test(s) ||
+    /^.{4,220}\btarihinde\s+.{1,120}\byazd[ıi]\s*[:：]$/i.test(s)
+  );
+}
+
+const fromHeaderPattern =
+  /^(?:from|发件人|發件人|寄件者|差出人|kimden|von|de)\s*[:：]\s*\S/i;
+
+const secondaryHeaderPattern =
+  /^(?:sent|date|to|cc|subject|发送时间|發送時間|时间|日期|收件人|抄送|主题|主題|送信日時|日時|宛先|件名|gönderildi|tarih|kime|bilgi|konu|gesendet|datum|an|betreff|envoyé|à|objet)\s*[:：]/i;
+
+function isFromHeaderLine(line: string): boolean {
+  const s = normalizeQuoteLine(line);
+  return s.length > 0 && s.length <= 320 && fromHeaderPattern.test(s);
+}
+
+function isSecondaryHeaderLine(line: string): boolean {
+  const s = normalizeQuoteLine(line);
+  return s.length > 0 && s.length <= 320 && secondaryHeaderPattern.test(s);
+}
+
+function isMailHeaderBlockStart(text: string): boolean {
+  const rawLines = text
+    .slice(0, 1200)
+    .split(/\r?\n/)
+    .map(normalizeQuoteLine)
+    .filter(Boolean)
+    .slice(0, 8);
+  if (rawLines.length === 0) return false;
+  if (rawLines.length >= 2) {
+    if (
+      isFromHeaderLine(rawLines[0]) &&
+      rawLines.slice(1, 5).some(isSecondaryHeaderLine)
+    ) {
+      return true;
+    }
+    if (
+      isHorizontalDashLine(rawLines[0]) &&
+      (isFromHeaderLine(rawLines[1]) || isReplySeparatorLine(rawLines[1]))
+    ) {
+      return true;
+    }
+  }
+  // Single-line flattened header block (e.g. "From: a@b.com Sent: ... To: ... Subject: ...")
+  const first = rawLines[0];
+  if (first.length <= 600 && fromHeaderPattern.test(first)) {
+    const hasSecondaryInline =
+      /\b(?:Sent|Date|To|Subject)\s*:/i.test(first) ||
+      /(?:发送时间|發送時間|日期|收件人|主题|主題)\s*[:：]/.test(first) ||
+      /\b(?:Gönderildi|Tarih|Kime|Konu)\s*:/i.test(first);
+    if (hasSecondaryInline) return true;
+  }
+  return false;
+}
+
+function isQuoteContainer(element: Element): boolean {
+  return element.matches(quoteContainerSelector);
+}
+
+function hasTopBorderStyle(element: Element): boolean {
+  const style = element.getAttribute("style") || "";
+  if (!/border-top\s*:/i.test(style)) return false;
+  return !/border-top\s*:\s*(?:none|0(?:\D|$))/i.test(style);
+}
+
+function findLatestReplyCutoffOffset(flat: string): number | null {
+  const lines: { text: string; start: number }[] = [];
+  let pos = 0;
+  for (const part of flat.split(/\r?\n/)) {
+    lines.push({ text: part, start: pos });
+    pos += part.length + 1;
+  }
+  const nonEmptyAfter = (idx: number, count: number): string[] => {
+    const out: string[] = [];
+    for (let i = idx + 1; i < lines.length && out.length < count; i++) {
+      const t = normalizeQuoteLine(lines[i].text);
+      if (t) out.push(t);
+    }
+    return out;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = normalizeQuoteLine(lines[i].text);
+    if (!line) continue;
+    if (isReplySeparatorLine(line) || isReplyAttributionLine(line)) {
+      return lines[i].start;
+    }
+    if (isHorizontalDashLine(line)) {
+      const next = nonEmptyAfter(i, 2);
+      if (
+        next.some(
+          (n) =>
+            isFromHeaderLine(n) ||
+            isReplySeparatorLine(n) ||
+            isReplyAttributionLine(n),
+        )
+      ) {
+        return lines[i].start;
+      }
+    }
+    if (isFromHeaderLine(line)) {
+      const next = nonEmptyAfter(i, 3);
+      if (next.some(isSecondaryHeaderLine)) {
+        return lines[i].start;
+      }
+    }
+  }
+  return null;
+}
+
+function isQuotedTextLine(line: string): boolean {
+  return /^>/.test(normalizeQuoteLine(line));
+}
 const typography = [
   "font-family",
   "font-size",
@@ -266,10 +466,14 @@ export function planMailTranslation(
   doc: Document,
   target: string,
   root: HTMLElement = doc.body,
+  options?: PlanMailTranslationOptions,
 ) {
+  const latestReplyOnly = Boolean(options?.latestReplyOnly);
   const elements = [...root.querySelectorAll("*")];
   if (elements.length > 40_000)
     throw new Error(t("ai.translation.messageStructureTooComplex"));
+  let cutoff = false;
+  let hadVisibleTextBeforeCutoff = false;
   type Anchor =
     | { kind: "text"; node: Text; offset: number }
     | { kind: "element"; node: Element };
@@ -638,7 +842,7 @@ export function planMailTranslation(
         const source = text.parentElement!;
         const whitespace =
           styleOf(source)?.whiteSpace ||
-          (source.closest("pre") ? "pre-wrap" : "normal");
+          (source.closest("pre, .message-body") ? "pre-wrap" : "normal");
         const start = flat.length;
         // 普通 HTML 源码换行只是空白；只有保留换行的正文和 BR 才能形成段落边界。
         flat += /^(pre|pre-wrap|pre-line|break-spaces)$/.test(whitespace)
@@ -678,13 +882,52 @@ export function planMailTranslation(
     for (const node of nodes) scan(node);
     if (flat.length > 120_000)
       throw new Error(t("ai.translation.messageTextTooLong"));
-    const spans: [number, number][] = [];
+    let effectiveFlat = flat;
+    if (latestReplyOnly && effectiveFlat.trim()) {
+      const cutAt = findLatestReplyCutoffOffset(effectiveFlat);
+      if (cutAt !== null) {
+        effectiveFlat = effectiveFlat.slice(0, cutAt);
+        cutoff = true;
+      }
+    }
+    const rawSpans: [number, number][] = [];
     let start = 0;
-    for (const match of flat.matchAll(/\r?\n[\t ]*\r?\n(?:[\t ]*\r?\n)*/g)) {
-      spans.push([start, match.index]);
+    for (const match of effectiveFlat.matchAll(
+      /\r?\n[\t ]*\r?\n(?:[\t ]*\r?\n)*/g,
+    )) {
+      rawSpans.push([start, match.index]);
       start = match.index + match[0].length;
     }
-    spans.push([start, flat.length]);
+    rawSpans.push([start, effectiveFlat.length]);
+    const spans: [number, number][] = [];
+    for (const [spanStart, spanEnd] of rawSpans) {
+      if (!latestReplyOnly) {
+        spans.push([spanStart, spanEnd]);
+        continue;
+      }
+      const slice = effectiveFlat.slice(spanStart, spanEnd);
+      if (!slice.trim()) continue;
+      const sliceLines = slice.split(/\r?\n/);
+      if (sliceLines.every((line) => !line.trim() || isQuotedTextLine(line))) {
+        continue;
+      }
+      let localOffset = 0;
+      let clampedEnd = spanEnd;
+      for (const line of sliceLines) {
+        if (isQuotedTextLine(line)) {
+          clampedEnd = spanStart + localOffset;
+          break;
+        }
+        localOffset += line.length + 1;
+      }
+      if (
+        clampedEnd > spanStart &&
+        effectiveFlat.slice(spanStart, clampedEnd).trim()
+      ) {
+        hadVisibleTextBeforeCutoff = true;
+        spans.push([spanStart, clampedEnd]);
+      }
+    }
     for (const [start, end] of spans) {
       const selectedText = new Map<Text, string>();
       const selectedBr = new Set<Node>();
@@ -830,23 +1073,160 @@ export function planMailTranslation(
       }
     }
   }
+  const elementTextPreview = (element: Element): string => {
+    let text = "";
+    const walk = (node: Node, depth = 0) => {
+      if (depth > 40 || text.length > 1200) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (visibleText(node as Text)) text += node.textContent || "";
+      } else if (
+        node.nodeType === Node.ELEMENT_NODE &&
+        visible(node as Element)
+      ) {
+        const el = node as Element;
+        if (el.tagName === "BR") {
+          text += "\n";
+          return;
+        }
+        const isBlk = blockTags.test(el.tagName);
+        if (isBlk && text && !text.endsWith("\n")) text += "\n";
+        for (const child of el.childNodes) {
+          walk(child, depth + 1);
+          if (text.length > 1200) return;
+        }
+        if (isBlk && text && !text.endsWith("\n")) text += "\n";
+      }
+    };
+    walk(element);
+    return text;
+  };
+  const nextNonEmptySiblingTexts = (
+    children: Node[],
+    fromIndex: number,
+    count: number,
+  ): string[] => {
+    const out: string[] = [];
+    for (let j = fromIndex + 1; j < children.length && out.length < count; j++) {
+      const sibling = children[j];
+      if (sibling.nodeType === Node.TEXT_NODE) {
+        const s = normalizeQuoteLine(sibling.textContent || "");
+        if (s) out.push(s);
+      } else if (
+        sibling.nodeType === Node.ELEMENT_NODE &&
+        visible(sibling as Element)
+      ) {
+        const el = sibling as Element;
+        if (el.tagName === "HR" || el.tagName === "BR") continue;
+        const s = normalizeQuoteLine(elementTextPreview(el));
+        if (s) out.push(s);
+      }
+    }
+    return out;
+  };
+  const isHistoryCutoffBlock = (
+    element: Element,
+    children: Node[],
+    index: number,
+  ): boolean => {
+    if (element.matches(historyDividerSelector)) return true;
+    if (element.tagName === "HR") {
+      const next = nextNonEmptySiblingTexts(children, index, 2);
+      return next.some(
+        (txt) =>
+          isMailHeaderBlockStart(txt) ||
+          isFromHeaderLine(txt) ||
+          isReplySeparatorLine(txt) ||
+          isReplyAttributionLine(txt),
+      );
+    }
+    const preview = elementTextPreview(element);
+    const trimmed = normalizeQuoteLine(preview);
+    if (!trimmed) return false;
+    if (trimmed.length <= 320 && !trimmed.includes("\n")) {
+      if (isReplySeparatorLine(trimmed) || isReplyAttributionLine(trimmed)) {
+        return true;
+      }
+      if (isHorizontalDashLine(trimmed)) {
+        const next = nextNonEmptySiblingTexts(children, index, 2);
+        if (
+          next.some(
+            (txt) =>
+              isMailHeaderBlockStart(txt) ||
+              isFromHeaderLine(txt) ||
+              isReplySeparatorLine(txt) ||
+              isReplyAttributionLine(txt),
+          )
+        ) {
+          return true;
+        }
+      }
+      if (isFromHeaderLine(trimmed)) {
+        const next = nextNonEmptySiblingTexts(children, index, 3);
+        if (next.some((txt) => isSecondaryHeaderLine(txt.split(/\r?\n/)[0] || ""))) {
+          return true;
+        }
+      }
+    }
+    if (isMailHeaderBlockStart(preview)) {
+      if (hasTopBorderStyle(element) || element.tagName === "TABLE") {
+        return true;
+      }
+      const lines = preview
+        .split(/\r?\n/)
+        .map(normalizeQuoteLine)
+        .filter(Boolean);
+      if (
+        lines.length >= 2 &&
+        lines.length <= 8 &&
+        isFromHeaderLine(lines[0]) &&
+        lines.slice(1, 5).some(isSecondaryHeaderLine)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
   function visit(parent: HTMLElement, depth = 0) {
+    if (cutoff) return;
     if (depth > 120) throw new Error(t("ai.translation.messageNestingTooDeep"));
     if (!visible(parent) || protectedCodeTags.test(parent.tagName)) return;
+    if (latestReplyOnly && parent !== root && isQuoteContainer(parent)) return;
     let run: Node[] = [];
-    for (const node of [...parent.childNodes]) {
+    const children = [...parent.childNodes];
+    for (let i = 0; i < children.length; i++) {
+      if (cutoff) return;
+      const node = children[i];
       if (
         node.nodeType === Node.ELEMENT_NODE &&
-        (block(node as Element) || hasBlock(node as Element))
+        (block(node as Element) ||
+          hasBlock(node as Element) ||
+          (latestReplyOnly &&
+            ((node as Element).tagName === "HR" ||
+              isQuoteContainer(node as Element) ||
+              (node as Element).matches(historyDividerSelector))))
       ) {
         collect(parent, run);
         run = [];
-        visit(node as HTMLElement, depth + 1);
+        if (cutoff) return;
+        const el = node as HTMLElement;
+        if (latestReplyOnly) {
+          if (isQuoteContainer(el)) continue;
+          if (isHistoryCutoffBlock(el, children, i)) {
+            cutoff = true;
+            return;
+          }
+        }
+        visit(el, depth + 1);
       } else run.push(node);
     }
-    collect(parent, run);
+    if (!cutoff) collect(parent, run);
   }
   visit(root);
+  // Pure forwarded messages may have zero visible text above the forwarded block;
+  // only fall back to the full body when literally nothing appeared before the quote.
+  if (latestReplyOnly && parts.length === 0 && !hadVisibleTextBeforeCutoff) {
+    return planMailTranslation(doc, target, root, { latestReplyOnly: false });
+  }
   if (
     parts.length > 2000 ||
     parts.reduce((n, p) => n + p.text.length, 0) > 120_000

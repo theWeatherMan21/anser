@@ -636,4 +636,107 @@ describe("bilingual mail display", () => {
     expect(doc.querySelector("script")).toBeNull();
     expect(doc.body.textContent).toBe("Hello\nworld<script>not code</script>");
   });
+  it("excludes quoted history from Outlook, Gmail, Foxmail, Apple Mail and plain text when latestReplyOnly is enabled", () => {
+    const outlook = mail(
+      '<div class="WordSection1">' +
+        "<p>Customs requires the manifest today.</p>" +
+        '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm">' +
+        "<p><b>From:</b> Alice &lt;a@example.com&gt;<br><b>Sent:</b> Thu, Dec 17, 2026<br><b>To:</b> Bob<br><b>Subject:</b> RE: Cargo</p>" +
+        "</div>" +
+        "<p>Old history paragraph one.</p>" +
+        "<p>Old history paragraph two.</p>" +
+        "</div>",
+    );
+    expect(
+      planMailTranslation(outlook, "zh-CN", outlook.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Customs requires the manifest today."]);
+
+    const owa = mail(
+      "<div>Please confirm ETD.</div>" +
+        '<div id="appendonsend"></div><hr>' +
+        '<div id="divRplyFwdMsg">From: Bob</div>' +
+        "<div>Previous OWA thread message.</div>",
+    );
+    expect(
+      planMailTranslation(owa, "zh-CN", owa.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Please confirm ETD."]);
+
+    const gmail = mail(
+      "<div>Latest Gmail reply.</div>" +
+        '<div class="gmail_quote">' +
+        '<div class="gmail_attr">On Thu, Dec 17, 2026 Alice wrote:</div>' +
+        '<blockquote class="gmail_quote">Earlier Gmail history.</blockquote>' +
+        "</div>",
+    );
+    expect(
+      planMailTranslation(gmail, "zh-CN", gmail.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Latest Gmail reply."]);
+
+    const foxmail = mail(
+      "<div>Thanks, noted with appreciation.</div>" +
+        "<div>------------------&nbsp;原始邮件&nbsp;------------------</div>" +
+        "<div><b>发件人:</b> Alice</div>" +
+        "<div><b>发送时间:</b> 2026-12-17</div>" +
+        "<div>Old Foxmail history in English.</div>",
+    );
+    expect(
+      planMailTranslation(foxmail, "zh-CN", foxmail.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Thanks, noted with appreciation."]);
+
+    const siblingHeaders = mail(
+      "<p>We will ship tomorrow.</p>" +
+        "<p>From: Alice &lt;a@example.com&gt;</p>" +
+        "<p>Date: 2026-12-17 10:00</p>" +
+        "<p>Subject: Old thread</p>" +
+        "<p>Earlier message body.</p>",
+    );
+    expect(
+      planMailTranslation(siblingHeaders, "zh-CN", siblingHeaders.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["We will ship tomorrow."]);
+
+    const plainDoc = mail(
+      '<div class="message-body">' +
+        "<p>Latest plain reply.\n> Quoted line one\n> Quoted line two</p>" +
+        "<p>On Thu, Dec 17, 2026 at 10:00 AM Alice &lt;a@example.com&gt; wrote:</p>" +
+        "<p>Even older plain text.</p>" +
+        "</div>",
+    );
+    const plainRoot = plainDoc.querySelector(".message-body") as HTMLElement;
+    expect(
+      planMailTranslation(plainDoc, "zh-CN", plainRoot, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Latest plain reply.\n"]);
+
+    // When the latest reply is already in the target language, do NOT fall back to old English history.
+    const zhTopEnHistory = mail(
+      "<p>收到，已安排处理。</p>" +
+        '<blockquote type="cite"><p>Old English message that must stay skipped.</p></blockquote>',
+    );
+    expect(
+      planMailTranslation(zhTopEnHistory, "zh-CN", zhTopEnHistory.body, {
+        latestReplyOnly: true,
+      }).parts,
+    ).toEqual([]);
+
+    // Pure forwarded message with zero text above the quote still translates when clicked.
+    const pureForward = mail(
+      '<blockquote type="cite"><p>Forwarded body with no preamble.</p></blockquote>',
+    );
+    expect(
+      planMailTranslation(pureForward, "zh-CN", pureForward.body, {
+        latestReplyOnly: true,
+      }).parts.map((p) => p.text),
+    ).toEqual(["Forwarded body with no preamble."]);
+  });
 });

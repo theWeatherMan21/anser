@@ -6,6 +6,7 @@ import { Check, ChevronDown, LoaderCircle, RefreshCw } from "lucide-react";
 import { Alert, AlertDescription } from "./ui/alert";
 import { call } from "@/lib/api";
 import {
+  setCachedTranslationLanguage,
   translationLanguages,
   translationProvider,
   translationProviders,
@@ -73,6 +74,7 @@ export function MailTranslationSettings() {
     void call<TranslationConfig | null>("get_translation_settings")
       .then((c) => {
         if (live) {
+          if (c?.targetLanguage) setCachedTranslationLanguage(c.targetLanguage);
           setProvider(translationProvider(c?.baseUrl || ""));
           setSaved(c);
           setConfig(c || empty);
@@ -101,6 +103,7 @@ export function MailTranslationSettings() {
       });
       setSaved(next);
       setConfig(next);
+      setCachedTranslationLanguage(next.targetLanguage);
       setKey("");
       setClearKey(false);
       window.dispatchEvent(new Event("anser-translation-config-changed"));

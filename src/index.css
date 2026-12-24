@@ -5179,6 +5179,48 @@ kbd {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.turn-translation-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.mail-translate-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.mail-translate-lang-trigger {
+  height: 26px !important;
+  min-width: 0;
+  padding-inline: 7px 5px !important;
+  gap: 3px !important;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 400;
+  border-radius: 6px;
+}
+.mail-translate-lang-trigger:hover,
+.mail-translate-lang-trigger[data-state="open"] {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+.mail-translate-lang-trigger > svg:last-child {
+  width: 12px;
+  height: 12px;
+  opacity: 0.65;
+}
+.mail-translate-group-inline .mail-translate-lang-trigger {
+  height: 24px !important;
+  padding-inline: 6px 4px !important;
+  font-size: 11px;
+}
+.mail-translate-group-inline button[data-slot="button"] {
+  width: 24px;
+  height: 24px;
+}
 .conversation-bubble {
   padding: 12px 14px 9px;
   gap: 8px;
@@ -5334,6 +5376,12 @@ kbd {
   }
   .turn-byline time {
     margin-left: 30px;
+  }
+  .turn-byline .turn-translation-actions:not(:empty) {
+    margin-left: 30px;
+  }
+  .turn-byline .turn-translation-actions:not(:empty) + time {
+    margin-left: 4px;
   }
   .turn-byline > button {
     margin-left: auto;

@@ -191,6 +191,9 @@ const Turn = memo(function Turn({
 }) {
   const senderOnBehalfOf =
     detail?.mail.senderOnBehalfOf || mail.senderOnBehalfOf;
+  const [messageActions, setMessageActions] = useState<HTMLDivElement | null>(
+    null,
+  );
   return (
     <article
       className={`conversation-turn ${own ? "outgoing" : "incoming"}`}
@@ -223,6 +226,7 @@ const Turn = memo(function Turn({
             </span>
           )}
         </div>
+        <div className="turn-translation-actions" ref={setMessageActions} />
         <time dateTime={mail.date}>{mailTime(mail.date)}</time>
         {detail && (
           <OpenPgpIndicator
@@ -358,6 +362,7 @@ const Turn = memo(function Turn({
               encrypted={!!detail.pgp?.encrypted}
               title={t("reader.conversation.messageBody", { value0: mail.id })}
               actionsContainer={translationActions}
+              messageActionsContainer={messageActions}
               onOpenLink={onLink}
             />
           </>
