@@ -3663,4 +3663,36 @@ describe("message row context menu", () => {
       ),
     ).toBe(true);
   });
+  it("hot-updates a blank list preview immediately when mail_detail resolves", async () => {
+    const seed = await snapshot(localQuery);
+    seed.messages = seed.messages.map((m) => ({ ...m, preview: "" }));
+    await act(async () => root.unmount());
+    localStorage.setItem("mail-desktop-demo-v1", JSON.stringify(seed));
+    api.restoreDemo();
+    const originalCall = api.call;
+    vi.spyOn(api, "call").mockImplementation(async (command, args) => {
+      if (command === "mail_detail") {
+        const detail = (await originalCall(command, args)) as Detail;
+        return {
+          ...detail,
+          mail: {
+            ...detail.mail,
+            preview: "",
+            body: "Dear ALL, DG surcharge USD400/TEU for EMC Israel.",
+          },
+        };
+      }
+      return originalCall(command, args);
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    await click(nav("本地存档"));
+    const firstRow = host.querySelector("button.mail-row-main")!;
+    expect(firstRow.querySelector(".row-preview")).toBeNull();
+    await click(firstRow);
+    const updatedPreview = host
+      .querySelector("button.mail-row-main .row-preview")
+      ?.textContent?.trim();
+    expect(updatedPreview).toContain("DG surcharge USD400/TEU");
+  });
 });

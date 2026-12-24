@@ -316,10 +316,14 @@ async fn mail_details_batch(
 /// 仅在非全夹扫描且无前台点开请求时单连接顺序拉取，跳过 >2MB 大附件邮件，
 /// 一旦用户点击任意邮件立即让路，让点开收件箱前几封在线邮件做到毫秒级秒开。
 #[tauri::command]
-async fn prefetch_mail_details(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<()> {
+async fn prefetch_mail_details(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<()> {
     let store = state.store.clone();
     let quitting = state.quitting.clone();
-    let bounded: Vec<String> = ids.into_iter().take(4).collect();
+    let bounded: Vec<String> = ids.into_iter().take(6).collect();
     if bounded.is_empty() {
         return Ok(());
     }
@@ -342,7 +346,19 @@ async fn prefetch_mail_details(state: tauri::State<'_, AppState>, ids: Vec<Strin
             if !mail.saved_locally && mail.size > MAX_PREFETCH_ONLINE_BYTES {
                 continue;
             }
-            let _ = store.detail(&id);
+            let had_preview = !mail.preview.trim().is_empty()
+                && !store::Store::preview_is_dirty(&mail.preview);
+            if let Ok(detail) = store.detail(&id) {
+                if !had_preview && !detail.mail.preview.trim().is_empty() {
+                    let _ = app.emit(
+                        "mail-previews-updated",
+                        vec![serde_json::json!({
+                            "id": detail.mail.id,
+                            "preview": detail.mail.preview
+                        })],
+                    );
+                }
+            }
         }
     });
     Ok(())

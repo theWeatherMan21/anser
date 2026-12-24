@@ -778,6 +778,7 @@ export default function App({
   // newest N once per folder visit instead.
   // Bounded LRU caches for instant folder switches and 0ms re-opening of read mail.
   const pageCacheRef = useRef<Map<string, MailPage>>(new Map());
+  const recoveredPreviewsRef = useRef<Map<string, string>>(new Map());
   const detailCacheRef = useRef<
     Map<string, { detail: Detail; approxBytes: number }>
   >(new Map());
@@ -813,6 +814,61 @@ export default function App({
       if (removed) detailCacheBytesRef.current -= removed.approxBytes;
     }
   };
+  const previewFromBody = (body: string) =>
+    body.replace(/\s+/g, " ").trim().slice(0, 140);
+  const patchMailPreviews = useCallback(
+    (updates: Array<{ id: string; preview: string }>) => {
+      if (!updates.length) return;
+      const map = new Map<string, string>();
+      for (const item of updates) {
+        const clean = item.preview?.trim();
+        if (item.id && clean) map.set(item.id, clean);
+      }
+      if (!map.size) return;
+      const recovered = recoveredPreviewsRef.current;
+      for (const [id, clean] of map.entries()) {
+        recovered.delete(id);
+        recovered.set(id, clean);
+      }
+      while (recovered.size > 512) {
+        const oldest = recovered.keys().next().value;
+        if (oldest === undefined) break;
+        recovered.delete(oldest);
+      }
+      setData((prev) => {
+        let changed = false;
+        const messages = prev.messages.map((m) => {
+          const next = map.get(m.id);
+          if (next && m.preview !== next) {
+            changed = true;
+            return { ...m, preview: next };
+          }
+          return m;
+        });
+        return changed ? { ...prev, messages } : prev;
+      });
+      for (const [scope, cached] of pageCacheRef.current.entries()) {
+        let changed = false;
+        const messages = cached.messages.map((m) => {
+          const next = map.get(m.id);
+          if (next && m.preview !== next) {
+            changed = true;
+            return { ...m, preview: next };
+          }
+          return m;
+        });
+        if (changed) pageCacheRef.current.set(scope, { ...cached, messages });
+      }
+      setHeaderMail((current) => {
+        if (!current) return current;
+        const next = map.get(current.id);
+        return next && current.preview !== next
+          ? { ...current, preview: next }
+          : current;
+      });
+    },
+    [],
+  );
   const previewFilled = useRef<Set<string>>(new Set());
   const previewInFlight = useRef<Set<string>>(new Set());
   const previewRetryAfter = useRef<Map<string, number>>(new Map());
@@ -1020,7 +1076,7 @@ export default function App({
           dataScope.current === targetScope &&
           dataRef.current.revision === value.revision;
         const previous = dataRef.current;
-        const merged =
+        const mergedRaw =
           same && previous.messages.length > value.messages.length
             ? {
                 ...value,
@@ -1031,6 +1087,18 @@ export default function App({
                 nextCursor: previous.nextCursor,
               }
             : value;
+        const recovered = recoveredPreviewsRef.current;
+        const merged =
+          recovered.size > 0
+            ? {
+                ...mergedRaw,
+                messages: mergedRaw.messages.map((m) => {
+                  if (m.preview?.trim()) return m;
+                  const kept = recovered.get(m.id);
+                  return kept ? { ...m, preview: kept } : m;
+                }),
+              }
+            : mergedRaw;
         for (const [id, change] of settledChanges) {
           // The open message may have left the filtered list. Reconcile it
           // with the metadata read below, even when it isn't in this page.
@@ -1131,7 +1199,14 @@ export default function App({
         const hit = detailCacheRef.current.get(
           `${selected}\0${listedMail.hash}`,
         );
-        if (hit) setDetail(hit.detail);
+        if (hit) {
+          setDetail(hit.detail);
+          const cachedPreview =
+            hit.detail.mail.preview?.trim() ||
+            previewFromBody(hit.detail.mail.body || "");
+          if (cachedPreview)
+            patchMailPreviews([{ id: hit.detail.mail.id, preview: cachedPreview }]);
+        }
       }
       void call<Detail>("mail_detail", { id: selected })
         .then((d) => {
@@ -1146,16 +1221,22 @@ export default function App({
               setDetailRetry((n) => n + 1);
               return;
             }
+            const resolvedPreview =
+              d.mail.preview?.trim() || previewFromBody(d.mail.body || "");
             const nextDetail: Detail = {
               ...d,
               mail: {
                 ...metadata,
+                preview: resolvedPreview || metadata.preview,
                 body: d.mail.body,
                 hasAttachments: d.mail.hasAttachments,
               },
             };
             putDetailCache(nextDetail);
             setDetail(nextDetail);
+            if (resolvedPreview) {
+              patchMailPreviews([{ id: d.mail.id, preview: resolvedPreview }]);
+            }
             if (notificationReading.current === d.mail.id) {
               notificationReading.current = "";
               if (!d.mail.isRead)
@@ -1228,6 +1309,25 @@ export default function App({
       for (let i = 0; i < Math.min(list.length, 6) && candidates.length < 3; i++) {
         pushIfOnline(list[i]);
       }
+    }
+    let blankAdded = 0;
+    for (
+      let i = 0;
+      i < Math.min(list.length, 12) && blankAdded < 3 && candidates.length < 6;
+      i++
+    ) {
+      const m = list[i];
+      if (
+        !m ||
+        m.id === selected ||
+        m.preview?.trim() ||
+        (m.size || 0) > 2 * 1024 * 1024 ||
+        candidates.includes(m.id)
+      ) {
+        continue;
+      }
+      candidates.push(m.id);
+      blankAdded += 1;
     }
     if (!candidates.length) return;
     const timer = window.setTimeout(() => {
@@ -1322,6 +1422,13 @@ export default function App({
         setSyncEmail("");
         void refreshLive();
       });
+      const removePreviewListener = await listen<
+        Array<{ id: string; preview: string }>
+      >("mail-previews-updated", ({ payload }) => {
+        if (Array.isArray(payload) && payload.length) {
+          patchMailPreviews(payload);
+        }
+      });
       const c = await listen<{
         status: string;
         subject: string;
@@ -1386,6 +1493,7 @@ export default function App({
       if (!active) {
         a();
         b();
+        removePreviewListener();
         c();
         d();
         mailtoListener();
@@ -1395,6 +1503,7 @@ export default function App({
         cleanup = () => {
           a();
           b();
+          removePreviewListener();
           c();
           d();
           mailtoListener();
@@ -6073,6 +6182,7 @@ export default function App({
                         key={`${selected}:${query.listMode}:${notificationSelected?.click ?? "list"}`}
                         selected={detail}
                         onReloadDetail={() => setDetailRetry((n) => n + 1)}
+                        onPreviewsLoaded={patchMailPreviews}
                         singleMessage={
                           !grouped || notificationSelected?.id === selected
                         }

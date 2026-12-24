@@ -677,6 +677,7 @@ export function ConversationReader({
   onComposeAddress,
   onAddContact,
   onReloadDetail,
+  onPreviewsLoaded,
 }: {
   selected: Detail;
   singleMessage?: boolean;
@@ -704,6 +705,7 @@ export function ConversationReader({
   onComposeAddress?: (address: Address) => void;
   onAddContact?: (address: Address) => void;
   onReloadDetail?: () => void;
+  onPreviewsLoaded?: (updates: Array<{ id: string; preview: string }>) => void;
 }) {
   const [messages, setMessages] = useState<Mail[]>([selected.mail]);
   const [details, setDetails] = useState<Record<string, Detail>>({
@@ -1076,6 +1078,14 @@ export function ConversationReader({
         }
         if (Object.keys(loadedBatch).length) {
           setDetails((current) => ({ ...current, ...loadedBatch }));
+          if (onPreviewsLoaded) {
+            const updates: Array<{ id: string; preview: string }> = [];
+            for (const [id, value] of Object.entries(loadedBatch)) {
+              const preview = value.mail.preview?.trim();
+              if (preview) updates.push({ id, preview });
+            }
+            if (updates.length) onPreviewsLoaded(updates);
+          }
         }
         if (Object.keys(errorBatch).length) {
           setDetailErrors((current) => ({ ...current, ...errorBatch }));

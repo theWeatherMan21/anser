@@ -829,13 +829,15 @@ pub fn parse(
         cc: header(&parsed, &parts, "Cc").unwrap_or_default(),
         priority: priority_of(&parsed.headers),
         subject: header(&parsed, &parts, "Subject").unwrap_or_else(|| "（无主题）".into()),
-        preview: text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(140)
-            .collect(),
+        preview: crate::network::decode_rfc2047_words(
+            &text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect::<String>(),
+        ),
         body: text.trim().to_string(),
         date,
         is_read: false,

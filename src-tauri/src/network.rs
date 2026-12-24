@@ -7547,7 +7547,244 @@ fn decode_bytes(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> Strin
             Err(error) => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
         };
     }
-    encoding.decode(bytes).0.into_owned()
+    let decoded = encoding.decode(bytes).0.into_owned();
+    // 仅裁掉切片尾部因截断产生的替换字符，保留正文内部的乱码供上层识别。
+    if decoded.ends_with('\u{FFFD}') {
+        decoded.trim_end_matches('\u{FFFD}').to_string()
+    } else {
+        decoded
+    }
+}
+
+/// 解码预览里偶发的 RFC 2047 编码词（例如转发正文中夹带的 `Subject: =?UTF-8?B?...?=`）。
+pub(crate) fn decode_rfc2047_words(text: &str) -> String {
+    if !text.contains("=?") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(q1) = after_start.find('?') else {
+            out.push_str(&rest[start..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let charset_label = &after_start[..q1];
+        let after_q1 = &after_start[q1 + 1..];
+        let Some(q2) = after_q1.find('?') else {
+            out.push_str(&rest[start..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let enc_kind = &after_q1[..q2];
+        let after_q2 = &after_q1[q2 + 1..];
+        let Some(end) = after_q2.find("?=") else {
+            out.push_str(&rest[start..start + 2]);
+            rest = after_start;
+            continue;
+        };
+        let payload = &after_q2[..end];
+        let decoded = if charset_label.is_empty()
+            || enc_kind.len() != 1
+            || payload.contains(' ')
+        {
+            None
+        } else {
+            let bytes = match enc_kind.as_bytes()[0].to_ascii_uppercase() {
+                b'B' => base64::engine::general_purpose::STANDARD
+                    .decode(payload.as_bytes())
+                    .ok(),
+                b'Q' => {
+                    let mut buf = Vec::with_capacity(payload.len());
+                    let pb = payload.as_bytes();
+                    let mut i = 0;
+                    while i < pb.len() {
+                        if pb[i] == b'_' {
+                            buf.push(b' ');
+                            i += 1;
+                        } else if pb[i] == b'=' && i + 2 < pb.len() {
+                            if let (Some(hi), Some(lo)) = (
+                                (pb[i + 1] as char).to_digit(16),
+                                (pb[i + 2] as char).to_digit(16),
+                            ) {
+                                buf.push((hi * 16 + lo) as u8);
+                                i += 3;
+                                continue;
+                            }
+                            buf.push(pb[i]);
+                            i += 1;
+                        } else {
+                            buf.push(pb[i]);
+                            i += 1;
+                        }
+                    }
+                    Some(buf)
+                }
+                _ => None,
+            };
+            bytes.and_then(|raw| {
+                let enc = encoding_rs::Encoding::for_label(charset_label.as_bytes())
+                    .unwrap_or(encoding_rs::UTF_8);
+                let text = decode_bytes(&raw, enc);
+                (!text.contains('\u{FFFD}')).then_some(text)
+            })
+        };
+        if let Some(word) = decoded {
+            out.push_str(&word);
+            rest = &after_q2[end + 2..];
+        } else {
+            out.push_str(&rest[start..start + 2]);
+            rest = after_start;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_text_with_charset(
+    bytes: &[u8],
+    charset: Option<&'static encoding_rs::Encoding>,
+) -> String {
+    match charset {
+        Some(encoding) if encoding != encoding_rs::UTF_8 => decode_bytes(bytes, encoding),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                let gbk = decode_bytes(bytes, encoding_rs::GBK);
+                if !gbk.contains('\u{FFFD}') {
+                    gbk
+                } else {
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
+            }
+        },
+    }
+}
+
+/// 针对 Foxmail 等嵌套 multipart（例如 `multipart/related` -> `multipart/alternative` ->
+/// `text/plain` base64 GB2312 + `text/html` quoted-printable）的预览提取：
+/// 按 boundary 切分后只解码首个叶子正文分部，避免整块做 QP 解码或把 base64 与 HTML 混判。
+fn extract_first_mime_part(
+    raw: &[u8],
+    hint: Option<&'static encoding_rs::Encoding>,
+) -> Option<String> {
+    let lossy;
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            lossy = String::from_utf8_lossy(raw);
+            &lossy
+        }
+    };
+    if !text.to_ascii_lowercase().contains("content-type:") {
+        return None;
+    }
+    let mut boundary_offsets: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    for chunk in raw.split_inclusive(|&b| b == b'\n') {
+        let no_lf = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        let trimmed = no_lf.strip_suffix(b"\r").unwrap_or(no_lf);
+        let line_trimmed = trimmed.trim_ascii_start();
+        if line_trimmed.starts_with(b"--") && line_trimmed.len() > 2 {
+            boundary_offsets.push((pos, pos + chunk.len()));
+        }
+        pos += chunk.len();
+    }
+    if boundary_offsets.is_empty() {
+        return None;
+    }
+    let mut html_fallback: Option<String> = None;
+    for idx in 0..boundary_offsets.len() {
+        let start = boundary_offsets[idx].1;
+        let end = boundary_offsets
+            .get(idx + 1)
+            .map(|(s, _)| *s)
+            .unwrap_or(raw.len());
+        if start >= end {
+            continue;
+        }
+        let part = &raw[start..end];
+        let (header_end, sep_len) = if let Some(at) = part.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            (at, 4)
+        } else if let Some(at) = part.windows(2).position(|w| w == b"\n\n") {
+            (at, 2)
+        } else {
+            continue;
+        };
+        let header_text = String::from_utf8_lossy(&part[..header_end]);
+        // 展开 RFC 2822 折行头，避免 `Content-Type: text/plain;\r\n\tcharset="GB2312"` 丢失参数。
+        let mut unfolded = Vec::<String>::new();
+        for line in header_text.lines() {
+            if (line.starts_with(' ') || line.starts_with('\t')) && !unfolded.is_empty() {
+                if let Some(last) = unfolded.last_mut() {
+                    last.push(' ');
+                    last.push_str(line.trim());
+                }
+            } else {
+                unfolded.push(line.trim().to_string());
+            }
+        }
+        let mut is_plain = false;
+        let mut is_html = false;
+        let mut is_multipart = false;
+        let mut is_base64 = false;
+        let mut is_qp = false;
+        let mut charset: Option<&'static encoding_rs::Encoding> = None;
+        for line in &unfolded {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-type:") {
+                if lower.contains("multipart/") {
+                    is_multipart = true;
+                } else if lower.contains("text/plain") {
+                    is_plain = true;
+                } else if lower.contains("text/html") {
+                    is_html = true;
+                }
+                if charset.is_none() {
+                    charset = declared_charset(line);
+                }
+            } else if lower.starts_with("content-transfer-encoding:") {
+                if lower.contains("base64") {
+                    is_base64 = true;
+                } else if lower.contains("quoted-printable") {
+                    is_qp = true;
+                }
+            }
+        }
+        if is_multipart || (!is_plain && !is_html) {
+            continue;
+        }
+        let body_bytes = &part[header_end + sep_len..];
+        let eff_charset = charset.or(hint);
+        let decoded = if is_base64 {
+            let body_str = String::from_utf8_lossy(body_bytes);
+            let Some(text) = decode_base64_slice(&body_str, eff_charset) else {
+                continue;
+            };
+            text
+        } else if is_qp {
+            let qp = decode_quoted_printable(body_bytes);
+            decode_text_with_charset(&qp, eff_charset)
+        } else {
+            decode_text_with_charset(body_bytes, eff_charset)
+        };
+        let Some(preview) = render_preview(&decoded) else {
+            continue;
+        };
+        if !readable(&preview) || preview.contains('\u{FFFD}') {
+            continue;
+        }
+        if is_plain {
+            return Some(preview);
+        }
+        if html_fallback.is_none() {
+            html_fallback = Some(preview);
+        }
+    }
+    html_fallback
 }
 
 fn decode_base64_slice(
@@ -7611,6 +7848,9 @@ pub(crate) fn snippet_text_with(
     raw: &[u8],
     hint: Option<&'static encoding_rs::Encoding>,
 ) -> Option<String> {
+    if let Some(preview) = extract_first_mime_part(raw, hint) {
+        return Some(preview);
+    }
     // The server hands back the raw body prefix, so an encoded part arrives as
     // `=20`/soft line breaks instead of spaces. Decode first, then judge.
     let escapes = raw
@@ -7822,7 +8062,7 @@ fn render_preview(text: &str) -> Option<String> {
         }
     }
     text = std::borrow::Cow::Owned(out);
-    let out = decode_entities(text.trim());
+    let out = decode_rfc2047_words(&decode_entities(text.trim()));
     // A prefix that lands inside a stylesheet decodes to CSS rules and no
     // message text; showing `table.x {margin-bottom: 10px}` is worse than a
     // blank row, so refuse it and let the caller try a bigger slice.
@@ -9698,6 +9938,48 @@ mod remote_tests {
             !out.contains("SGVsbG8"),
             "raw base64 leaked into the preview: {out}"
         );
+    }
+
+    #[test]
+    fn snippet_decodes_foxmail_nested_gb2312_base64_and_html_qp_slices() {
+        let plain_gbk = encoding_rs::GBK
+            .encode("Dear ALL\r\n\r\n危险品附加费(DG.ADD)收费标准: $400/TEU\r\nCARRIER EMC\r\n")
+            .0
+            .into_owned();
+        let plain_b64 = base64::engine::general_purpose::STANDARD.encode(&plain_gbk);
+        let full = format!(
+            "This is a multi-part message in MIME format.\r\n\r\n\
+------=_001_NextPart622415005748_=----\r\n\
+Content-Type: multipart/alternative;\r\n\tboundary=\"----=_002_NextPart506568518437_=----\"\r\n\r\n\
+------=_002_NextPart506568518437_=----\r\n\
+Content-Type: text/plain;\r\n\tcharset=\"GB2312\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{plain_b64}\r\n\r\n\
+------=_002_NextPart506568518437_=----\r\n\
+Content-Type: text/html;\r\n\tcharset=\"GB2312\"\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+<html><body><div>Dear=20ALL</div><div>=CE=A3=CF=D5=C6=B7</div></body></html>\r\n"
+        );
+        let bytes = full.as_bytes();
+        let slice_512 = &bytes[..bytes.len().min(512)];
+        let slice_4096 = &bytes[..bytes.len().min(4096)];
+        for (label, slice) in [("512", slice_512), ("4096", slice_4096)] {
+            let out = snippet_text(slice).unwrap_or_else(|| panic!("slice {label} returned None"));
+            assert!(out.contains("Dear ALL"), "slice {label}: {out}");
+            assert!(out.contains("危险品附加费"), "slice {label}: {out}");
+            assert!(!out.contains('\u{FFFD}'), "slice {label}: {out}");
+        }
+    }
+
+    #[test]
+    fn snippet_decodes_rfc2047_encoded_words_in_preview() {
+        let encoded = format!(
+            "From: Winpax-Echo To: winpax Subject: =?UTF-8?B?{}?= Body text follows.",
+            base64::engine::general_purpose::STANDARD.encode("Fw: 第二阶段管控措施")
+        );
+        let out = snippet_text(encoded.as_bytes()).expect("RFC 2047 preview must decode");
+        assert!(out.contains("第二阶段管控措施"), "{out}");
+        assert!(!out.contains("=?UTF-8?B?"), "{out}");
     }
 
     #[test]

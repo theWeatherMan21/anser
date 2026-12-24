@@ -3,6 +3,22 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 14.1（正文预览热更新、回填持久化与 Foxmail 嵌套分部解码修复）
+
+- **根因定位（结合截图 `winpax-Jerry` `EMC 以色列价格`、`Winpax-Echo` 与本机只读库核查）**：
+  1. `Store::detail()` 解析完整正文或命中 `reading_cache` 后丢弃了 `parsed.preview`，未回写 SQLite `messages`、未清理 `preview_retry`，也未缓存在 `CachedDetailPayload` 中。
+  2. 前端 `mail_detail` / `mail_details_batch` / `prefetch_mail_details` 完成后未热更新左侧列表 `data.messages` 与 `pageCacheRef`，且后台预热未发事件通知；同时发现并发 `refresh()` 返回旧快照会覆写已热更新的预览。
+  3. Foxmail 嵌套 `multipart/related` → `multipart/alternative`（`text/plain` `GB2312` base64 + `text/html` quoted-printable）在 `512` 字节切片处因 GBK 尾部半字 `\u{FFFD}` 被整段拒绝，在 `4096` 字节切片处被整块做 QP 解码且混判 base64 与 HTML 导致预览被清空（近 500 封中 95 封为空）。
+  4. 转发正文中夹带的 RFC 2047 编码词（`=?UTF-8?B?...?=`）原样泄漏到预览里。
+- **修复内容**：
+  - `src-tauri/src/store.rs`：`CachedDetailPayload` 新增 `preview`，`Store::fill_message_preview_by_id` 与 `Store::detail()` 在冷解析和缓存命中时回填 `$.preview` 并清理 `preview_retry`（未升 `SCHEMA_VERSION`）。
+  - `src-tauri/src/lib.rs`：`prefetch_mail_details` 候选上限提升至 6，补出预览后发射 `mail-previews-updated` 事件。
+  - `src-tauri/src/network.rs` & `src-tauri/src/archive.rs`：`decode_bytes` 仅裁掉尾部截断产生的 `\u{FFFD}`；新增 `extract_first_mime_part` 在整块 QP 解码前按 boundary 单独解码首个叶子正文分部；新增 `decode_rfc2047_words` 并在 `render_preview` 与 `archive.rs` 中复用。
+  - `src/App.tsx` & `src/components/conversation-reader.tsx`：新增 `previewFromBody`、`patchMailPreviews`、512 槽 LRU `recoveredPreviewsRef`（防止并发 `refresh()` 快照覆盖为 `""`）、`mail-previews-updated` 监听、视口空预览预热候选以及 `ConversationReader` 的 `onPreviewsLoaded` 回调。
+- **验证通过**：
+  - Rust：`snippet` **12/12**、`preview` **16/16**（含 `detail_recovers_persists_preview_and_clears_retry_including_cache_hit`）、`paging::tests` **31/31**（7 ignored）。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,388 对双语 key）、`tsc -b`、`preview-backfill.test.tsx` **1/1**、`conversation-reader.test.tsx` **11/11**、`App.test.tsx`（含新增热更新用例 `hot-updates a blank list preview immediately when mail_detail resolves`）。
+
 ## 2026-12-24 · Batch 14（移植上游雁信 `v0.1.57`–`v0.1.62` 全部 7 项精选功能）
 
 - **`634f73c` · Wave 1：运行性能与防白屏（`v0.1.58` + `v0.1.59`）**

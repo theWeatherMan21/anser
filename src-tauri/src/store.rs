@@ -112,6 +112,7 @@ impl Drop for PooledConnection {
 #[derive(Clone)]
 struct CachedDetailPayload {
     original_hash: String,
+    preview: String,
     body: String,
     has_attachments: bool,
     sender_on_behalf_of: String,
@@ -1524,6 +1525,25 @@ impl Store {
         crate::preview_backoff::clear_in(db, account, folder, remote)?;
         Ok(true)
     }
+    /// 当阅读详情（完整 MIME 或 reading_cache）成功解析出可读预览时，回填数据库并清掉退避记录。
+    pub(crate) fn fill_message_preview_by_id(&self, mail_id: &str, preview: &str) -> Result<bool> {
+        let clean = Self::tidy_preview(preview);
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let db = self.db()?;
+        let updated = db
+            .execute(
+                "UPDATE messages SET data=json_set(data,'$.preview',?2) WHERE id=?1 AND (coalesce(json_extract(data,'$.preview'),'')='' OR json_extract(data,'$.preview')!=?2)",
+                params![mail_id, clean],
+            )
+            .map_err(err)?;
+        let _ = db.execute(
+            "DELETE FROM preview_retry WHERE (account_id, folder, remote_id) IN (SELECT account_id, folder, remote_id FROM sources WHERE mail_id=?1)",
+            params![mail_id],
+        );
+        Ok(updated > 0)
+    }
     #[cfg(test)]
     pub fn has_source(&self, account: &str, folder: &str, remote: &str) -> Result<bool> {
         self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",params![account,folder,remote],|r|r.get(0)).map_err(err)
@@ -2488,6 +2508,8 @@ impl Store {
                 mail.source_folder = folder;
             }
         }
+        let needs_preview =
+            mail.preview.trim().is_empty() || Self::preview_is_dirty(&mail.preview);
         // 完整归档邮件与已进入 reading_cache 的在线邮件均按 (id, hash, saved_locally) 命中内存 LRU 缓存；
         // 元数据（已读/星标/会话数）每次仍从复用连接热读，跳过重复磁盘读、MIME 解析与 SHA-256。
         let cacheable = !mail.hash.is_empty();
@@ -2517,6 +2539,10 @@ impl Store {
                         let entry = cache.remove(pos);
                         let cached = entry.3.clone();
                         cache.push(entry);
+                        if needs_preview && !cached.preview.is_empty() {
+                            mail.preview = cached.preview.clone();
+                            let _ = self.fill_message_preview_by_id(&mail.id, &mail.preview);
+                        }
                         mail.body = cached.body;
                         mail.has_attachments = cached.has_attachments;
                         mail.sender_on_behalf_of = cached.sender_on_behalf_of;
@@ -2542,6 +2568,11 @@ impl Store {
             &self.account_for_mail(&mail),
             &mail.source_folder,
         )?;
+        let parsed_preview = Self::tidy_preview(&parsed.preview);
+        if needs_preview && !parsed_preview.is_empty() {
+            mail.preview = parsed_preview.clone();
+            let _ = self.fill_message_preview_by_id(&mail.id, &parsed_preview);
+        }
         mail.body = parsed.body;
         mail.has_attachments = parsed.has_attachments;
         mail.sender_on_behalf_of = parsed.sender_on_behalf_of;
@@ -2563,6 +2594,11 @@ impl Store {
                         mail.saved_locally,
                         CachedDetailPayload {
                             original_hash: original_hash.clone(),
+                            preview: if !parsed_preview.is_empty() {
+                                parsed_preview
+                            } else {
+                                mail.preview.clone()
+                            },
                             body: mail.body.clone(),
                             has_attachments: mail.has_attachments,
                             sender_on_behalf_of: mail.sender_on_behalf_of.clone(),
@@ -3879,5 +3915,67 @@ mod progress_count_tests {
         assert!(batch_cold.iter().all(|item| item.detail.is_some() && item.error.is_none()));
         assert!(batch_hot.iter().all(|item| item.detail.is_some() && item.error.is_none()));
         println!("[perf-bench] 42-msg batch: cold={batch_cold_ms:.2}ms hot={batch_hot_ms:.2}ms");
+    }
+
+    #[test]
+    fn detail_recovers_persists_preview_and_clears_retry_including_cache_hit() {
+        let root = temp_root("detail-preview-hot");
+        let store = Store::new(root).unwrap();
+        let mut account = crate::tests::account();
+        account.id = "acc-preview".into();
+        account.email = "test@example.com".into();
+        account.save_locally = true;
+        store.save_account(&account).unwrap();
+        let raw = b"From: jerry@example.com\r\nTo: sales@example.com\r\nSubject: EMC price\r\nDate: Thu, 24 Dec 2026 11:40:11 +0800\r\nMessage-ID: <prev-test-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDear ALL, DG surcharge USD400/TEU.\r\n";
+        assert!(store.ingest(&account, "INBOX", "1:100", raw, false).unwrap());
+        let mail_id: String = store
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        {
+            let db = store.db().unwrap();
+            db.execute(
+                "UPDATE messages SET data=json_set(data,'$.preview','') WHERE id=?1",
+                params![mail_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO preview_retry(account_id,folder,remote_id,attempts,next_attempt_at,last_kind,updated_at) VALUES(?1,'INBOX','1:100',1,9999999999,'empty',1000)",
+                params![account.id],
+            )
+            .unwrap();
+        }
+        assert_eq!(store.mail(&mail_id).unwrap().preview, "");
+
+        let cold = store.detail(&mail_id).unwrap();
+        assert!(cold.mail.preview.contains("Dear ALL"), "cold={}", cold.mail.preview);
+        assert!(
+            store.mail(&mail_id).unwrap().preview.contains("DG surcharge"),
+            "persisted preview missing"
+        );
+        let retry_left: i64 = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM preview_retry WHERE account_id=?1 AND folder='INBOX' AND remote_id='1:100'",
+                params![account.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retry_left, 0);
+
+        // 模拟预览再次被清空，命中 detail_cache 仍应补回并持久化。
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET data=json_set(data,'$.preview','') WHERE id=?1",
+                params![mail_id],
+            )
+            .unwrap();
+        let hot = store.detail(&mail_id).unwrap();
+        assert!(hot.mail.preview.contains("Dear ALL"), "hot={}", hot.mail.preview);
+        assert!(store.mail(&mail_id).unwrap().preview.contains("Dear ALL"));
     }
 }
