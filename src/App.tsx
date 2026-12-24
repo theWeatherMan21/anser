@@ -4501,6 +4501,14 @@ export default function App({
             <RulesPanel
               data={data}
               onChange={() => void refresh()}
+              onRulesSaved={(nextRules) => {
+                const updated = { ...dataRef.current, rules: nextRules };
+                dataRef.current = updated;
+                setData((prev) => ({ ...prev, rules: nextRules }));
+                for (const [k, cached] of pageCacheRef.current.entries()) {
+                  pageCacheRef.current.set(k, { ...cached, rules: nextRules });
+                }
+              }}
               onShowTasks={() => {
                 setSettingsSection("tasks");
                 setPage("settings");

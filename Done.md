@@ -3,6 +3,18 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 18（过滤规则调整毫秒化、全局聚合覆盖索引修复与 iCloud 账号认证兼容）
+
+- **过滤规则调整从 `1.5–3s` 降至 `<5ms`（瞬时响应）**：
+  - `src/components/rules-panel.tsx` & `src/App.tsx`：定位到每次点击上移/下移/启用开关/保存/删除规则后，`onChange()` 都会触发一次全量 `mail_page` SQL 查询（耗时 1–3 秒）才更新界面里的 `data.rules`。改为乐观本地状态 + 串行保存队列 + `onRulesSaved` 直接同步 `data.rules` 与 `pageCacheRef`，连续快速点上移/下移 0ms 即时响应，失败自动回滚并提示。
+- **修复「全部邮件」全局聚合放弃 `search_listing_meta` 覆盖索引的隐患**：
+  - `src-tauri/src/paging.rs`：`EXPLAIN QUERY PLAN` 实测发现 `try_simple_global_conv_flags` 中 `d3.source_folder='Sent'` 迫使 SQLite 对 15,533 条成员回表读 6 GB `search_documents` 主表（仅为了排除 9 封邮件）。改为预先通过 `search_acc_folder_time` 索引查出少量回退 `Sent` ID（`<0.1ms`）并入 `NOT IN (...)`，使 `d3` 稳定命中 `COVERING INDEX search_listing_meta`。
+- **修复 iCloud 账号即使使用 App 专用密码仍报 `[AUTHENTICATIONFAILED]` 的兼容问题**：
+  - `src-tauri/src/lib.rs` & `src-tauri/src/network.rs`：前端按旧习惯将 `@icloud.com`/`@me.com`/`@mac.com` 默认剥离为前缀用户名，但许多现代 Apple 账户要求 IMAP 使用完整邮箱地址（且复制 App 专用密码易带首尾空格）。新增 iCloud 专用密码首尾空白自动清理、IMAP/SMTP 认证失败时在「前缀用户名 ↔ 完整邮箱地址」间自动无感重试并保存有效用户名，同时在认证仍失败时给出可操作的中文排查提示。
+- **验证通过**：
+  - Rust：`cargo check --all-targets` **0 警告**；`paging::tests` **34/34**（7 ignored）、`icloud_auth_tests` **1/1**、`rules::` **10/10**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,389 对双语 key）、`tsc -b`、`account-dialog.test.tsx` **8/8**、`rules-panel.test.tsx` **15/15**。
+
 ## 2026-12-24 · Batch 17（根治设置/规则保存长时间卡顿、1.9 GB WAL 膨胀、全局列表 `3.8s` 回退与规则报错定位）
 
 - **实库与 `logs/anser.log` 根因定位**：

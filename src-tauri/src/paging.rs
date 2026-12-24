@@ -890,7 +890,11 @@ fn try_simple_global_conv_flags(
                 sent_pairs.push((acc, name));
             }
         }
-        // 对于 remote_folders 中没有 'Sent' 记录的账号，补充默认 ('Sent') 回退语义。
+        // 对于 remote_folders 中没有 'Sent' 记录的账号，通过 search_acc_folder_time 索引
+        // 预先查出 source_folder='Sent' 的少量 mail_id（实库仅 9 封，<0.1ms），避免在主查询里
+        // 引用 d3.source_folder 导致 SQLite 放弃 search_listing_meta 覆盖索引去回表扫 15,533 行。
+        let mut excluded_sent_ids: std::collections::HashSet<String> =
+            outbox_sent_ids.into_iter().collect();
         let mut fallback_accounts: Vec<String> = Vec::new();
         if let Ok(mut astmt) = tx.prepare("SELECT id FROM accounts") {
             if let Ok(arows) = astmt.query_map([], |r| r.get::<_, String>(0)) {
@@ -898,6 +902,35 @@ fn try_simple_global_conv_flags(
                     if !accounts_with_sent_row.contains(&acc) {
                         fallback_accounts.push(acc);
                     }
+                }
+            }
+        }
+        let mut fallback_clauses: Vec<String> = Vec::new();
+        if !fallback_accounts.is_empty() {
+            let mut overflowed = false;
+            let mut fstmt = tx
+                .prepare(
+                    "SELECT mail_id FROM search_documents
+                     WHERE account_id=?1 AND source_folder='Sent'
+                     LIMIT 501",
+                )
+                .map_err(err)?;
+            for acc in &fallback_accounts {
+                let ids: Vec<String> = fstmt
+                    .query_map([acc], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                if excluded_sent_ids.len() + ids.len() > 500 {
+                    overflowed = true;
+                    break;
+                }
+                excluded_sent_ids.extend(ids);
+            }
+            if overflowed {
+                // 极罕见：无 Sent 远端夹但本地有 >500 封 source_folder='Sent' 时退回按列判定。
+                for acc in fallback_accounts {
+                    fallback_clauses.push(acc);
                 }
             }
         }
@@ -911,14 +944,16 @@ fn try_simple_global_conv_flags(
             extra_params.push(name.into());
             clauses.push(format!("(s.account_id=?{ai} AND s.folder=?{fi})"));
         }
-        let mut fallback_clauses: Vec<String> = Vec::new();
-        for acc in fallback_accounts {
+        let mut fallback_sql_clauses: Vec<String> = Vec::new();
+        for acc in fallback_clauses {
             let ai = base_idx + extra_params.len();
             extra_params.push(acc.into());
-            fallback_clauses.push(format!("(d3.account_id=?{ai} AND d3.source_folder='Sent')"));
+            fallback_sql_clauses.push(format!("(d3.account_id=?{ai} AND d3.source_folder='Sent')"));
         }
+        let mut excluded_list: Vec<String> = excluded_sent_ids.into_iter().collect();
+        excluded_list.sort();
         let mut outbox_placeholders: Vec<String> = Vec::new();
-        for mid in outbox_sent_ids {
+        for mid in excluded_list {
             let pi = base_idx + extra_params.len();
             extra_params.push(mid.into());
             outbox_placeholders.push(format!("?{pi}"));
@@ -931,8 +966,8 @@ fn try_simple_global_conv_flags(
                 clauses.join(" OR ")
             ));
         }
-        if !fallback_clauses.is_empty() {
-            parts.push(format!("NOT ({})", fallback_clauses.join(" OR ")));
+        if !fallback_sql_clauses.is_empty() {
+            parts.push(format!("NOT ({})", fallback_sql_clauses.join(" OR ")));
         }
         if !outbox_placeholders.is_empty() {
             parts.push(format!(

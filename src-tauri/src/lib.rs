@@ -669,6 +669,104 @@ fn log_account_connection_failure(
         ),
     );
 }
+fn is_icloud_account(account: &Account) -> bool {
+    account.provider == "icloud"
+        || account.incoming_host.eq_ignore_ascii_case("imap.mail.me.com")
+        || account.smtp_host.eq_ignore_ascii_case("smtp.mail.me.com")
+}
+
+/// iCloud IMAP/SMTP 账号在不同历史时期或 Apple ID 配置下，有的接受 `@icloud.com` 前缀，
+/// 有的要求完整邮箱地址；自动生成备选用户名以便在认证失败时无感重试。
+fn icloud_alternate_username(current: &str, email: &str) -> Option<String> {
+    let current = current.trim();
+    let email = email.trim();
+    if current.is_empty() || email.is_empty() {
+        return None;
+    }
+    if !current.contains('@') {
+        if email.contains('@') && !email.eq_ignore_ascii_case(current) {
+            return Some(email.to_string());
+        }
+        return None;
+    }
+    if let Some((local, domain)) = current.split_once('@') {
+        let domain_lower = domain.to_ascii_lowercase();
+        if matches!(domain_lower.as_str(), "icloud.com" | "me.com" | "mac.com")
+            && !local.is_empty()
+            && !local.eq_ignore_ascii_case(current)
+        {
+            return Some(local.to_string());
+        }
+    }
+    None
+}
+
+fn test_account_with_icloud_fallback(
+    account: &mut Account,
+    secret: &auth::Secret,
+    progress: &impl Fn(&str),
+) -> Result<()> {
+    match network::test_with_progress(account, secret, progress) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !is_icloud_account(account) || account.auth == "oauth" {
+                return Err(first_err);
+            }
+            // 1) 若 IMAP 登录被拒，自动在「前缀用户名 ↔ 完整邮箱地址」之间切换重试一次；
+            // 若收件通过但 SMTP 报认证失败，继续尝试切换 SMTP 用户名。
+            if first_err.contains("IMAP 登录失败") {
+                if let Some(alt_user) = icloud_alternate_username(&account.username, &account.email)
+                {
+                    let mut candidate = account.clone();
+                    candidate.username = alt_user;
+                    match network::test_with_progress(&candidate, secret, progress) {
+                        Ok(()) => {
+                            *account = candidate;
+                            return Ok(());
+                        }
+                        Err(second_err) if second_err.contains("SMTP") => {
+                            let smtp_cur = if candidate.smtp_username.is_empty() {
+                                candidate.username.clone()
+                            } else {
+                                candidate.smtp_username.clone()
+                            };
+                            if let Some(alt_smtp) =
+                                icloud_alternate_username(&smtp_cur, &candidate.email)
+                            {
+                                let mut smtp_candidate = candidate.clone();
+                                smtp_candidate.smtp_username = alt_smtp;
+                                if network::test_with_progress(&smtp_candidate, secret, progress)
+                                    .is_ok()
+                                {
+                                    *account = smtp_candidate;
+                                    return Ok(());
+                                }
+                            }
+                            return Err(second_err);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            } else if first_err.contains("SMTP") {
+                let smtp_cur = if account.smtp_username.is_empty() {
+                    account.username.clone()
+                } else {
+                    account.smtp_username.clone()
+                };
+                if let Some(alt_smtp) = icloud_alternate_username(&smtp_cur, &account.email) {
+                    let mut candidate = account.clone();
+                    candidate.smtp_username = alt_smtp;
+                    if network::test_with_progress(&candidate, secret, progress).is_ok() {
+                        *account = candidate;
+                        return Ok(());
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
 #[tauri::command]
 async fn connect_account(
     state: tauri::State<'_, AppState>,
@@ -697,8 +795,12 @@ async fn connect_account(
         if account.name.is_empty() {
             account.name = account.email.clone();
         }
-        let password = password.replace(['\r', '\n'], "");
-        let smtp_password = smtp_password.replace(['\r', '\n'], "");
+        let mut password = password.replace(['\r', '\n'], "");
+        let mut smtp_password = smtp_password.replace(['\r', '\n'], "");
+        if is_icloud_account(&account) {
+            password = password.trim().to_string();
+            smtp_password = smtp_password.trim().to_string();
+        }
         account.validate()?;
         let secret = if account.auth == "oauth" {
             auth::authorize(&account, &progress)?
@@ -714,7 +816,7 @@ async fn connect_account(
         };
         // Test the new mailbox before acquiring sync/send gates so an active
         // background check on another account never blocks adding a new mailbox.
-        if let Err(error) = network::test_with_progress(&account, &secret, &progress) {
+        if let Err(error) = test_account_with_icloud_fallback(&mut account, &secret, &progress) {
             log_account_connection_failure(&store, "connect_account", "test", &account, &error);
             let _ = store.log(&format!("账号 {} 连接测试失败：{error}", account.email));
             return Err(error);
@@ -778,8 +880,12 @@ async fn edit_account(
         account.incoming_host = account.incoming_host.trim().to_string();
         account.smtp_host = account.smtp_host.trim().to_string();
         account.name = account.name.trim().to_string();
-        let password = password.replace(['\r', '\n'], "");
-        let smtp_password = smtp_password.replace(['\r', '\n'], "");
+        let mut password = password.replace(['\r', '\n'], "");
+        let mut smtp_password = smtp_password.replace(['\r', '\n'], "");
+        if is_icloud_account(&account) {
+            password = password.trim().to_string();
+            smtp_password = smtp_password.trim().to_string();
+        }
         let old = store.account(&account.id)?;
         if password.is_empty()
             && smtp_password.is_empty()
@@ -843,7 +949,7 @@ async fn edit_account(
         if !store.account(&account.id)?.same_connection(&old) {
             return Err("等待授权期间账号连接配置已变化，请重新打开设置".into());
         }
-        if let Err(error) = network::test_with_progress(&account, &secret, &progress) {
+        if let Err(error) = test_account_with_icloud_fallback(&mut account, &secret, &progress) {
             log_account_connection_failure(&store, "edit_account", "test", &account, &error);
             let _ = store.log(&format!("账号 {} 配置验证失败：{error}", account.email));
             return Err(error);
@@ -3904,3 +4010,29 @@ mod preview_fixture;
 mod sync_uid_fixture;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod icloud_auth_tests {
+    use super::icloud_alternate_username;
+
+    #[test]
+    fn icloud_alternate_username_switches_between_local_part_and_full_email() {
+        assert_eq!(
+            icloud_alternate_username("alice", "alice@icloud.com").as_deref(),
+            Some("alice@icloud.com")
+        );
+        assert_eq!(
+            icloud_alternate_username("alice@icloud.com", "alice@icloud.com").as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            icloud_alternate_username("alice@me.com", "alice@me.com").as_deref(),
+            Some("alice")
+        );
+        // Third-party Apple ID email should not be stripped to local part.
+        assert_eq!(
+            icloud_alternate_username("alice@qq.com", "alice@qq.com"),
+            None
+        );
+    }
+}

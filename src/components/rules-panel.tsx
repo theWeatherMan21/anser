@@ -10,7 +10,7 @@ import {
 } from "./ui/empty";
 import { SelectField, SelectOption } from "@/components/ui/select-field";
 import { findMailTag } from "@/lib/mail-tags";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { format } from "date-fns";
 import {
   Plus,
@@ -327,19 +327,28 @@ function ConditionDatePicker({
 export function RulesPanel({
   data,
   onChange,
+  onRulesSaved,
   onShowTasks,
 }: {
   data: Snapshot;
   onChange: () => void;
+  onRulesSaved?: (rules: Rule[]) => void;
   onShowTasks: () => void;
 }) {
+  const [rulesList, setRulesList] = useState<Rule[]>(data.rules);
+  const rulesRef = useRef<Rule[]>(data.rules);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => {
+    rulesRef.current = data.rules;
+    setRulesList(data.rules);
+  }, [data.rules]);
   const [editing, setEditing] = useState<Rule | null>(null),
     [busy, setBusy] = useState(false),
     [saving, setSaving] = useState(false),
     [previewing, setPreviewing] = useState(false),
     [preview, setPreview] = useState<string[] | null>(null);
   const { askConfirmation, confirmationDialog } = useConfirmation();
-  const hasEnabledRule = data.rules.some((rule) => rule.enabled);
+  const hasEnabledRule = rulesList.some((rule) => rule.enabled);
   const remote = (r: Rule) => ruleActions(r).some(remoteAction);
   const tags = data.tags ?? [];
   const valid = editing !== null && canSaveRule(editing, data.accounts, tags);
@@ -347,7 +356,7 @@ export function RulesPanel({
     Record<string, Record<string, string>>
   >({});
   const remoteAccounts = [
-    ...new Set(data.rules.filter(remote).map((r) => r.accountId)),
+    ...new Set(rulesList.filter(remote).map((r) => r.accountId)),
   ]
     .sort()
     .join(",");
@@ -376,11 +385,24 @@ export function RulesPanel({
     folderNames[r.accountId]?.[path] ||
     (path === "INBOX" ? t("mail.folder.inbox") : fallback);
   async function save(rs: Rule[]) {
-    try {
+    const previous = rulesRef.current;
+    rulesRef.current = rs;
+    setRulesList(rs);
+    const task = saveChainRef.current.then(async () => {
       await call("save_rules", { rules: rs });
-      onChange();
+    });
+    saveChainRef.current = task.catch(() => {});
+    try {
+      await task;
+      if (onRulesSaved) {
+        onRulesSaved(rs);
+      } else {
+        onChange();
+      }
       return true;
     } catch (e) {
+      rulesRef.current = previous;
+      setRulesList(previous);
       toast.error(String(e));
       return false;
     }
@@ -398,7 +420,8 @@ export function RulesPanel({
     }
   }
   function move(i: number, d: number) {
-    const rs = [...data.rules];
+    const rs = [...rulesRef.current];
+    if (i < 0 || i + d < 0 || i + d >= rs.length) return;
     [rs[i], rs[i + d]] = [rs[i + d], rs[i]];
     void save(rs);
   }
@@ -493,7 +516,7 @@ export function RulesPanel({
               {t("rules.importAppleMail")}
             </Button>
           )}
-          {data.rules.length > 0 && (
+          {rulesList.length > 0 && (
             <Button onClick={createRule}>
               <Plus size={16} />
               {t("rules.editor.newRule")}
@@ -538,9 +561,9 @@ export function RulesPanel({
         </TooltipProvider>
       </div>
       <div
-        className={`rule-list ${data.rules.length ? "" : "rule-list-empty"}`}
+        className={`rule-list ${rulesList.length ? "" : "rule-list-empty"}`}
       >
-        {data.rules.map((r, i) => {
+        {rulesList.map((r, i) => {
           const accountLabel = r.accountId
             ? data.accounts.find((account) => account.id === r.accountId)?.name
             : "";
@@ -651,7 +674,7 @@ export function RulesPanel({
                   aria-label={t("rules.editor.enable", { value0: r.name })}
                   onCheckedChange={(v) =>
                     void save(
-                      data.rules.map((x) =>
+                      rulesRef.current.map((x) =>
                         x.id === r.id ? { ...x, enabled: v } : x,
                       ),
                     )
@@ -672,7 +695,7 @@ export function RulesPanel({
                     variant="ghost"
                     size="icon-sm"
                     title={t("mail.list.moveDown")}
-                    disabled={i === data.rules.length - 1}
+                    disabled={i === rulesList.length - 1}
                     onClick={() => move(i, 1)}
                   >
                     <ArrowDown size={15} />
@@ -695,7 +718,7 @@ export function RulesPanel({
             </article>
           );
         })}
-        {!data.rules.length && (
+        {!rulesList.length && (
           <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -717,7 +740,7 @@ export function RulesPanel({
       </div>
       <RuleExecutions
         onShowTasks={onShowTasks}
-        defaultCollapsed={!data.rules.length}
+        defaultCollapsed={!rulesList.length}
       />
       <RuleRunsPanel />
       <Dialog
@@ -729,7 +752,7 @@ export function RulesPanel({
         <DialogContent className="flex max-h-[90vh] w-[900px] max-w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[900px]">
           <DialogHeader className="shrink-0 border-b px-6 py-4 pr-12">
             <DialogTitle>
-              {editing && data.rules.some((rule) => rule.id === editing.id)
+              {editing && rulesList.some((rule) => rule.id === editing.id)
                 ? t("rules.editor.editMailRule")
                 : t("rules.editor.createMailRule")}
             </DialogTitle>
@@ -745,9 +768,10 @@ export function RulesPanel({
                 if (!valid || saving) return;
                 setSaving(true);
                 try {
-                  const rs = data.rules.some((r) => r.id === editing.id)
-                    ? data.rules.map((r) => (r.id === editing.id ? editing : r))
-                    : [...data.rules, editing];
+                  const current = rulesRef.current;
+                  const rs = current.some((r) => r.id === editing.id)
+                    ? current.map((r) => (r.id === editing.id ? editing : r))
+                    : [...current, editing];
                   if (await save(rs)) {
                     setEditing(null);
                     toast.success(t("rules.editor.ruleSaved"));
@@ -1386,7 +1410,7 @@ export function RulesPanel({
                 </div>
               </ScrollArea>
               <DialogFooter className="shrink-0 border-t px-6 py-4">
-                {data.rules.some((r) => r.id === editing.id) && (
+                {rulesList.some((r) => r.id === editing.id) && (
                   <Button
                     type="button"
                     variant="outline"
@@ -1413,7 +1437,7 @@ export function RulesPanel({
                       try {
                         if (
                           await save(
-                            data.rules.filter((r) => r.id !== editing.id),
+                            rulesRef.current.filter((r) => r.id !== editing.id),
                           )
                         )
                           setEditing(null);

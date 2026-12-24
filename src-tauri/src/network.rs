@@ -210,9 +210,15 @@ fn imap_session_using<T: std::io::Read + Write>(
             let exmail = a.provider == "exmail"
                 || a.incoming_host.eq_ignore_ascii_case("imap.exmail.qq.com")
                 || a.incoming_host.eq_ignore_ascii_case("hwimap.exmail.qq.com");
+            let icloud = a.provider == "icloud"
+                || a.incoming_host.eq_ignore_ascii_case("imap.mail.me.com");
             if exmail && matches!(e, imap::error::Error::No(_)) {
                 format!(
                     "IMAP 登录失败：{e}（请确认已开启 IMAP/SMTP 服务并使用客户端专用密码/授权码；海外企业邮可尝试 hwimap.exmail.qq.com / hwsmtp.exmail.qq.com）"
+                )
+            } else if icloud && matches!(e, imap::error::Error::No(_)) {
+                format!(
+                    "IMAP 登录失败：{e}（请确认：① 使用在 account.apple.com 生成的「App 专用密码」而非 Apple 账户登录密码；② 已在 icloud.com 开启「iCloud 邮件」；③ 若 Apple 账户与 @icloud.com 不同，可在高级设置中填写完整 Apple 账户邮箱作为用户名）"
                 )
             } else {
                 format!("IMAP 登录失败：{}", imap_error(e))
