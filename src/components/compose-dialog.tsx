@@ -64,6 +64,25 @@ import {
   DialogTitle,
   DialogDescription,
 } from "./ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "./ui/alert-dialog";
+import {
+  clampComposeRect,
+  composeDirtyFingerprint,
+  initialComposeRect,
+  persistComposeSize,
+  resizeComposeRect,
+  type ComposeWindowRect,
+  type ResizeEdge,
+} from "@/lib/compose-window";
 import { Button, ButtonLabel } from "./ui/button";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
@@ -90,8 +109,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 const RichEditor = lazy(() =>
   import("./rich-editor").then((m) => ({ default: m.RichEditor })),
 );
-import { RecipientInput } from "./recipient-input";
-import { addressTokens, parseAddresses } from "@/lib/addresses";
+import { RecipientInput, type RecipientFieldName } from "./recipient-input";
+import { addressTokens, formatAddress, parseAddresses } from "@/lib/addresses";
 import { toast } from "sonner";
 import { isImagePath, type BodyImage } from "@/lib/rich-body";
 import type { RichEditorHandle } from "./rich-editor";
@@ -191,10 +210,16 @@ export function ComposeDialog({
   const [expanded, setExpanded] = useState(false),
     [planning, setPlanning] = useState(false),
     [planTime, setPlanTime] = useState(localDateTime),
-    [showFormatBar, setShowFormatBar] = useState(true);
+    [showFormatBar, setShowFormatBar] = useState(true),
+    [closePromptOpen, setClosePromptOpen] = useState(false),
+    [winRect, setWinRect] = useState<ComposeWindowRect>(initialComposeRect);
   const persistence = useRef<Promise<void>>(Promise.resolve());
   const closingNow = useRef(false);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initialDraftRef = useRef<Compose | null>(null);
+  const initialFingerprintRef = useRef<string>("");
+  const userEditedRef = useRef(false);
+  const existedOnOpenRef = useRef(false);
   const latest = useRef(value);
   latest.current = value;
   useEffect(() => {
@@ -359,13 +384,31 @@ export function ComposeDialog({
   const sourceFile = useRef<HTMLInputElement>(null);
   useEffect(() => {
     cancelConfirmation();
+    setClosePromptOpen(false);
     closingNow.current = false;
     setClosing(false);
-    setValue(
+    const prepared =
       draft && composeFormat(draft) === "markdown"
         ? prepareEditorCompose(draft)
-        : draft,
-    );
+        : draft;
+    initialDraftRef.current = prepared;
+    initialFingerprintRef.current = prepared
+      ? composeDirtyFingerprint(prepared)
+      : "";
+    userEditedRef.current = false;
+    existedOnOpenRef.current = false;
+    if (prepared?.id) {
+      const openId = prepared.id;
+      void call<Compose[]>("list_drafts")
+        .then((list) => {
+          if (latest.current?.id === openId) {
+            existedOnOpenRef.current = list.some((d) => d.id === openId);
+          }
+        })
+        .catch(() => {});
+    }
+    setValue(prepared);
+    setWinRect(initialComposeRect());
     setMarkdownSource(false);
     setSaved(false);
     setSignatureError("");
@@ -381,6 +424,14 @@ export function ComposeDialog({
     setDismissedAttachmentReminder("");
   }, [draft, cancelConfirmation]);
   useEffect(() => {
+    if (!draft) return;
+    const onResize = () => {
+      setWinRect((prev) => clampComposeRect(prev));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [draft]);
+  useEffect(() => {
     if (!value?.accountId || value.signature?.accountId === value.accountId)
       return;
     setSignatureError("");
@@ -390,11 +441,20 @@ export function ComposeDialog({
     void call<MailSignature>("mail_signature", { accountId })
       .then((config) => {
         if (live)
-          setValue((current) =>
-            current?.id === id && current.accountId === accountId
-              ? { ...current, signature: signatureContent(accountId, config) }
-              : current,
-          );
+          setValue((current) => {
+            if (current?.id !== id || current.accountId !== accountId) {
+              return current;
+            }
+            const next = {
+              ...current,
+              signature: signatureContent(accountId, config),
+            };
+            if (!userEditedRef.current) {
+              initialDraftRef.current = next;
+              initialFingerprintRef.current = composeDirtyFingerprint(next);
+            }
+            return next;
+          });
       })
       .catch((e) => {
         if (live) setSignatureError(String(e));
@@ -428,7 +488,7 @@ export function ComposeDialog({
   useEffect(() => {
     if (!value || sending || closing) return;
     setSaved(false);
-    if (!hasDraftContent(value)) return;
+    if (!hasDraftContent(value) || !userEditedRef.current) return;
     const snapshot = value;
     const t = setTimeout(() => {
       void persist(async () => {
@@ -444,7 +504,88 @@ export function ComposeDialog({
     };
   }, [value, sending, closing]);
   function update(p: Partial<Compose>) {
+    userEditedRef.current = true;
     setValue((v) => (v ? { ...v, ...p } : null));
+  }
+  function isDraftDirty(current: Compose | null): boolean {
+    if (!current || !userEditedRef.current) return false;
+    return composeDirtyFingerprint(current) !== initialFingerprintRef.current;
+  }
+  function moveRecipient(
+    address: Address,
+    target: RecipientFieldName,
+  ) {
+    if (target !== "to") setExtra(true);
+    setValue((current) => {
+      if (!current) return current;
+      const existing = parseAddresses(current[target]);
+      if (
+        existing.some(
+          (a) => a.email.toLowerCase() === address.email.toLowerCase(),
+        )
+      ) {
+        return current;
+      }
+      userEditedRef.current = true;
+      const next = [...existing, address].map(formatAddress).join(", ");
+      return { ...current, [target]: next };
+    });
+  }
+  function startWindowMove(event: React.PointerEvent<HTMLDivElement>) {
+    if (expanded || event.button !== 0) return;
+    if (
+      (event.target as HTMLElement).closest(
+        "button, input, select, textarea, [role='button']",
+      )
+    )
+      return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origin = winRect;
+    const onMove = (ev: PointerEvent) => {
+      setWinRect(
+        clampComposeRect({
+          ...origin,
+          x: origin.x + (ev.clientX - startX),
+          y: origin.y + (ev.clientY - startY),
+        }),
+      );
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+  function startWindowResize(
+    edge: ResizeEdge,
+    event: React.PointerEvent<HTMLDivElement>,
+  ) {
+    if (expanded || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const origin = winRect;
+    let latestRect = origin;
+    const onMove = (ev: PointerEvent) => {
+      latestRect = resizeComposeRect(
+        origin,
+        edge,
+        ev.clientX - startX,
+        ev.clientY - startY,
+      );
+      setWinRect(latestRect);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      persistComposeSize(latestRect.width, latestRect.height);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   }
   const attachmentReminder = useMemo(
     () => (value ? detectAttachmentReminder(value) : null),
@@ -455,23 +596,49 @@ export function ComposeDialog({
   const attachmentReminderVisible =
     attachmentReminderNeedsConfirmation &&
     dismissedAttachmentReminder !== attachmentReminder.key;
-  async function close() {
+  async function close(mode: "save" | "discard" | "keep" = "save") {
     if (sending || closingNow.current) return;
     if (imageBusy.current) {
       toast.info(t("compose.bodyImagesLoadingWait"));
       return;
     }
     const current = latest.current;
+    setClosePromptOpen(false);
     closingNow.current = true;
     setClosing(true);
-    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    if (autosaveTimer.current) {
+      clearTimeout(autosaveTimer.current);
+      autosaveTimer.current = null;
+    }
     try {
-      if (current)
-        await persist(async () => {
-          if (hasDraftContent(current))
-            await call("save_draft", { draft: current });
-          else await call("delete_draft", { id: current.id });
-        });
+      if (current) {
+        if (mode === "save") {
+          await persist(async () => {
+            if (hasDraftContent(current))
+              await call("save_draft", { draft: current });
+            else await call("delete_draft", { id: current.id });
+          });
+        } else if (mode === "discard") {
+          const initial = initialDraftRef.current;
+          const existed = existedOnOpenRef.current;
+          await persist(async () => {
+            if (existed && initial && hasDraftContent(initial)) {
+              await call("save_draft", { draft: initial });
+            } else {
+              await call("delete_draft", { id: current.id });
+            }
+          });
+        } else {
+          // Unmodified close via Alt+W: remove empty drafts if existed, never create a stray draft
+          if (!hasDraftContent(current) && existedOnOpenRef.current) {
+            await persist(async () => {
+              await call("delete_draft", { id: current.id });
+            });
+          } else {
+            await persistence.current;
+          }
+        }
+      }
       const lease = session.current;
       if (native && !isDemo() && lease && current && lease.id === current.id) {
         await closeComposeSession(lease);
@@ -491,6 +658,19 @@ export function ComposeDialog({
       closingNow.current = false;
       setClosing(false);
     }
+  }
+  function requestClose(viaShortcut = false) {
+    if (sending || closingNow.current) return;
+    if (imageBusy.current) {
+      toast.info(t("compose.bodyImagesLoadingWait"));
+      return;
+    }
+    const current = latest.current;
+    if (current && isDraftDirty(current) && hasDraftContent(current)) {
+      setClosePromptOpen(true);
+      return;
+    }
+    void close(viaShortcut ? "keep" : "save");
   }
   async function valid() {
     if (imageBusy.current) {
@@ -1017,6 +1197,9 @@ export function ComposeDialog({
           if (next) requestAnimationFrame(() => document.getElementById("cc")?.focus());
           return next;
         });
+      } else if (action === "close") {
+        event.preventDefault();
+        requestClose(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1055,22 +1238,39 @@ export function ComposeDialog({
       toast.error(t("compose.addAttachmentFailed", { value0: String(error) }));
     }
   }
+  const hasSidePanel = deliveryPreview || (assistantHost?.childElementCount ?? 0) > 0;
+  const floatingStyle =
+    !expanded && !hasSidePanel
+      ? ({
+          left: `${winRect.x}px`,
+          top: `${winRect.y}px`,
+          width: `${winRect.width}px`,
+          height: `${winRect.height}px`,
+          transform: "none",
+        } as React.CSSProperties)
+      : undefined;
   return (
     <Dialog
       open={!!draft}
+      modal={false}
       onOpenChange={(v) => {
-        if (!v) void close();
+        if (!v) requestClose(true);
       }}
     >
       <DialogContent
-        className={`compose-workspace ${expanded ? "compose-expanded" : ""}`}
+        showOverlay={false}
+        style={floatingStyle}
+        className={`compose-workspace compose-apple-window ${expanded ? "compose-expanded" : ""}`}
         showCloseButton={false}
         onInteractOutside={(e) => e.preventDefault()}
+        onPointerDownOutside={(e) => e.preventDefault()}
+        onFocusOutside={(e) => e.preventDefault()}
         onEscapeKeyDown={(e) => {
           if (
             e.isComposing ||
             sending ||
             closing ||
+            closePromptOpen ||
             (!deliveryPreview && richEditor.current?.closeAssistant())
           )
             e.preventDefault();
@@ -1080,12 +1280,36 @@ export function ComposeDialog({
           } else if (expanded) {
             e.preventDefault();
             setExpanded(false);
+          } else if (latest.current && isDraftDirty(latest.current) && hasDraftContent(latest.current)) {
+            e.preventDefault();
+            setClosePromptOpen(true);
           }
         }}
       >
+        {!expanded && (
+          <>
+            {(["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const).map(
+              (edge) => (
+                <div
+                  key={edge}
+                  data-resize-edge={edge}
+                  className={`compose-resize-handle compose-resize-handle-${edge}`}
+                  onPointerDown={(e) => startWindowResize(edge, e)}
+                />
+              ),
+            )}
+          </>
+        )}
         <div className="compose-dialog" ref={dialogElement}>
           <DialogHeader>
-            <div className="compose-heading">
+            <div
+              className="compose-heading"
+              onPointerDown={startWindowMove}
+              onDoubleClick={(e) => {
+                if ((e.target as HTMLElement).closest("button")) return;
+                setExpanded((prev) => !prev);
+              }}
+            >
               <DialogTitle>
                 {draft?.subject.startsWith("Re:")
                   ? t("compose.replyMessage")
@@ -1124,13 +1348,14 @@ export function ComposeDialog({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
+                  title={`${t("compose.closeWindow")} · ${mailShortcutKeys.closeCompose}`}
                   aria-label={
                     hasContent
                       ? t("compose.saveDraftClose")
                       : t("compose.discardEmptyMessage")
                   }
                   disabled={sending || closing || imageLoading}
-                  onClick={() => void close()}
+                  onClick={() => requestClose(false)}
                 >
                   <X size={18} />
                 </Button>
@@ -1189,6 +1414,7 @@ export function ComposeDialog({
                     <Label htmlFor="to">{t("mail.field.to")}</Label>
                     <RecipientInput
                       id="to"
+                      fieldName="to"
                       autoFocus
                       value={value.to}
                       ariaInvalid={!!fieldErrors.to}
@@ -1199,6 +1425,7 @@ export function ComposeDialog({
                         setFieldErrors((prev) => ({ ...prev, to: undefined }));
                         update({ to });
                       }}
+                      onMoveAddress={moveRecipient}
                       suggestions={suggestions}
                     />
                     <Button
@@ -1221,6 +1448,7 @@ export function ComposeDialog({
                         <Label htmlFor="cc">{t("mail.field.cc")}</Label>
                         <RecipientInput
                           id="cc"
+                          fieldName="cc"
                           value={value.cc}
                           ariaInvalid={!!fieldErrors.cc}
                           ariaDescribedBy={
@@ -1233,6 +1461,7 @@ export function ComposeDialog({
                             }));
                             update({ cc });
                           }}
+                          onMoveAddress={moveRecipient}
                           suggestions={suggestions}
                         />
                       </div>
@@ -1248,6 +1477,7 @@ export function ComposeDialog({
                         <Label htmlFor="bcc">{t("compose.bcc")}</Label>
                         <RecipientInput
                           id="bcc"
+                          fieldName="bcc"
                           value={value.bcc}
                           ariaInvalid={!!fieldErrors.bcc}
                           ariaDescribedBy={
@@ -1260,6 +1490,7 @@ export function ComposeDialog({
                             }));
                             update({ bcc });
                           }}
+                          onMoveAddress={moveRecipient}
                           suggestions={suggestions}
                         />
                       </div>
@@ -1505,6 +1736,7 @@ export function ComposeDialog({
                           {value.quote.subject}
                         </div>
                         <MailContent
+                          collapseQuotedHistory={false}
                           html={
                             value.quote.html || textToHtml(value.quote.body)
                           }
@@ -1830,6 +2062,7 @@ export function ComposeDialog({
             >
               <MailContent
                 originalColors
+                collapseQuotedHistory={false}
                 title={t("compose.outgoingMessageBodyPreview")}
                 html={
                   previewContent.deliveryHtml ||
@@ -1842,6 +2075,41 @@ export function ComposeDialog({
         )}
       </DialogContent>
       {confirmationDialog}
+      <AlertDialog
+        open={closePromptOpen}
+        onOpenChange={(open) => {
+          if (!open) setClosePromptOpen(false);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("compose.closePrompt.title")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("compose.closePrompt.description")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="sm:justify-between">
+            <Button
+              type="button"
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+              onClick={() => void close("discard")}
+            >
+              {t("compose.closePrompt.dontSave")}
+            </Button>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row">
+              <AlertDialogCancel onClick={() => setClosePromptOpen(false)}>
+                {t("common.cancel")}
+              </AlertDialogCancel>
+              <AlertDialogAction onClick={() => void close("save")}>
+                {t("compose.closePrompt.save")}
+              </AlertDialogAction>
+            </div>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }

@@ -11,6 +11,7 @@ import {
   X,
   ShieldCheck,
   Upload,
+  RefreshCw,
 } from "lucide-react";
 import { call } from "@/lib/api";
 import { hasAddressName } from "@/lib/addresses";
@@ -64,7 +65,9 @@ export function ContactsPanel({
     [pgpKeys, setPgpKeys] = useState<PgpKeyInfo[]>([]),
     [keyPaste, setKeyPaste] = useState(""),
     [importingKey, setImportingKey] = useState(false),
-    [search, setSearch] = useState("");
+    [search, setSearch] = useState(""),
+    [sourceFilter, setSourceFilter] = useState<"all" | "manual" | "auto">("all"),
+    [syncingAuto, setSyncingAuto] = useState(false);
   const [editing, setEditing] = useState<Contact | null>(
     initial ? { ...initial, id: crypto.randomUUID() } : null,
   );
@@ -112,9 +115,30 @@ export function ContactsPanel({
       setBusy(false);
     }
   }
-  const visible = contacts.filter((c) =>
+  async function syncAuto() {
+    setSyncingAuto(true);
+    try {
+      const count = await call<number>("sync_auto_contacts");
+      await refresh();
+      toast.success(t("contacts.refreshedAuto", { value0: count }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setSyncingAuto(false);
+    }
+  }
+  const filteredBySource = contacts.filter((c) => {
+    if (sourceFilter === "manual") return c.source !== "auto";
+    if (sourceFilter === "auto") return c.source === "auto";
+    return true;
+  });
+  const matching = filteredBySource.filter((c) =>
     `${c.name} ${c.email}`.toLowerCase().includes(search.toLowerCase()),
   );
+  const RENDER_CAP = 200;
+  const visible = matching.slice(0, RENDER_CAP);
+  const manualCount = contacts.filter((c) => c.source !== "auto").length;
+  const autoCount = contacts.length - manualCount;
   const addContact = () =>
     setEditing({ id: crypto.randomUUID(), name: "", email: "" });
   const clearSearch = () => {
@@ -140,37 +164,81 @@ export function ContactsPanel({
             )}
           </span>
         </div>
-        {(loading || contacts.length > 0) && (
-          <Button onClick={addContact}>
-            <Plus />
-            {t("contacts.addContact")}
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            disabled={syncingAuto}
+            onClick={() => void syncAuto()}
+          >
+            <RefreshCw className={syncingAuto ? "animate-spin" : ""} />
+            {t("contacts.refreshAuto")}
           </Button>
-        )}
+          {(loading || contacts.length > 0) && (
+            <Button onClick={addContact}>
+              <Plus />
+              {t("contacts.addContact")}
+            </Button>
+          )}
+        </div>
       </div>
       {(loading || contacts.length > 0 || search) && (
-        <InputGroup className="contact-search">
-          <InputGroupAddon>
-            <Search />
-          </InputGroupAddon>
-          <InputGroupInput
-            ref={searchInput}
-            aria-label={t("contacts.searchContacts")}
-            placeholder={t("contacts.searchNameEmail")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          {search && visible.length > 0 && (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-sm"
-                aria-label={t("common.clearSearch")}
-                onClick={clearSearch}
-              >
-                <X />
-              </InputGroupButton>
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <InputGroup className="contact-search !mb-0">
+            <InputGroupAddon>
+              <Search />
             </InputGroupAddon>
+            <InputGroupInput
+              ref={searchInput}
+              aria-label={t("contacts.searchContacts")}
+              placeholder={t("contacts.searchNameEmail")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && visible.length > 0 && (
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-sm"
+                  aria-label={t("common.clearSearch")}
+                  onClick={clearSearch}
+                >
+                  <X />
+                </InputGroupButton>
+              </InputGroupAddon>
+            )}
+          </InputGroup>
+          {autoCount > 0 && (
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ["all", t("contacts.filter.all"), contacts.length],
+                  ["manual", t("contacts.filter.saved"), manualCount],
+                  ["auto", t("contacts.filter.auto"), autoCount],
+                ] as const
+              ).map(([key, label, count]) => (
+                <Button
+                  key={key}
+                  type="button"
+                  size="sm"
+                  variant={sourceFilter === key ? "secondary" : "ghost"}
+                  onClick={() => setSourceFilter(key)}
+                >
+                  {label}
+                  <span className="ml-1 text-xs text-muted-foreground tabular-nums">
+                    {count}
+                  </span>
+                </Button>
+              ))}
+            </div>
           )}
-        </InputGroup>
+        </div>
+      )}
+      {matching.length > RENDER_CAP && (
+        <p className="mb-3 text-xs text-muted-foreground">
+          {t("contacts.showingCount", {
+            value0: RENDER_CAP,
+            value1: matching.length,
+          })}
+        </p>
       )}
       <div className="contact-list">
         {visible.map((c) => {
@@ -185,6 +253,14 @@ export function ContactsPanel({
                   <strong title={hasAddressName(c) ? c.name : c.email}>
                     {hasAddressName(c) ? c.name : c.email}
                   </strong>
+                  {c.source === "auto" && (
+                    <Badge
+                      variant="outline"
+                      className="h-4 shrink-0 px-1 text-[10px] font-normal text-muted-foreground"
+                    >
+                      {t("contacts.autoCollectedBadge")}
+                    </Badge>
+                  )}
                   {contactKey && (
                     <Badge
                       variant="secondary"

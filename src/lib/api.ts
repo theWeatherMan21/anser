@@ -984,6 +984,9 @@ export async function call<T = void>(
       case "list_contacts":
         result = JSON.parse(demoStorage.getItem(key + "-contacts") || "[]");
         break;
+      case "sync_auto_contacts":
+        result = 0;
+        break;
       case "save_contact": {
         const list = JSON.parse(
           demoStorage.getItem(key + "-contacts") || "[]",
@@ -1779,6 +1782,7 @@ export async function call<T = void>(
         "import_apple_mail_rules",
         "list_drafts",
         "list_contacts",
+        "sync_auto_contacts",
         "get_preferences",
         "get_interface_language",
         "list_outbox",

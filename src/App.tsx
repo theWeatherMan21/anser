@@ -1266,7 +1266,7 @@ export default function App({
         setQuery((q) =>
           q.search === search ? q : { ...q, search, limit: 200 },
         ),
-      200,
+      140,
     );
     return () => clearTimeout(timer);
   }, [search]);

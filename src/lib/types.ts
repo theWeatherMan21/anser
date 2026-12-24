@@ -301,6 +301,8 @@ export interface Address {
 }
 export interface Contact extends Address {
   id: string;
+  source?: "manual" | "auto";
+  messageCount?: number;
 }
 export interface OutboxRecord {
   id: string;

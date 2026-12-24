@@ -24,6 +24,7 @@ import {
   type MailColorScheme,
 } from "../lib/mail-html";
 import { mailDocumentHeight } from "../lib/mail-layout";
+import { foldQuotedHistoryInDocument } from "../lib/mail-quote-fold";
 import { applyThemeAppearance, useTheme } from "../lib/theme";
 
 // 同一次渲染批次内按主题外观+配色缓存解析出的深色底色，微任务后自动失效：
@@ -74,6 +75,7 @@ export function MailContent({
   title = t("common.messageBody"),
   inspectable = false,
   originalColors = false,
+  collapseQuotedHistory = true,
   onDocumentReady,
   statusOverlay,
 }: {
@@ -81,6 +83,7 @@ export function MailContent({
   title?: string;
   inspectable?: boolean;
   originalColors?: boolean;
+  collapseQuotedHistory?: boolean;
   onDocumentReady?: (doc: Document | null) => void;
   onOpenLink: (href: string) => void;
   statusOverlay?: ReactNode;
@@ -320,6 +323,13 @@ export function MailContent({
     const restoreLinks = nativeFrame
       ? () => {}
       : interceptMailLinks(doc, (href) => open.current(href));
+    const restoreQuoteFold = collapseQuotedHistory
+      ? foldQuotedHistoryInDocument(doc, {
+          showLabel: t("reader.quote.showHistory"),
+          hideLabel: t("reader.quote.hideHistory"),
+          onToggle: resize,
+        })
+      : () => {};
     if (!nativeFrame) {
       doc.addEventListener("load", refresh, true);
       doc.addEventListener("error", refresh, true);
@@ -339,6 +349,7 @@ export function MailContent({
       restoreContextMenu();
       retryImages.current = () => {};
       restoreLinks();
+      restoreQuoteFold();
       if (!nativeFrame) {
         doc.removeEventListener("load", refresh, true);
         doc.removeEventListener("error", refresh, true);

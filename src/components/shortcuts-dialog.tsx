@@ -79,6 +79,7 @@ export function ShortcutsDialog({
           keys: mailShortcutKeys.toggleFormat,
         },
         { label: t("shortcuts.toggleBcc"), keys: mailShortcutKeys.toggleBcc },
+        { label: t("compose.shortcut.close"), keys: mailShortcutKeys.closeCompose },
       ],
     },
     {

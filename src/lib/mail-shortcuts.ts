@@ -31,7 +31,8 @@ export type ComposeShortcut =
   | "saveDraft"
   | "attach"
   | "toggleFormat"
-  | "toggleBcc";
+  | "toggleBcc"
+  | "close";
 
 function keyIs(event: KeyboardEvent, char: string, code: string) {
   return event.key.toLowerCase() === char || event.code === code;
@@ -117,6 +118,17 @@ export function globalMailShortcut(
 export function composeShortcut(
   event: KeyboardEvent,
 ): ComposeShortcut | undefined {
+  // Alt+W (Option+W on macOS, where key may be "∑") closes the compose window.
+  if (
+    event.altKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    keyIs(event, "w", "KeyW")
+  ) {
+    return "close";
+  }
+
   if (!hasPrimaryMod(event)) return;
 
   // Apple Mail: ⌥⌘B Show/Hide Cc & Bcc fields.
@@ -200,6 +212,9 @@ export const mailShortcutKeys = {
   },
   get toggleBcc() {
     return shortcut("⌥⌘B");
+  },
+  get closeCompose() {
+    return shortcut("⌥W");
   },
   get bold() {
     return shortcut("⌘B");

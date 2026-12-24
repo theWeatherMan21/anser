@@ -979,9 +979,16 @@ async fn edit_account(
     .map_err(|e| format!("账号配置更新后台任务异常：{e}"))?
 }
 #[tauri::command]
-async fn list_contacts(state: tauri::State<'_, AppState>) -> Result<Vec<Contact>> {
+async fn list_contacts(state: tauri::State<'_, AppState>) -> Result<Vec<ContactEntry>> {
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || store.contacts())
+    tauri::async_runtime::spawn_blocking(move || store.list_all_contacts())
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn sync_auto_contacts(state: tauri::State<'_, AppState>) -> Result<usize> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.sync_auto_contacts())
         .await
         .map_err(err)?
 }
@@ -995,15 +1002,9 @@ async fn save_contact(state: tauri::State<'_, AppState>, contact: Contact) -> Re
 #[tauri::command]
 async fn delete_contact(state: tauri::State<'_, AppState>, id: String) -> Result<()> {
     let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store
-            .db()?
-            .execute("DELETE FROM contacts WHERE id=?1", [id])
-            .map_err(err)?;
-        Ok(())
-    })
-    .await
-    .map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || store.delete_contact(&id))
+        .await
+        .map_err(err)?
 }
 #[tauri::command]
 async fn contact_suggestions(state: tauri::State<'_, AppState>) -> Result<Vec<Address>> {
@@ -3858,6 +3859,7 @@ pub fn run() {
             cancel_authorization,
             edit_account,
             list_contacts,
+            sync_auto_contacts,
             save_contact,
             delete_contact,
             contact_suggestions,

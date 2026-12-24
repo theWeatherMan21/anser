@@ -855,12 +855,32 @@ describe("draft list after composing", () => {
     await openDraft();
     await change("#subject", "Draft after editing");
     await click(composeButton("保存草稿并关闭"));
+    await click(
+      [...document.querySelectorAll('[role="alertdialog"] button')].find(
+        (button) => button.textContent?.trim() === "保存草稿",
+      ) ?? null,
+    );
     expect(host.querySelector(".draft-card h3")?.textContent).toBe(
       "Draft after editing",
     );
     await click(host.querySelector(".draft-card button"));
     await change("#subject", "");
-    await change("#to", "");
+    const toInput = document.querySelector<HTMLInputElement>("#to")!;
+    if (document.querySelector(".recipient-token")) {
+      await act(async () => {
+        toInput.focus();
+        toInput.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+        );
+      });
+      await act(async () => {
+        toInput.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+        );
+      });
+    } else {
+      await change("#to", "");
+    }
     await click(composeButton("舍弃空白邮件"));
     expect(host.querySelector(".draft-card")).toBeNull();
     expect(host.textContent).toContain("暂时没有草稿");

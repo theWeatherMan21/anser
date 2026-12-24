@@ -2857,6 +2857,96 @@ kbd {
   max-width: 1700px !important;
   grid-template-columns: minmax(0, 1fr) clamp(29rem, 40%, 38rem);
 }
+.compose-workspace.compose-apple-window {
+  max-width: calc(100vw - 24px) !important;
+  max-height: calc(100dvh - 40px);
+}
+.compose-workspace.compose-apple-window:not(.compose-expanded):not(:has(.compose-assistant-host > *)):not(:has(.compose-preview-panel)) {
+  max-width: none !important;
+}
+.compose-workspace.compose-apple-window .compose-dialog {
+  padding-top: 12px;
+  border-radius: 12px;
+  border-color: color-mix(in srgb, var(--border) 90%, var(--foreground) 10%);
+  box-shadow:
+    0 20px 54px rgba(0, 0, 0, 0.2),
+    0 4px 14px rgba(0, 0, 0, 0.08),
+    0 0 0 0.5px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+.dark .compose-workspace.compose-apple-window .compose-dialog {
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.52),
+    0 4px 16px rgba(0, 0, 0, 0.28),
+    0 0 0 0.5px rgba(255, 255, 255, 0.14);
+}
+.compose-workspace.compose-apple-window .compose-heading {
+  cursor: grab;
+  user-select: none;
+}
+.compose-workspace.compose-apple-window .compose-heading:active {
+  cursor: grabbing;
+}
+.compose-resize-handle {
+  position: absolute;
+  z-index: 40;
+  touch-action: none;
+}
+.compose-resize-handle-n {
+  top: -4px;
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+.compose-resize-handle-s {
+  bottom: -4px;
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+.compose-resize-handle-e {
+  top: 10px;
+  right: -4px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+.compose-resize-handle-w {
+  top: 10px;
+  left: -4px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+.compose-resize-handle-nw {
+  top: -5px;
+  left: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+.compose-resize-handle-ne {
+  top: -5px;
+  right: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+.compose-resize-handle-sw {
+  bottom: -5px;
+  left: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+.compose-resize-handle-se {
+  bottom: -5px;
+  right: -5px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
 .compose-workspace.compose-expanded {
   width: calc(100vw - 24px) !important;
   max-width: none !important;
@@ -3304,10 +3394,119 @@ kbd {
 .rich-body .find-and-replace-result-current {
   outline: 2px solid var(--item-selected-indicator);
 }
+.mail-plain-quote-section {
+  margin-top: 10px;
+}
+.mail-quote-toggle {
+  height: 24px !important;
+  padding: 0 10px !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+  color: var(--muted);
+  font-size: 12px !important;
+  gap: 6px !important;
+}
+.mail-quote-toggle:hover {
+  background: color-mix(in srgb, var(--foreground) 10%, transparent);
+  color: var(--foreground);
+}
+.mail-quote-dots {
+  font-weight: 700;
+  letter-spacing: 1px;
+  line-height: 1;
+}
+.mail-plain-quoted-body {
+  margin-top: 8px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+}
 .recipient-input {
   position: relative;
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: text;
+  transition: background-color 120ms ease;
+}
+.recipient-input.is-drag-over {
+  background: color-mix(in srgb, #007aff 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #007aff 40%, transparent);
+}
+.recipient-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: min(100%, 280px);
+  height: 22px;
+  padding: 0 2px 0 7px;
+  border-radius: 5px;
+  background: #cfe5ff;
+  color: #0b3c78;
+  font-size: 13px;
+  line-height: 1;
+  font-weight: 400;
+  user-select: none;
+  cursor: default;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.recipient-token:hover {
+  background: #bddaff;
+}
+.recipient-token.is-selected {
+  background: #007aff;
+  color: #ffffff;
+}
+.dark .recipient-token {
+  background: #1b3d66;
+  color: #d6e9ff;
+}
+.dark .recipient-token:hover {
+  background: #234c7d;
+}
+.dark .recipient-token.is-selected {
+  background: #0a84ff;
+  color: #ffffff;
+}
+.recipient-token-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recipient-token-trigger {
+  width: 16px !important;
+  height: 16px !important;
+  min-width: 16px !important;
+  padding: 0 !important;
+  border-radius: 3px !important;
+  color: inherit !important;
+  opacity: 0.72;
+}
+.recipient-token-trigger:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent) !important;
+}
+.recipient-token-input {
+  flex: 1 1 90px;
+  min-width: 72px;
+  height: 24px !important;
+  min-height: 24px !important;
+  padding: 0 2px !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-size: 13px;
+}
+.recipient-token-input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
 }
 .contact-search {
   width: min(100%, 28rem);

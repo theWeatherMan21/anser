@@ -1,6 +1,7 @@
 use crate::{archive, models::*, store::Store};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 #[derive(Default)]
 pub struct SyncSchedule {
@@ -148,6 +149,277 @@ impl Store {
     pub fn archive_health(&self) -> Result<ArchiveHealth> {
         crate::archive_verification::check_now(self, "deep")
     }
+    pub fn ensure_auto_contacts_table(db: &rusqlite::Connection) -> Result<()> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS auto_contacts(
+                email TEXT PRIMARY KEY COLLATE NOCASE,
+                name TEXT NOT NULL DEFAULT '',
+                last_seen REAL NOT NULL DEFAULT 0,
+                message_count INTEGER NOT NULL DEFAULT 1,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS auto_contacts_rank
+                ON auto_contacts(deleted, message_count DESC, last_seen DESC);",
+        )
+        .map_err(err)
+    }
+    fn clean_auto_contact_name(raw_name: &str, email: &str) -> String {
+        let trimmed = raw_name
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'))
+            .trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['\r', '\n'])
+            || trimmed.eq_ignore_ascii_case(email.trim())
+        {
+            return String::new();
+        }
+        trimmed.chars().take(120).collect()
+    }
+    fn is_ignored_auto_email(email_lower: &str, own_emails: &std::collections::HashSet<String>) -> bool {
+        if own_emails.contains(email_lower) {
+            return true;
+        }
+        let local = email_lower.split('@').next().unwrap_or("");
+        matches!(local, "mailer-daemon" | "postmaster")
+    }
+    pub(crate) fn record_auto_contacts_in_tx(
+        tx: &rusqlite::Connection,
+        own_email: &str,
+        headers: &[&str],
+        instant: f64,
+    ) -> Result<()> {
+        let own_lower = own_email.trim().to_lowercase();
+        let mut own_set = std::collections::HashSet::new();
+        if !own_lower.is_empty() {
+            own_set.insert(own_lower);
+        }
+        let mut seen: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for header in headers {
+            if header.trim().is_empty() {
+                continue;
+            }
+            for addr in archive::addresses(header).unwrap_or_default() {
+                let email = addr.email.trim();
+                if email.is_empty() || email.parse::<lettre::Address>().is_err() {
+                    continue;
+                }
+                let key = email.to_lowercase();
+                if Self::is_ignored_auto_email(&key, &own_set) {
+                    continue;
+                }
+                let name = Self::clean_auto_contact_name(&addr.name, email);
+                let entry = seen
+                    .entry(key)
+                    .or_insert_with(|| (email.to_string(), String::new()));
+                if entry.1.is_empty() && !name.is_empty() {
+                    entry.1 = name;
+                }
+            }
+        }
+        if seen.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO auto_contacts(email,name,last_seen,message_count,deleted)
+                 VALUES(?1,?2,?3,1,0)
+                 ON CONFLICT(email) DO UPDATE SET
+                   name = CASE
+                     WHEN excluded.name != '' AND (auto_contacts.name = '' OR excluded.last_seen >= auto_contacts.last_seen)
+                       THEN excluded.name
+                     ELSE auto_contacts.name
+                   END,
+                   last_seen = MAX(auto_contacts.last_seen, excluded.last_seen),
+                   message_count = auto_contacts.message_count + 1",
+            )
+            .map_err(err)?;
+        for (email, name) in seen.into_values() {
+            let _ = stmt.execute(params![email, name, instant]);
+        }
+        Ok(())
+    }
+    /// Scan corresponded messages (`search_documents` sender/recipients) and
+    /// populate `auto_contacts` with the best display name and frequency.
+    pub fn sync_auto_contacts(&self) -> Result<usize> {
+        let own_emails: std::collections::HashSet<String> = self
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.email.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        // email_lower -> (display_email, best_name, best_name_instant, max_instant, count)
+        let mut collected: std::collections::HashMap<String, (String, String, f64, f64, i64)> =
+            std::collections::HashMap::new();
+        {
+            let db = self.db()?;
+            Self::ensure_auto_contacts_table(&db)?;
+            let mut stmt = db
+                .prepare("SELECT sender,recipients,COALESCE(instant,0) FROM search_documents")
+                .map_err(err)?;
+            let mut rows = stmt.query([]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let sender: String = row.get(0).map_err(err)?;
+                let recipients: String = row.get(1).map_err(err)?;
+                let instant: f64 = row.get(2).map_err(err)?;
+                let mut msg_seen = std::collections::HashSet::<String>::new();
+                for header in [&sender, &recipients] {
+                    if header.trim().is_empty() {
+                        continue;
+                    }
+                    for addr in archive::addresses(header).unwrap_or_default() {
+                        let email = addr.email.trim();
+                        if email.is_empty() || email.parse::<lettre::Address>().is_err() {
+                            continue;
+                        }
+                        let key = email.to_lowercase();
+                        if Self::is_ignored_auto_email(&key, &own_emails) {
+                            continue;
+                        }
+                        let name = Self::clean_auto_contact_name(&addr.name, email);
+                        let is_first_in_msg = msg_seen.insert(key.clone());
+                        let entry = collected.entry(key).or_insert_with(|| {
+                            (email.to_string(), String::new(), f64::NEG_INFINITY, instant, 0)
+                        });
+                        if is_first_in_msg {
+                            entry.4 += 1;
+                        }
+                        if instant > entry.3 {
+                            entry.3 = instant;
+                        }
+                        if !name.is_empty()
+                            && (entry.1.is_empty() || instant >= entry.2)
+                        {
+                            entry.1 = name;
+                            entry.2 = instant;
+                        }
+                    }
+                }
+            }
+        }
+        let total = collected.len();
+        let mut db = self.db()?;
+        Self::ensure_auto_contacts_table(&db)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO auto_contacts(email,name,last_seen,message_count,deleted)
+                     VALUES(?1,?2,?3,?4,0)
+                     ON CONFLICT(email) DO UPDATE SET
+                       name = CASE
+                         WHEN excluded.name != '' AND (auto_contacts.name = '' OR excluded.last_seen >= auto_contacts.last_seen)
+                           THEN excluded.name
+                         ELSE auto_contacts.name
+                       END,
+                       last_seen = MAX(auto_contacts.last_seen, excluded.last_seen),
+                       message_count = MAX(auto_contacts.message_count, excluded.message_count)",
+                )
+                .map_err(err)?;
+            for (email, name, _, last_seen, count) in collected.into_values() {
+                stmt.execute(params![email, name, last_seen, count])
+                    .map_err(err)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO preferences(key,data) VALUES('auto-contacts-v1','1')
+             ON CONFLICT(key) DO UPDATE SET data='1'",
+            [],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(total)
+    }
+    pub fn list_all_contacts(&self) -> Result<Vec<ContactEntry>> {
+        if self.setting("auto-contacts-v1")?.as_deref() != Some("1")
+            && !self.large_library.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = self.sync_auto_contacts();
+        }
+        let own_emails: std::collections::HashSet<String> = self
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.email.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let manual = self.contacts()?;
+        let mut manual_emails = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(manual.len() + 64);
+        for c in manual {
+            manual_emails.insert(c.email.trim().to_lowercase());
+            out.push(ContactEntry {
+                id: c.id,
+                name: c.name,
+                email: c.email,
+                source: "manual".into(),
+                message_count: None,
+            });
+        }
+        let db = self.db()?;
+        Self::ensure_auto_contacts_table(&db)?;
+        let mut query = db
+            .prepare(
+                "SELECT email,name,message_count
+                 FROM auto_contacts
+                 WHERE deleted=0
+                 ORDER BY message_count DESC, last_seen DESC, email COLLATE NOCASE",
+            )
+            .map_err(err)?;
+        let auto_rows = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(err)?;
+        for row in auto_rows {
+            let (email, name, count) = row.map_err(err)?;
+            let key = email.trim().to_lowercase();
+            if manual_emails.contains(&key) || Self::is_ignored_auto_email(&key, &own_emails) {
+                continue;
+            }
+            out.push(ContactEntry {
+                id: format!("auto:{key}"),
+                name,
+                email,
+                source: "auto".into(),
+                message_count: Some(count.max(1) as u32),
+            });
+        }
+        Ok(out)
+    }
+    pub fn delete_contact(&self, id: &str) -> Result<()> {
+        let db = self.db()?;
+        Self::ensure_auto_contacts_table(&db)?;
+        if let Some(email) = id.strip_prefix("auto:") {
+            db.execute(
+                "UPDATE auto_contacts SET deleted=1 WHERE email=?1 COLLATE NOCASE",
+                [email],
+            )
+            .map_err(err)?;
+            return Ok(());
+        }
+        let existing_email: Option<String> = db
+            .query_row("SELECT email FROM contacts WHERE id=?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        db.execute("DELETE FROM contacts WHERE id=?1", [id])
+            .map_err(err)?;
+        if let Some(email) = existing_email {
+            let _ = db.execute(
+                "UPDATE auto_contacts SET deleted=1 WHERE email=?1 COLLATE NOCASE",
+                [email],
+            );
+        }
+        Ok(())
+    }
     pub fn contacts(&self) -> Result<Vec<Contact>> {
         let db = self.db()?;
         let mut query = db
@@ -173,32 +445,74 @@ impl Store {
         if contact.id.trim().is_empty() {
             return Err("联系人标识不能为空".into());
         }
-        self.db()?.execute("INSERT INTO contacts(id,name,email) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name=excluded.name,email=excluded.email",
-            params![contact.id,contact.name.trim(),email]).map_err(|e| match e {
+        // Promoting an auto-collected contact turns it into a saved manual contact.
+        let id = if contact.id.starts_with("auto:") {
+            Uuid::new_v4().to_string()
+        } else {
+            contact.id.clone()
+        };
+        let db = self.db()?;
+        db.execute("INSERT INTO contacts(id,name,email) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name=excluded.name,email=excluded.email",
+            params![id, contact.name.trim(), email]).map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(ref code, _) if code.code == rusqlite::ErrorCode::ConstraintViolation => "该邮箱已存在于通讯录中".to_string(),
                 other => err(other),
             })?;
+        let _ = Self::ensure_auto_contacts_table(&db);
+        let _ = db.execute(
+            "UPDATE auto_contacts SET deleted=0 WHERE email=?1 COLLATE NOCASE",
+            [email],
+        );
         Ok(())
     }
     pub fn contact_suggestions(&self) -> Result<Vec<Address>> {
         let mut addresses = BTreeMap::<String, (Address, u32)>::new();
         let db = self.db()?;
-        let mut query = db
-            .prepare("SELECT data FROM message_listing ORDER BY rowid DESC LIMIT 1000")
-            .map_err(err)?;
-        for row in query
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(err)?
-        {
-            let mail: Mail = serde_json::from_str(&row.map_err(err)?).map_err(err)?;
-            for value in [&mail.sender, &mail.recipients] {
-                for address in archive::addresses(value).unwrap_or_default() {
-                    if address.email.parse::<lettre::Address>().is_err() {
+        let _ = Self::ensure_auto_contacts_table(&db);
+        let mut auto_count = 0usize;
+        if let Ok(mut query) = db.prepare(
+            "SELECT email,name,message_count FROM auto_contacts
+             WHERE deleted=0
+             ORDER BY message_count DESC, last_seen DESC
+             LIMIT 500",
+        ) {
+            if let Ok(rows) = query.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (email, name, count) = row;
+                    if email.parse::<lettre::Address>().is_err() {
                         continue;
                     }
-                    let key = address.email.to_lowercase();
-                    let entry = addresses.entry(key).or_insert((address, 0));
-                    entry.1 += 1;
+                    auto_count += 1;
+                    addresses.insert(
+                        email.to_lowercase(),
+                        (Address { name, email }, count.clamp(1, u32::MAX as i64 - 1) as u32),
+                    );
+                }
+            }
+        }
+        if auto_count == 0 {
+            let mut query = db
+                .prepare("SELECT data FROM message_listing ORDER BY rowid DESC LIMIT 1000")
+                .map_err(err)?;
+            for row in query
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(err)?
+            {
+                let mail: Mail = serde_json::from_str(&row.map_err(err)?).map_err(err)?;
+                for value in [&mail.sender, &mail.recipients] {
+                    for address in archive::addresses(value).unwrap_or_default() {
+                        if address.email.parse::<lettre::Address>().is_err() {
+                            continue;
+                        }
+                        let key = address.email.to_lowercase();
+                        let entry = addresses.entry(key).or_insert((address, 0));
+                        entry.1 += 1;
+                    }
                 }
             }
         }
@@ -216,7 +530,7 @@ impl Store {
         }
         let mut items: Vec<_> = addresses.into_values().collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.email.cmp(&b.0.email)));
-        Ok(items.into_iter().take(200).map(|(a, _)| a).collect())
+        Ok(items.into_iter().take(500).map(|(a, _)| a).collect())
     }
     pub fn outbox(&self) -> Result<Vec<OutboxRecord>> {
         let db = self.db()?;
@@ -337,5 +651,69 @@ impl Store {
             .execute("DELETE FROM drafts WHERE id=?1", [id])
             .map_err(err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod auto_contacts_tests {
+    use super::*;
+    use crate::tests::{account, raw};
+
+    #[test]
+    fn auto_contacts_collects_corresponded_names_skips_own_and_respects_manual_override_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let acc = account();
+        store.save_account(&acc).unwrap();
+
+        // Ingest incoming mail with Alice <alice@example.com> and Bob <bob@example.com>
+        store.ingest(&acc, "INBOX", "1:1", &raw(), false).unwrap();
+        let raw2 = b"From: \"Dominika Kotlowska\" <dominika@terramar.pl>\r\nTo: test@example.com, \"Anna Czapnik\" <a.czapnik@terramar.pl>\r\nCc: mailer-daemon@terramar.pl\r\nSubject: Cargo inquiry\r\nDate: Thu, 24 Dec 2026 10:00:00 +0800\r\nMessage-ID: <auto-contact-2@terramar.pl>\r\n\r\nHello!\r\n";
+        store.ingest(&acc, "INBOX", "1:2", raw2, false).unwrap();
+
+        let count = store.sync_auto_contacts().unwrap();
+        assert!(count >= 3, "expected at least 3 auto contacts, got {count}");
+
+        let all = store.list_all_contacts().unwrap();
+        // Own account email and mailer-daemon must be excluded
+        assert!(!all.iter().any(|c| c.email.eq_ignore_ascii_case(&acc.email)));
+        assert!(!all.iter().any(|c| c.email.contains("mailer-daemon")));
+
+        let dom = all
+            .iter()
+            .find(|c| c.email.eq_ignore_ascii_case("dominika@terramar.pl"))
+            .expect("Dominika should be auto-collected");
+        assert_eq!(dom.name, "Dominika Kotlowska");
+        assert_eq!(dom.source, "auto");
+        assert!(dom.id.starts_with("auto:"));
+
+        // Promoting auto contact via save_contact overrides it as manual
+        store
+            .save_contact(&Contact {
+                id: dom.id.clone(),
+                name: "Dominika VIP".into(),
+                email: dom.email.clone(),
+            })
+            .unwrap();
+        let after_promote = store.list_all_contacts().unwrap();
+        let promoted: Vec<_> = after_promote
+            .iter()
+            .filter(|c| c.email.eq_ignore_ascii_case("dominika@terramar.pl"))
+            .collect();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].source, "manual");
+        assert_eq!(promoted[0].name, "Dominika VIP");
+
+        // Deleting an auto contact keeps it deleted even after another sync
+        let anna = after_promote
+            .iter()
+            .find(|c| c.email.eq_ignore_ascii_case("a.czapnik@terramar.pl"))
+            .expect("Anna should be auto-collected");
+        store.delete_contact(&anna.id).unwrap();
+        store.sync_auto_contacts().unwrap();
+        let after_delete = store.list_all_contacts().unwrap();
+        assert!(!after_delete
+            .iter()
+            .any(|c| c.email.eq_ignore_ascii_case("a.czapnik@terramar.pl")));
     }
 }

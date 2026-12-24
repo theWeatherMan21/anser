@@ -428,6 +428,16 @@ pub struct Contact {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContactEntry {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<u32>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutboxRecord {
     pub id: String,
     pub status: String,

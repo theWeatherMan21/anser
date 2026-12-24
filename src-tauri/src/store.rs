@@ -495,7 +495,8 @@ impl Store {
             folder_cfi_count_cache: Arc::new(Mutex::new(Vec::new())),
         };
         let db = s.db()?;
-        // Ensure local-only pinned mails table exists without bumping SCHEMA_VERSION
+        // Ensure local-only pinned mails and auto_contacts tables exist without bumping SCHEMA_VERSION
+        let _ = Store::ensure_auto_contacts_table(&db);
         // (avoids expensive schema checks across 370k-row legacy archives).
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS pinned_mails(mail_id TEXT PRIMARY KEY, pinned_at INTEGER NOT NULL);",
@@ -879,6 +880,33 @@ impl Store {
                             "WARN",
                             "perf",
                             &format!("folder_switch_indexes deferred: {e}"),
+                        ),
+                    }
+                });
+            }
+        }
+        // 自动收录历史往来邮箱与姓名（大库延后 2.5s 在后台执行，不阻塞冷启动）。
+        if self.setting("auto-contacts-v1")?.as_deref() != Some("1") {
+            if !is_large {
+                let _ = self.sync_auto_contacts();
+            } else {
+                let bg = self.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    let started = std::time::Instant::now();
+                    match bg.sync_auto_contacts() {
+                        Ok(count) => bg.log_diagnostic(
+                            "INFO",
+                            "perf",
+                            &format!(
+                                "auto_contacts synced count={count} {}ms",
+                                started.elapsed().as_millis()
+                            ),
+                        ),
+                        Err(e) => bg.log_diagnostic(
+                            "WARN",
+                            "perf",
+                            &format!("auto_contacts deferred: {e}"),
                         ),
                     }
                 });
@@ -2206,6 +2234,15 @@ impl Store {
         // 在大库上若入库前对话图已同步，则顺手推进 graph_projection.revision，
         // 避免同步结束后再次触发 35 万行全表删除重建。
         if is_new || upgraded {
+            let instant = chrono::DateTime::parse_from_rfc3339(&mail.date)
+                .map(|dt| dt.timestamp() as f64)
+                .unwrap_or(0.0);
+            let _ = Self::record_auto_contacts_in_tx(
+                tx,
+                &a.email,
+                &[&mail.sender, &mail.recipients, &mail.cc],
+                instant,
+            );
             let _ = crate::conversation::link_message_live_in(tx, &mail);
             if let Some((prev_conv, prev_proj)) = prev_revs {
                 let _ = crate::conversation::sync_graph_projection_if_was_current(

@@ -100,15 +100,42 @@ pub fn phrase(input: &str) -> Option<String> {
         .then(|| format!("\"{}\"", input.replace('"', "\"\"")))
 }
 
+/// True when SQLite FTS5 `trigram` (case_sensitive=0) phrase MATCH on `all_text`
+/// is strictly equivalent to `instr(lower(all_text), lower(input)) > 0`:
+/// - >= 3 chars and no NUL byte (`phrase(input).is_some()`),
+/// - every char is either ASCII (where SQLite `lower()` and FTS5 trigram fold
+///   A-Z <-> a-z identically) or non-cased Unicode (CJK, digits, symbols, emoji).
+/// Non-ASCII cased letters (e.g. `é`/`É`) keep the exact `instr(lower())` check
+/// so SQLite's ASCII-only `lower()` semantics never drift.
+pub fn fts_trigram_is_exact(input: &str) -> bool {
+    phrase(input).is_some()
+        && input
+            .chars()
+            .all(|c| c.is_ascii() || (!c.is_lowercase() && !c.is_uppercase()))
+}
+
 /// 逐行子串判定，与 `instr(lower(x),lower(term))>0` 严格等价：
 /// - 含 ASCII 字母且不含 `%`/`_`：用 LIKE。SQLite 的 LIKE 只折叠 ASCII 大小写，
 ///   和 lower() 口径一致，但不给每行正文做一次 lower() 分配；
 /// - 含 ASCII 字母但也含 `%`/`_`：仍走 lower+instr，免得把用户打的字符当通配符；
 /// - 不含 ASCII 字母（中文、数字、符号）：大小写折叠不可能改变结果，直接 instr。
-fn substring_match(haystack: &str) -> String {
+pub(crate) fn substring_match(haystack: &str) -> String {
     format!(
         "(CASE WHEN ?2 GLOB '*[A-Za-z]*' AND NOT (?2 GLOB '*[%_]*') THEN {haystack} LIKE '%'||?2||'%' WHEN ?2 GLOB '*[A-Za-z]*' THEN instr(lower({haystack}),lower(?2)) ELSE instr({haystack},?2) END)>0"
     )
+}
+
+/// Maps `search_field` to its concrete `search_documents` column so SQLite
+/// avoids fetching unrelated large blobs (e.g. `body`/`all_text`) when
+/// searching only `subject`, `sender`, or `recipients`.
+pub(crate) fn field_column(field: &str) -> &'static str {
+    match field {
+        "subject" => "subject",
+        "sender" => "sender",
+        "recipients" => "recipients",
+        "body" => "body",
+        _ => "all_text",
+    }
 }
 
 pub fn predicate(indexed: bool) -> String {

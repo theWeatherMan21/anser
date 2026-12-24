@@ -560,6 +560,159 @@ fn filtered(indexed: bool, readable_all: bool) -> String {
 fn units(request: &PageRequest, materialized: bool) -> String {
     units_ex(request, materialized, false)
 }
+fn search_units_ex(
+    request: &PageRequest,
+    materialized: bool,
+    readable_all: bool,
+    has_unsafe_fts: bool,
+) -> String {
+    let q = &request.query;
+    let indexed = search::phrase(&q.search).is_some();
+    let col = search::field_column(&q.search_field);
+    let exact_fts = indexed && col == "all_text" && search::fts_trigram_is_exact(&q.search);
+    let sources_table = if readable_all { "sources" } else { "trusted_sources" };
+
+    // Drive directly off `search_fts` when indexed (avoiding double-scanning
+    // `search_documents` via `IN (SELECT ...)` and avoiding `all_text LIKE`
+    // when FTS5 trigram is mathematically exact).
+    let (from_clause, mut conds): (String, Vec<String>) = if indexed {
+        if !has_unsafe_fts {
+            let mut c = vec!["search_fts MATCH ?10".to_string()];
+            if !exact_fts {
+                c.push(search::substring_match(&format!("d.{col}")));
+            }
+            (
+                "FROM search_fts f JOIN search_documents d ON d.rowid=f.rowid".to_string(),
+                c,
+            )
+        } else {
+            let mut c = Vec::new();
+            if exact_fts {
+                c.push(format!(
+                    "(d.fts_safe=1 OR {})",
+                    search::substring_match("d.all_text")
+                ));
+            } else {
+                c.push(search::substring_match(&format!("d.{col}")));
+            }
+            (
+                "FROM (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand JOIN search_documents d ON d.rowid=cand.rid".to_string(),
+                c,
+            )
+        }
+    } else {
+        (
+            "FROM search_documents d".to_string(),
+            vec![
+                search::substring_match(&format!("d.{col}")),
+                "?10=''".to_string(),
+            ],
+        )
+    };
+
+    let need_listing_join = !q.tag.trim().is_empty();
+    let listing_join = if need_listing_join {
+        " JOIN message_listing listing ON listing.id=d.mail_id"
+    } else {
+        ""
+    };
+
+    // Pre-materialize role folder sets (typically 1-3 rows) so `json_each` runs
+    // once instead of once per matched message.
+    let need_sent = q.view == "sent"
+        || q.view == "unread"
+        || q.unread_only
+        || (q.exclude_sent && q.remote_folder.is_empty());
+    let need_drafts = q.view == "unread" || q.unread_only || q.exclude_drafts;
+
+    let mut helper_ctes: Vec<String> = Vec::new();
+    if need_sent {
+        helper_ctes.push(
+            "sent_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='sent'))".to_string(),
+        );
+    }
+    if need_drafts {
+        helper_ctes.push(
+            "draft_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='drafts'))".to_string(),
+        );
+    }
+
+    let sent_pred = format!(
+        "(EXISTS(SELECT 1 FROM {sources_table} s JOIN sent_folders sf ON sf.account_id=s.account_id AND sf.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Sent' AND (NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Sent') OR EXISTS(SELECT 1 FROM {sources_table} s JOIN outbox o ON o.id=s.remote_id WHERE s.mail_id=d.mail_id AND s.folder='Sent' AND o.status='sent'))))"
+    );
+    let draft_pred = format!(
+        "(EXISTS(SELECT 1 FROM {sources_table} s JOIN draft_folders df ON df.account_id=s.account_id AND df.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Drafts' AND NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Drafts')))"
+    );
+
+    if !readable_all {
+        conds.push(
+            "(d.saved_locally=1 OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh ON rh.account_id=rs.account_id AND rh.folder=rs.folder WHERE rs.mail_id=d.mail_id AND rs.active=1) OR EXISTS(SELECT 1 FROM trusted_sources rt WHERE rt.mail_id=d.mail_id AND rt.active=1))".to_string(),
+        );
+    }
+    conds.push("(?1='' OR d.account_id=?1)".to_string());
+    conds.push("(?3='' OR d.local_folder=?3 COLLATE NOCASE OR EXISTS(SELECT 1 FROM mail_local_folders mf WHERE mf.mail_id=d.mail_id AND mf.folder=?3 COLLATE NOCASE))".to_string());
+    conds.push(if q.view == "trash" {
+        "d.trashed=1".to_string()
+    } else {
+        "d.trashed=0".to_string()
+    });
+    match q.view.as_str() {
+        "unread" => conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})")),
+        "starred" => conds.push("d.starred=1".to_string()),
+        "sent" => conds.push(sent_pred.clone()),
+        "local" => conds.push("d.saved_locally=1".to_string()),
+        _ => {}
+    }
+    if q.unread_only && q.view != "unread" {
+        conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})"));
+    }
+    if q.starred_only && q.view != "starred" {
+        conds.push("d.starred=1".to_string());
+    }
+    if q.attachments_only {
+        conds.push("d.has_attachments=1".to_string());
+    }
+    if !q.remote_folder.is_empty() {
+        conds.push(format!(
+            "EXISTS(SELECT 1 FROM {sources_table} s WHERE s.mail_id=d.mail_id AND s.account_id=d.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))"
+        ));
+    }
+    if q.exclude_sent && q.view != "sent" && q.remote_folder.is_empty() {
+        conds.push(format!("NOT ({sent_pred})"));
+    }
+    if need_listing_join {
+        conds.push(
+            "EXISTS(SELECT 1 FROM json_each(listing.data,'$.tags') WHERE value=?16 COLLATE NOCASE)".to_string(),
+        );
+    }
+    if q.exclude_drafts {
+        conds.push(format!("NOT ({draft_pred})"));
+    }
+    conds.push("(?11 IS NULL OR d.instant>=?11)".to_string());
+    conds.push("(?12 IS NULL OR d.instant<?12)".to_string());
+    // Keep unused bindings referenced cleanly so rusqlite parameter indices ?1..=?16 stay intact.
+    conds.push("(?2 IS NOT NULL AND ?4 IS NOT NULL AND ?5 IS NOT NULL AND ?6 IS NOT NULL AND ?7 IS NOT NULL AND ?8 IS NOT NULL AND ?9 IS NOT NULL AND ?13 IS NOT NULL AND ?14 IS NOT NULL AND ?15 IS NOT NULL AND ?16 IS NOT NULL)".to_string());
+
+    let where_sql = conds.join(" AND ");
+    let prefix = if helper_ctes.is_empty() {
+        String::from("WITH ")
+    } else {
+        format!("WITH {}, ", helper_ctes.join(", "))
+    };
+    let mat = if materialized { "MATERIALIZED " } else { "" };
+
+    if q.list_mode == ListMode::Messages {
+        return format!(
+            "{prefix}units AS {mat}(SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {from_clause}{listing_join} WHERE {where_sql})"
+        );
+    }
+    format!(
+        "{prefix}eligible AS MATERIALIZED (SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root {from_clause}{listing_join} JOIN conversation_members cm ON cm.mail_id=d.mail_id WHERE {where_sql}),
+        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
+        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
+        units AS {mat}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)"
+    )
+}
 fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> String {
     let indexed = search::phrase(&request.query.search).is_some();
     let draft_guard = if request.query.exclude_drafts {
@@ -2203,7 +2356,18 @@ impl Store {
                     &format!("mail_page.env readable_all={readable_all} {diag_pragmas}"),
                 );
             }
-            let cte = units_ex(request, true, readable_all);
+            let cte = if searching {
+                let has_unsafe_fts: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM search_documents WHERE fts_safe=0)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(true);
+                search_units_ex(request, true, readable_all, has_unsafe_fts)
+            } else {
+                units_ex(request, true, readable_all)
+            };
             let size = request.query.limit.clamp(1, 200) as usize;
             if !searching
                 && !request.query.exclude_drafts

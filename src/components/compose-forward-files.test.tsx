@@ -133,6 +133,7 @@ describe("managed original attachments", () => {
     expect(boxes).toHaveLength(2);
     await act(async () => (boxes[1] as HTMLElement).click());
     await click("保存草稿并关闭");
+    await click("保存草稿");
     const saved = mocks.call.mock.calls
       .filter(([cmd]) => cmd === "save_draft")
       .at(-1)?.[1].draft as Compose;

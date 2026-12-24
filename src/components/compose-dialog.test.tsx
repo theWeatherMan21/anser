@@ -184,6 +184,7 @@ describe("compose formats and scheduling", () => {
     await click("关闭发送预览");
     expect(document.activeElement?.getAttribute("aria-label")).toBe("发送预览");
     await click("保存草稿并关闭");
+    await click("保存草稿");
     const saved = (await call<Compose[]>("list_drafts"))[0];
     expect(saved.quote?.included).toBe(false);
     expect(saved.quote?.html).toContain("<table");
@@ -261,6 +262,7 @@ describe("compose formats and scheduling", () => {
     );
     expect(document.querySelector(".compose-body-card iframe")).toBeNull();
     await click("保存草稿并关闭");
+    await click("保存草稿");
     const drafts = await call<Compose[]>("list_drafts");
     expect(drafts[0].format).toBe("markdown");
     expect(drafts[0].source).toContain("**bold**");
@@ -485,6 +487,7 @@ describe("signature composition", () => {
       ).click(),
     );
     await click("保存草稿并关闭");
+    await click("保存草稿");
     const saved = (await call<Compose[]>("list_drafts")).find(
       (d) => d.id === seed.id,
     )!;
@@ -660,5 +663,89 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
     expect(document.querySelector('[aria-label="正文字号"]')).toBeTruthy();
     expect(document.querySelector('[aria-label="加粗"]')).toBeTruthy();
     expect(document.querySelector('[aria-label="斜体"]')).toBeTruthy();
+  });
+
+  it("renders modeless resizable Apple Mail compose window without dimmed overlay and handles Alt+W draft prompt", async () => {
+    // No dimmed modal backdrop / spotlight highlight
+    expect(document.querySelector('[data-slot="dialog-overlay"]')).toBeNull();
+    // All 8 edge/corner resize handles are present
+    expect(document.querySelectorAll("[data-resize-edge]")).toHaveLength(8);
+
+    // Unmodified Alt+W closes immediately with no prompt and no stray draft
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "∑",
+          code: "KeyW",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.querySelector(".compose-dialog")).toBeNull();
+    expect(await call<Compose[]>("list_drafts")).toHaveLength(0);
+
+    // Reopen, edit body, press Alt+W -> prompts Save / Don't Save / Cancel
+    seed = { ...seed, id: "alt-w-prompt" };
+    await renderHarness();
+    await input('textarea[aria-label="邮件正文"]', "Unsaved reply edit");
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "w",
+          code: "KeyW",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(
+      document.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("是否将此邮件保存为草稿");
+
+    // Cancel keeps the compose window open
+    await click("取消");
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.querySelector(".compose-dialog")).toBeTruthy();
+
+    // Alt+W -> Don't Save discards the draft and closes
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "w",
+          code: "KeyW",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await click("不保存");
+    expect(document.querySelector(".compose-dialog")).toBeNull();
+    expect(await call<Compose[]>("list_drafts")).toHaveLength(0);
+
+    // Reopen, edit body, Alt+W -> Save persists the draft and closes
+    seed = { ...seed, id: "alt-w-save" };
+    await renderHarness();
+    await input('textarea[aria-label="邮件正文"]', "Keep this draft");
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "w",
+          code: "KeyW",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await click("保存草稿");
+    expect(document.querySelector(".compose-dialog")).toBeNull();
+    const saved = await call<Compose[]>("list_drafts");
+    expect(saved).toHaveLength(1);
+    expect(saved[0].body).toBe("Keep this draft");
   });
 });

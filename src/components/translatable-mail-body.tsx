@@ -23,6 +23,7 @@ import {
   type TranslationConfig,
   type TranslationPart,
 } from "@/lib/mail-translation";
+import { splitPlainQuotedHistory } from "@/lib/mail-quote-fold";
 import type { WorkItem } from "@/lib/workbench";
 import { useMailOverlayHost, useMailSummary } from "./mail-summary";
 import { MailContent } from "./mail-content";
@@ -90,10 +91,23 @@ export function TranslatableMailBody({
     mailDate,
     onAddWorkItem,
   );
-  const paragraphs = useMemo(
-    () => (html ? [] : body.split(/(\n\s*\n)/)),
+  const plainSplit = useMemo(
+    () => (html ? { authored: "", quoted: "" } : splitPlainQuotedHistory(body)),
     [body, html],
   );
+  const paragraphs = useMemo(
+    () => (html ? [] : plainSplit.authored.split(/(\n\s*\n)/)),
+    [plainSplit.authored, html],
+  );
+  const quotedParagraphs = useMemo(
+    () =>
+      html || !plainSplit.quoted ? [] : plainSplit.quoted.split(/(\n\s*\n)/),
+    [plainSplit.quoted, html],
+  );
+  const [quoteExpanded, setQuoteExpanded] = useState(false);
+  useEffect(() => {
+    setQuoteExpanded(false);
+  }, [mailId, body, html]);
   const plain = useRef<HTMLDivElement>(null);
   const doc = useRef<Document | null>(null);
   const plan = useRef<Plan | null>(null);
@@ -533,6 +547,38 @@ export function TranslatableMailBody({
           <div className="message-body" data-mail-debug-region="" ref={plain}>
             {paragraphs.map((text, index) =>
               index % 2 ? text : <p key={index}>{text}</p>,
+            )}
+            {quotedParagraphs.length > 0 && (
+              <div className="mail-plain-quote-section">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="mail-quote-toggle"
+                  data-anser-quote-toggle="true"
+                  aria-expanded={quoteExpanded}
+                  onClick={() => setQuoteExpanded((prev) => !prev)}
+                >
+                  <span className="mail-quote-dots" aria-hidden="true">
+                    •••
+                  </span>
+                  <span>
+                    {quoteExpanded
+                      ? t("reader.quote.hideHistory")
+                      : t("reader.quote.showHistory")}
+                  </span>
+                </Button>
+                {quoteExpanded && (
+                  <div
+                    className="mail-plain-quoted-body"
+                    data-anser-folded-quote="expanded"
+                  >
+                    {quotedParagraphs.map((text, index) =>
+                      index % 2 ? text : <p key={`q-${index}`}>{text}</p>,
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>

@@ -3,6 +3,27 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 21（Apple Mail 地址胶囊、自由缩放无遮罩写信窗口与 `Alt+W` 草稿询问、单封历史折叠、35.8 万封搜索提速与往来通讯录自动收录）
+
+- **收件人 / 抄送 / 密送 Apple Mail 式蓝底地址胶囊**（`src/components/recipient-input.tsx`、`src/index.css`、`src/components/recipient-input.test.tsx`）：
+  - 输入、粘贴或选择邮箱后自动识别并渲染为 Apple Mail 同款浅蓝胶囊（`Name ⌄` / `email ⌄`，自动补全已知联系人姓名），支持点击选中（蓝底白字）、双击行内编辑、两次 `Backspace` 选中并删除、`⌘C` 复制、以及跨收件人/抄送/密送拖拽移动。
+  - 点击胶囊下拉箭头 `⌄` 或右键弹出操作菜单：显示完整姓名与邮箱、复制地址、编辑地址、添加到通讯录、移至收件人/抄送/密送、移除地址。
+- **Apple Mail 式无遮罩可自定义缩放写信窗口与 `Alt+W` 关闭询问**（`src/components/compose-dialog.tsx`、`src/lib/compose-window.ts`、`src/components/ui/dialog.tsx`、`src/lib/mail-shortcuts.ts`、`src/components/shortcuts-dialog.tsx`）：
+  - 移除暗色模态遮罩（`modal={false}` + `showOverlay={false}`），不再高亮/压暗后方阅读窗口；点击回复「完整编辑」或写信后浮层窗口可拖动标题栏移动、可通过四边与四角 8 向边框自定义调整窗口尺寸并持久化记忆。
+  - 新增 `Alt+W`（`⌥W`）关闭写信窗口快捷键：未修改内容时直接关闭且不生成多余草稿；存在未保存修改时（`Alt+W` 或点击关闭按钮）弹出 Apple Mail 同款三选一询问框「是否将此邮件保存为草稿？」（**保存草稿** / **不保存** / **取消**），选择「不保存」会自动清理新建草稿或回滚已有草稿至打开前状态。
+- **单封邮件内嵌历史会话自动折叠与展开**（`src/lib/mail-quote-fold.ts`、`src/components/mail-content.tsx`、`src/components/translatable-mail-body.tsx`、`src/lib/mail-quote-fold.test.ts`）：
+  - 点开 HTML 或纯文本邮件时自动检测单封正文内携带的历史引用（Outlook `border-top` 头部 / `#divRplyFwdMsg`、Gmail `.gmail_quote`、Apple Mail `<blockquote type="cite">`、Foxmail `原始邮件`、Coremail `---- Replied Message ----`、`On ... wrote:`、`From:/Sent:/Subject:` 连续头、纯文本 `>` 引用），在存在前置回复正文时自动折叠并展示 `••• 显示历史会话` 胶囊按钮，点击即可原地展开/收起并自动调整 iframe 高度；纯转发邮件无前置正文时保持展开不误折叠。
+- **35.8 万封大库邮件搜索性能优化**（`src-tauri/src/search.rs`、`src-tauri/src/paging.rs`、`src/App.tsx`）：
+  - 新增 `fts_trigram_is_exact` 与静态列选择 `field_column`：当默认全字段搜索命中 FTS5 trigram 且不含非 ASCII 大小写变体字母时（实库 35.8 万行验证 `diff=0`），跳过对全量命中行再读 `all_text` 执行 `LIKE` 的 16–25× 开销（如 `booking` 14k 命中从 382ms → 15ms、`winpax` 35.7 万命中从 1,702ms → 179ms）。
+  - 新增直驱 FTS 的 `search_units_ex` 路径：去除 `IN (SELECT ... FROM search_documents)` 二次自扫描与无标签筛选时的 `message_listing` 全量关联，预先 `MATERIALIZED` 化 `sent_folders` / `draft_folders`（避免 35 万次 `json_each`），并将前端搜索防抖收紧至 `140ms`。
+- **通讯录自动收录历史与实时往来邮箱及姓名**（`src-tauri/src/productivity.rs`、`src-tauri/src/store.rs`、`src-tauri/src/models.rs`、`src-tauri/src/lib.rs`、`src/components/contacts-panel.tsx`）：
+  - 新增轻量本地表 `auto_contacts`（不升 `SCHEMA_VERSION`）：大库启动后后台异步一次性扫描全库 35.8 万封邮件的 `sender`/`recipients`（实测 ~280ms），并在后续每次收信入库时增量捕获最新姓名与往来频次，自动过滤自身账号与 `mailer-daemon`/`postmaster`。
+  - 手动保存/编辑的联系人永久优先生效并可将自动收录升级为手动联系人；删除的自动联系人标记持久化不再复现；`contact_suggestions` 直读 `contacts` + `auto_contacts`（覆盖全历史 35.8 万封且 `<2ms`）。
+  - `ContactsPanel` 新增「全部 / 已保存 / 往来收录」筛选、「同步往来联系人」按钮、「往来」标签及 200 条首屏渲染上限（搜索即时全量匹配）。
+- **全量验证通过（零警告、零失败）**：
+  - Rust：`cargo check --all-targets` **0 警告**；`cargo test --lib` **652/652 通过（0 失败，12 ignored）**；`mcp_stdio` **1/1 通过**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,414 对双语 key）、`tsc -b` 0 错误；全量 Vitest **101/101 文件、733/733 用例全部通过（0 失败，0 跳过）**（含 `App.test.tsx` **104/104**、`compose-dialog.test.tsx` **17/17**、`recipient-input.test.tsx` **3/3**、`mail-quote-fold.test.ts` **3/3**）。
+
 ## 2026-12-24 · Batch 20（预览热加载与 Base64/英文误判根治 + 全量代码审阅与全套测试清零）
 
 - **根治列表预览热加载、英文正文被误杀与 Base64 截断泄漏**：
