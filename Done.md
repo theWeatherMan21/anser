@@ -3,6 +3,21 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 15（6 GB / 35.7 万封实库性能剖析与切文件夹极速化）
+
+- **实库与 `logs/anser.log` 剖析定位**：
+  1. `folder_conv_aggregate` / `conv_aggregate` 占切换耗时 75%–95%（181–2,986ms）：老库未升 `SCHEMA_VERSION` 导致 `search_listing_meta` 覆盖索引从未创建、`trusted_sources` 视图逐行展开 `folder_health` 子查询、全局 `全部邮件` 逐行扫 `message_listing` 与 `json_each`。
+  2. `FOLDER_SECONDARY_SQL` 对 193k+193k 行执行 `EXCEPT` 耗时 284–2,800ms，只为找出全库仅 **466 行**跨夹副本（`Jevon &fsQ-` 42 行、`Teemo &fsQ-` 16 行）。
+  3. `conv_total()` 每次切夹冷跑 `COUNT(*) FROM search_documents`（87–115ms）；`snapshot_metadata()` 在每次 `query_revision` 变化时重扫 35.7 万行 `search_summary` 并扫两遍未读表。
+  4. 前端 `sync`/`syncAccount`/`syncAll` 清空 `pageCacheRef` 丢掉 0ms 缓存，且切换文件夹同步挂载 200 个列表行与 Radix 右键菜单阻塞首帧绘制。
+- **优化落地（未升 `SCHEMA_VERSION`）**：
+  - `src-tauri/src/store.rs`：新增轻量 `folder_secondary_sources` `WITHOUT ROWID` 小表与 4 个增量触发器；启动后延迟 1.5s 在后台一次性补建 `search_listing_meta` 覆盖索引与 `folder_secondary_sources`（小库同步 <5ms）；`totals_cache` 按 `conversation_revision` 缓存总量/已保存/体积；无隔离夹时用 `LEFT JOIN sources` 单次查询合并全局未读与各夹未读。
+  - `src-tauri/src/paging.rs`：文件夹快路径直连 `sources` 省去视图展开；启用 `FOLDER_SECONDARY_FAST_SQL` 与同步 `<1ms` 的 `folder_conv_total`；`conv_total()` 缓存 `large_library`（`LIMIT 1 OFFSET 20000`）；新增 `try_simple_global_conv_flags` 让 `all` 视图（含 `exclude_sent` 无 `outbox` 场景）走覆盖索引快路径。
+  - `src/App.tsx`：移除同步收尾对 `pageCacheRef` 的全量清空；新增同版无变化跳过 `setData`（含 `stats` 与 `logs` 校验）；切夹时首帧先挂前 40 行，下一帧（`requestAnimationFrame`）补齐其余行。
+- **验证通过**：
+  - Rust：`paging::tests` **33/33**（7 ignored，含新增跨夹副本与 `exclude_sent` 快路径一致性用例）、`search::tests` **5/5**（1 ignored）、`store::progress_count_tests` **21/21**（含合并未读与总量缓存用例）。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,388 对双语 key）、`tsc -b`、`preview-backfill.test.tsx` **1/1**、`sync-all-folders.test.tsx` **5/5**、`App.test.tsx` **104/104**（补齐 `logs` 比较后复跑 `recent activity` 2/2 通过）。
+
 ## 2026-12-24 · Batch 14.1（正文预览热更新、回填持久化与 Foxmail 嵌套分部解码修复）
 
 - **根因定位（结合截图 `winpax-Jerry` `EMC 以色列价格`、`Winpax-Echo` 与本机只读库核查）**：

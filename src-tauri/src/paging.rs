@@ -662,11 +662,12 @@ const FOLDER_KEYSET: &str =
     "AND (?4=0 OR CASE WHEN ?5 IS NULL THEN d.instant IS NULL AND d.mail_id>?6 \
      ELSE d.instant<?5 OR d.instant IS NULL OR (d.instant=?5 AND d.mail_id>?6) END)";
 /// 主来源扫描：走 search_acc_folder_time 索引，按文件夹内的时间倒序流出候选。
+/// 调用方 `folder_scan_scope` 已保证 `folder_health` 为空，直连 `sources` 省去逐行视图展开。
 const FOLDER_PRIMARY_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
      FROM search_documents d JOIN conversation_members cm ON cm.mail_id=d.mail_id \
      WHERE d.account_id=?1 AND d.source_folder=?2 AND d.trashed=?3 \
      AND (?7 IS NULL OR d.instant>=?7) AND (?8 IS NULL OR d.instant<?8) \
-     AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d.mail_id \
+     AND EXISTS(SELECT 1 FROM sources ts WHERE ts.mail_id=d.mail_id \
          AND ts.account_id=d.account_id AND ts.active=1 AND ts.folder=?2) \
      AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed) \
      AND (?4=0 OR CASE WHEN ?5 IS NULL THEN d.instant IS NULL AND d.mail_id>?6 \
@@ -692,27 +693,168 @@ const FOLDER_SECONDARY_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
      WHERE d.trashed=?3 \
      AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
      AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
-/// One batch query for the whole-root flags, one for the materialized member
-/// counts. Both stay keyed to the exact eligible set the representative scan saw.
-fn conv_aggregate(
+/// 基于 `folder_secondary_sources` 小表的 O(跨夹数) 路径：用 EXISTS 校验活跃来源保证每个 mail_id 至多输出一次。
+const FOLDER_SECONDARY_FAST_SQL: &str = "SELECT d.mail_id,d.instant,cm.root \
+     FROM folder_secondary_sources fss \
+     JOIN search_documents d ON d.mail_id=fss.mail_id \
+     JOIN conversation_members cm ON cm.mail_id=fss.mail_id \
+     WHERE fss.account_id=?1 AND fss.folder=?2 \
+       AND d.account_id=?1 AND d.source_folder!=?2 AND d.trashed=?3 \
+       AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
+       AND EXISTS(SELECT 1 FROM sources s WHERE s.account_id=fss.account_id AND s.folder=fss.folder AND s.mail_id=fss.mail_id AND s.active=1) \
+       AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
+/// 全局 `all` 视图无搜索/筛选时尝试走 `search_listing_meta` 覆盖索引快路径，跳过逐行 `message_listing` 与 `json_each`。
+fn try_simple_global_conv_flags(
     tx: &Connection,
     request: &PageRequest,
     from: Option<f64>,
     before: Option<f64>,
     readable_all: bool,
     roots: &[String],
-    trashed: i64,
-) -> Result<std::collections::HashMap<String, ConvAgg>> {
-    let mut out: std::collections::HashMap<String, ConvAgg> = std::collections::HashMap::new();
-    if roots.is_empty() {
-        return Ok(out);
+) -> Result<Option<std::collections::HashMap<String, ConvAgg>>> {
+    let q = &request.query;
+    if !readable_all
+        || q.view != "all"
+        || !q.search.trim().is_empty()
+        || !q.folder.is_empty()
+        || !q.remote_folder.is_empty()
+        || !q.tag.is_empty()
+        || q.unread_only
+        || q.starred_only
+        || q.attachments_only
+    {
+        return Ok(None);
     }
-    let mut values = bindings(request, from, before, false);
+    let in_list = (0..roots.len())
+        .map(|i| format!("?{}", 5 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values: Vec<Value> = vec![
+        q.account_id.clone().into(),
+        from.into(),
+        before.into(),
+    ];
+    let sent_clause = if !q.exclude_sent {
+        values.insert(1, Value::Null);
+        String::new()
+    } else {
+        let has_sent_outbox: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE status='sent')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if has_sent_outbox {
+            return Ok(None);
+        }
+        let mut stmt = tx
+            .prepare(
+                "SELECT account_id,name,COALESCE(json_extract(data,'$.roles'),'[]') FROM remote_folders",
+            )
+            .map_err(err)?;
+        let mut sent_pairs: Vec<(String, String)> = Vec::new();
+        let mut accounts_with_sent_row: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let acc: String = row.get(0).map_err(err)?;
+            let name: String = row.get(1).map_err(err)?;
+            let roles: String = row.get(2).map_err(err)?;
+            if name == "Sent" {
+                accounts_with_sent_row.insert(acc.clone());
+            }
+            let is_sent = serde_json::from_str::<Vec<String>>(&roles)
+                .map(|r| r.iter().any(|x| x == "sent"))
+                .unwrap_or(false);
+            if is_sent && !sent_pairs.iter().any(|p| p.0 == acc && p.1 == name) {
+                sent_pairs.push((acc, name));
+            }
+        }
+        // 对于 remote_folders 中没有 'Sent' 记录的账号，补充默认 ('Sent') 回退语义。
+        let mut fallback_accounts: Vec<String> = Vec::new();
+        if let Ok(mut astmt) = tx.prepare("SELECT id FROM accounts") {
+            if let Ok(arows) = astmt.query_map([], |r| r.get::<_, String>(0)) {
+                for acc in arows.flatten() {
+                    if !accounts_with_sent_row.contains(&acc) {
+                        fallback_accounts.push(acc);
+                    }
+                }
+            }
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        let base_idx = 5 + roots.len();
+        let mut extra_params: Vec<Value> = Vec::new();
+        for (acc, name) in sent_pairs {
+            let ai = base_idx + extra_params.len();
+            extra_params.push(acc.into());
+            let fi = base_idx + extra_params.len();
+            extra_params.push(name.into());
+            clauses.push(format!("(s.account_id=?{ai} AND s.folder=?{fi})"));
+        }
+        let mut fallback_clauses: Vec<String> = Vec::new();
+        for acc in fallback_accounts {
+            let ai = base_idx + extra_params.len();
+            extra_params.push(acc.into());
+            fallback_clauses.push(format!("(d3.account_id=?{ai} AND d3.source_folder='Sent')"));
+        }
+        values.insert(1, Value::Null);
+        let mut parts: Vec<String> = Vec::new();
+        if !clauses.is_empty() {
+            parts.push(format!(
+                "NOT EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=d3.mail_id AND s.account_id=d3.account_id AND s.active=1 AND ({}))",
+                clauses.join(" OR ")
+            ));
+        }
+        if !fallback_clauses.is_empty() {
+            parts.push(format!("NOT ({})", fallback_clauses.join(" OR ")));
+        }
+        let clause = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", parts.join(" AND "))
+        };
+        values.extend(roots.iter().cloned().map(Value::from));
+        values.extend(extra_params);
+        let sql = format!(
+            "SELECT cm3.root,MIN(d3.is_read),MAX(d3.starred),MAX(d3.has_attachments) \
+             FROM conversation_members cm3 CROSS JOIN search_documents d3 ON d3.mail_id=cm3.mail_id \
+             WHERE (?1='' OR d3.account_id=?1) AND d3.trashed=0 AND cm3.root IN ({in_list}) \
+             AND (?3 IS NULL OR d3.instant>=?3) AND (?4 IS NULL OR d3.instant<?4) \
+             AND (?2 IS NULL OR 1=1){clause} \
+             AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm3.root AND cc.trashed=d3.trashed) \
+             GROUP BY cm3.root"
+        );
+        let mut out: std::collections::HashMap<String, ConvAgg> = std::collections::HashMap::new();
+        let mut stmt = tx.prepare(&sql).map_err(err)?;
+        let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let root: String = row.get(0).map_err(err)?;
+            out.insert(
+                root,
+                ConvAgg {
+                    is_read: row.get(1).map_err(err)?,
+                    starred: row.get(2).map_err(err)?,
+                    has_attachments: row.get(3).map_err(err)?,
+                    count: 0,
+                },
+            );
+        }
+        return Ok(Some(out));
+    };
     values.extend(roots.iter().cloned().map(Value::from));
-    let mut flags = tx
-        .prepare(&conv_flags_sql(readable_all, roots.len()))
-        .map_err(err)?;
-    let mut rows = flags.query(params_from_iter(values.iter())).map_err(err)?;
+    let sql = format!(
+        "SELECT cm3.root,MIN(d3.is_read),MAX(d3.starred),MAX(d3.has_attachments) \
+         FROM conversation_members cm3 CROSS JOIN search_documents d3 ON d3.mail_id=cm3.mail_id \
+         WHERE (?1='' OR d3.account_id=?1) AND d3.trashed=0 AND cm3.root IN ({in_list}) \
+         AND (?3 IS NULL OR d3.instant>=?3) AND (?4 IS NULL OR d3.instant<?4) \
+         AND (?2 IS NULL OR 1=1){sent_clause} \
+         AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm3.root AND cc.trashed=d3.trashed) \
+         GROUP BY cm3.root"
+    );
+    let mut out: std::collections::HashMap<String, ConvAgg> = std::collections::HashMap::new();
+    let mut stmt = tx.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
     while let Some(row) = rows.next().map_err(err)? {
         let root: String = row.get(0).map_err(err)?;
         out.insert(
@@ -725,6 +867,48 @@ fn conv_aggregate(
             },
         );
     }
+    Ok(Some(out))
+}
+/// One batch query for the whole-root flags, one for the materialized member
+/// counts. Both stay keyed to the exact eligible set the representative scan saw.
+fn conv_aggregate(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    roots: &[String],
+    trashed: i64,
+) -> Result<std::collections::HashMap<String, ConvAgg>> {
+    if roots.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut out: std::collections::HashMap<String, ConvAgg> =
+        if let Some(fast) = try_simple_global_conv_flags(tx, request, from, before, readable_all, roots)? {
+            fast
+        } else {
+            let mut map: std::collections::HashMap<String, ConvAgg> =
+                std::collections::HashMap::new();
+            let mut values = bindings(request, from, before, false);
+            values.extend(roots.iter().cloned().map(Value::from));
+            let mut flags = tx
+                .prepare(&conv_flags_sql(readable_all, roots.len()))
+                .map_err(err)?;
+            let mut rows = flags.query(params_from_iter(values.iter())).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let root: String = row.get(0).map_err(err)?;
+                map.insert(
+                    root,
+                    ConvAgg {
+                        is_read: row.get(1).map_err(err)?,
+                        starred: row.get(2).map_err(err)?,
+                        has_attachments: row.get(3).map_err(err)?,
+                        count: 0,
+                    },
+                );
+            }
+            map
+        };
     let mut counts_values: Vec<Value> = vec![trashed.into()];
     counts_values.extend(roots.iter().cloned().map(Value::from));
     let in_list = (0..roots.len())
@@ -777,7 +961,7 @@ fn folder_conv_aggregate(
          FROM conversation_members cm3 CROSS JOIN search_documents d3 ON d3.mail_id=cm3.mail_id \
          WHERE d3.account_id=?1 AND d3.trashed=?2 AND cm3.root IN ({in_list}) \
          AND (?4 IS NULL OR d3.instant>=?4) AND (?5 IS NULL OR d3.instant<?5) \
-         AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d3.mail_id \
+         AND EXISTS(SELECT 1 FROM sources ts WHERE ts.mail_id=d3.mail_id \
              AND ts.account_id=d3.account_id AND ts.active=1 AND ts.folder=?3) \
          GROUP BY cm3.root"
     );
@@ -842,6 +1026,7 @@ fn folder_conv_total(
     trashed: i64,
     from: Option<f64>,
     before: Option<f64>,
+    use_fast_secondary: bool,
 ) -> Result<u64> {
     if from.is_some() || before.is_some() || trashed != 0 {
         // 时间范围/回收站：退回按本夹成员精确计数（少见，保持语义）。
@@ -856,7 +1041,7 @@ fn folder_conv_total(
              CROSS JOIN conversation_members cm ON cm.mail_id=d.mail_id \
              WHERE d.account_id=?1 AND d.source_folder=?2 AND d.trashed=?3 \
              AND (?4 IS NULL OR d.instant>=?4) AND (?5 IS NULL OR d.instant<?5) \
-             AND EXISTS(SELECT 1 FROM trusted_sources ts WHERE ts.mail_id=d.mail_id \
+             AND EXISTS(SELECT 1 FROM sources ts WHERE ts.mail_id=d.mail_id \
                  AND ts.account_id=d.account_id AND ts.active=1 AND ts.folder=?2) \
              AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm.root AND cc.trashed=d.trashed)";
         let primary: i64 = tx
@@ -871,7 +1056,12 @@ fn folder_conv_total(
             |r| r.get(0),
         )
         .map_err(err)?;
-    let mut secondary = tx.prepare(FOLDER_SECONDARY_SQL).map_err(err)?;
+    let sec_sql = if use_fast_secondary {
+        FOLDER_SECONDARY_FAST_SQL
+    } else {
+        FOLDER_SECONDARY_SQL
+    };
+    let mut secondary = tx.prepare(sec_sql).map_err(err)?;
     let params: Vec<Value> = vec![
         account.to_string().into(),
         folder.to_string().into(),
@@ -1321,12 +1511,45 @@ impl Store {
                 &self.conv_total_cache,
             )));
         }
+        let fss_ready = self
+            .secondary_sources_ready
+            .load(std::sync::atomic::Ordering::Acquire);
+        if fss_ready && from.is_none() && before.is_none() {
+            if let Some((folder, 0)) = folder_scan_scope(request, readable_all) {
+                let total = folder_conv_total(
+                    tx,
+                    &request.query.account_id,
+                    &folder,
+                    0,
+                    None,
+                    None,
+                    true,
+                )?;
+                return Ok(Some(store_total(total, &self.conv_total_cache)));
+            }
+        }
         // Small libraries: the distinct-root count is cheap enough to keep the
         // total exact synchronously, which also keeps the test fixtures faithful.
-        let docs: i64 = tx
-            .query_row("SELECT COUNT(*) FROM search_documents", [], |r| r.get(0))
-            .map_err(err)?;
-        if docs <= 20_000 {
+        let is_large = if self
+            .large_library
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            true
+        } else {
+            let check: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM search_documents LIMIT 1 OFFSET 20000)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if check {
+                self.large_library
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            check
+        };
+        if !is_large {
             let total = compute_conv_total(tx, request, from, before, readable_all)?;
             return Ok(Some(store_total(total, &self.conv_total_cache)));
         }
@@ -1351,6 +1574,9 @@ impl Store {
                                 trashed,
                                 from,
                                 before,
+                                store
+                                    .secondary_sources_ready
+                                    .load(std::sync::atomic::Ordering::Acquire),
                             ),
                             None => compute_conv_total(&db, &req, from, before, readable_all),
                         };
@@ -1416,7 +1642,15 @@ impl Store {
         let secondary = match cached {
             Some(list) => list,
             None => {
-                let mut stmt = tx.prepare(FOLDER_SECONDARY_SQL).map_err(err)?;
+                let sec_sql = if self
+                    .secondary_sources_ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    FOLDER_SECONDARY_FAST_SQL
+                } else {
+                    FOLDER_SECONDARY_SQL
+                };
+                let mut stmt = tx.prepare(sec_sql).map_err(err)?;
                 let scoped_params: Vec<Value> = vec![
                     request.query.account_id.clone().into(),
                     folder.to_string().into(),
@@ -4307,5 +4541,97 @@ mod tests {
         let after = store.mail_page(&req).unwrap().snapshot.messages;
         let updated = after.iter().find(|m| m.id == mail_id).unwrap();
         assert!(updated.pinned, "re-ingest must preserve pinned flag");
+    }
+
+    #[test]
+    fn folder_secondary_sources_tracks_cross_folder_copies_deactivation_and_matches_except() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        let msg = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Cross folder\r\nDate: Thu, 24 Dec 2026 10:00:00 +0800\r\nMessage-ID: <cross-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello cross folder.\r\n";
+        assert!(store.ingest(&a, "INBOX", "1:10", msg, false).unwrap());
+        // Same mail appears in Archive folder as secondary source.
+        let _ = store.ingest(&a, "Archive", "2:20", msg, false).unwrap();
+        store.ensure_conversation_graph().unwrap();
+
+        let db = store.db().unwrap();
+        let collect = |sql: &str| -> Vec<String> {
+            let mut st = db.prepare(sql).unwrap();
+            let mut out: Vec<String> = st
+                .query_map(
+                    params![a.id, "Archive", 0i64, Value::Null, Value::Null],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            out.sort();
+            out
+        };
+        let legacy = collect(FOLDER_SECONDARY_SQL);
+        let fast = collect(FOLDER_SECONDARY_FAST_SQL);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(fast, legacy);
+
+        // folder_conv_total agrees synchronously on fast vs legacy.
+        let t_legacy = folder_conv_total(&db, &a.id, "Archive", 0, None, None, false).unwrap();
+        let t_fast = folder_conv_total(&db, &a.id, "Archive", 0, None, None, true).unwrap();
+        assert_eq!(t_fast, t_legacy);
+        assert_eq!(t_fast, 1);
+
+        // Deactivating the secondary source hides it identically in both queries.
+        db.execute(
+            "UPDATE sources SET active=0 WHERE account_id=?1 AND folder='Archive' AND remote_id='2:20'",
+            params![a.id],
+        )
+        .unwrap();
+        assert_eq!(collect(FOLDER_SECONDARY_SQL), Vec::<String>::new());
+        assert_eq!(collect(FOLDER_SECONDARY_FAST_SQL), Vec::<String>::new());
+        assert_eq!(
+            folder_conv_total(&db, &a.id, "Archive", 0, None, None, true).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn simple_global_conv_aggregate_matches_legacy_with_and_without_exclude_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        let inbox_msg = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Thread S\r\nDate: Thu, 24 Dec 2026 09:00:00 +0800\r\nMessage-ID: <s-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFirst.\r\n";
+        let sent_msg = b"From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Re: Thread S\r\nDate: Thu, 24 Dec 2026 10:00:00 +0800\r\nMessage-ID: <s-2@example.com>\r\nIn-Reply-To: <s-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nReply from sent.\r\n";
+        assert!(store.ingest(&a, "INBOX", "1:1", inbox_msg, false).unwrap());
+        assert!(store.ingest(&a, "Sent", "2:1", sent_msg, true).unwrap());
+        store.ensure_conversation_graph().unwrap();
+
+        let db = store.db().unwrap();
+        let root: String = db
+            .query_row("SELECT root FROM conversation_counts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        for exclude_sent in [false, true] {
+            let mut req = request(ListMode::Conversations, 10);
+            req.query.view = "all".into();
+            req.query.exclude_sent = exclude_sent;
+            let fast = try_simple_global_conv_flags(&db, &req, None, None, true, &[root.clone()])
+                .unwrap()
+                .expect("fast path must trigger");
+            let mut values = bindings(&req, None, None, false);
+            values.push(Value::from(root.clone()));
+            let legacy: (i64, i64, i64) = db
+                .query_row(
+                    &conv_flags_sql(true, 1),
+                    params_from_iter(values.iter()),
+                    |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let got = fast.get(&root).unwrap();
+            assert_eq!(
+                (got.is_read, got.starred, got.has_attachments),
+                legacy,
+                "exclude_sent={exclude_sent}"
+            );
+        }
     }
 }

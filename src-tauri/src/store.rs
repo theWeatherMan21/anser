@@ -152,6 +152,10 @@ pub struct Store {
         Arc<Mutex<Vec<(i64, String, Arc<Vec<crate::paging::ConvRow>>)>>>,
     /// 启动预热/同步期间已完成孤立单封增量自愈的投影修订号。
     pub(crate) healed_graph_revision: Arc<std::sync::atomic::AtomicI64>,
+    pub(crate) secondary_sources_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) large_library: Arc<std::sync::atomic::AtomicBool>,
+    /// `(conversation_revision, total, saved, bytes)` cache so read/star/preview bumps skip scanning 357k rows.
+    totals_cache: Arc<Mutex<Option<(i64, u64, u64, u64)>>>,
 }
 
 /// server-total 键的两种形态：
@@ -454,6 +458,9 @@ impl Store {
             conv_total_inflight: Arc::new(Mutex::new(None)),
             folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
             healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+            secondary_sources_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            totals_cache: Arc::new(Mutex::new(None)),
         }
     }
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -472,6 +479,9 @@ impl Store {
             conv_total_inflight: Arc::new(Mutex::new(None)),
             folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
             healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+            secondary_sources_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            totals_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
         // Ensure local-only pinned mails table exists without bumping SCHEMA_VERSION
@@ -719,7 +729,138 @@ impl Store {
         if let Err(error) = s.sanitize_previews_once() {
             s.log(&format!("列表预览清理待处理：{error}"))?;
         }
+        s.setup_folder_switch_indexes()?;
         Ok(s)
+    }
+    /// Lightweight setup for `search_listing_meta` covering index and `folder_secondary_sources`
+    /// without bumping `SCHEMA_VERSION`. Small DBs populate synchronously (<5ms); large archives
+    /// build once on a deferred background thread so cold startup stays instant.
+    fn setup_folder_switch_indexes(&self) -> Result<()> {
+        let (has_meta_idx, fss_ready, is_large) = {
+            let db = self.db()?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS folder_secondary_sources(
+                    account_id TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    mail_id TEXT NOT NULL,
+                    PRIMARY KEY(account_id, folder, mail_id)
+                ) WITHOUT ROWID;
+                CREATE TRIGGER IF NOT EXISTS fss_source_insert
+                AFTER INSERT ON sources WHEN NEW.active=1 BEGIN
+                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                    SELECT NEW.account_id,NEW.folder,NEW.mail_id
+                    WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder);
+                END;
+                CREATE TRIGGER IF NOT EXISTS fss_source_activate
+                AFTER UPDATE OF active ON sources WHEN NEW.active=1 BEGIN
+                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                    SELECT NEW.account_id,NEW.folder,NEW.mail_id
+                    WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder);
+                END;
+                CREATE TRIGGER IF NOT EXISTS fss_doc_insert
+                AFTER INSERT ON search_documents BEGIN
+                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                    SELECT s.account_id,s.folder,s.mail_id FROM sources s
+                    WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder;
+                END;
+                CREATE TRIGGER IF NOT EXISTS fss_doc_folder_update
+                AFTER UPDATE OF source_folder ON search_documents WHEN NEW.source_folder IS NOT OLD.source_folder BEGIN
+                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                    SELECT s.account_id,s.folder,s.mail_id FROM sources s
+                    WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder;
+                END;",
+            )
+            .map_err(err)?;
+            let has_meta_idx: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='search_listing_meta')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let is_large: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM search_documents LIMIT 1 OFFSET 20000)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let fss_ready = self.setting("secondary-sources-ready-v1")?.as_deref() == Some("1");
+            (has_meta_idx, fss_ready, is_large)
+        };
+        self.large_library
+            .store(is_large, std::sync::atomic::Ordering::Release);
+        self.secondary_sources_ready
+            .store(fss_ready, std::sync::atomic::Ordering::Release);
+        if !has_meta_idx || !fss_ready {
+            if !is_large {
+                Self::populate_secondary_sources_and_indexes(self, !has_meta_idx, !fss_ready)?;
+            } else {
+                let bg = self.clone();
+                let need_meta = !has_meta_idx;
+                let need_fss = !fss_ready;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let started = std::time::Instant::now();
+                    match Self::populate_secondary_sources_and_indexes(&bg, need_meta, need_fss) {
+                        Ok(()) => bg.log_diagnostic(
+                            "INFO",
+                            "perf",
+                            &format!(
+                                "folder_switch_indexes ready meta={} fss={} {}ms",
+                                need_meta,
+                                need_fss,
+                                started.elapsed().as_millis()
+                            ),
+                        ),
+                        Err(e) => bg.log_diagnostic(
+                            "WARN",
+                            "perf",
+                            &format!("folder_switch_indexes deferred: {e}"),
+                        ),
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+    fn populate_secondary_sources_and_indexes(
+        store: &Store,
+        create_meta_idx: bool,
+        fill_fss: bool,
+    ) -> Result<()> {
+        if create_meta_idx {
+            let db = store.db()?;
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);",
+            )
+            .map_err(err)?;
+        }
+        if fill_fss {
+            let mut db = store.db()?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                 SELECT s.account_id,s.folder,s.mail_id
+                 FROM sources s
+                 JOIN search_documents d ON d.mail_id=s.mail_id
+                 WHERE s.active=1 AND s.folder!=d.source_folder",
+                [],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences(key,data) VALUES('secondary-sources-ready-v1','1')",
+                [],
+            )
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
+            store
+                .secondary_sources_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
     }
     /// Older builds filled `preview` with MIME structure ("This is a
     /// multi-part message…", boundary lines) because the snippet was cut from
@@ -2280,90 +2421,136 @@ impl Store {
                 counts.account_starred_unread,
             )
         } else {
-            // 只从 search_summary(saved_locally,trashed,is_read,size) 这个覆盖索引
-            // 里算：三列都在索引里，不用回表。以前不带 INDEXED BY 时 SQLite 走
-            // 全表扫描，冷启动要读完整份 search_documents（实测 4.1 秒），而侧栏
-            // 统计在首屏返回路径上，用户干等的就是这 4 秒。
-            let mut stats=db.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN saved_locally=1 THEN size ELSE 0 END),0),COALESCE(SUM(saved_locally),0) FROM search_documents INDEXED BY search_summary",[],|r|Ok(Stats{total:r.get(0)?,saved:r.get(2)?,unread:0,bytes:r.get(1)?,index_bytes:0})).map_err(err)?;
+            let conv_rev: i64 = db
+                .query_row(
+                    "SELECT version FROM conversation_revision WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let cached_totals = self
+                .totals_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.filter(|(r, _, _, _)| *r == conv_rev));
+            let (total, saved, bytes) = if let Some((_, total, saved, bytes)) = cached_totals {
+                (total, saved, bytes)
+            } else {
+                // 只从 search_summary(saved_locally,trashed,is_read,size) 这个覆盖索引
+                // 里算：三列都在索引里，不用回表。以前不带 INDEXED BY 时 SQLite 走
+                // 全表扫描，冷启动要读完整份 search_documents（实测 4.1 秒）。
+                let row: (u64, u64, u64) = db
+                    .query_row(
+                        "SELECT COUNT(*),COALESCE(SUM(saved_locally),0),COALESCE(SUM(CASE WHEN saved_locally=1 THEN size ELSE 0 END),0) FROM search_documents INDEXED BY search_summary",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(err)?;
+                if let Ok(mut guard) = self.totals_cache.lock() {
+                    *guard = Some((conv_rev, row.0, row.1, row.2));
+                }
+                row
+            };
+            let mut stats = Stats {
+                total,
+                saved,
+                unread: 0,
+                bytes,
+                index_bytes: 0,
+            };
             // 谓词要跟着实际查询里的别名走：下面几条 SQL 用的是 d
             // （search_documents）和 listing 两种，统一用 d 的列名。
             let non_unread = crate::search::non_unread_mail_predicate("listing");
             // 未读数只算用户真能读到的邮件：在线-only 邮件所在文件夹被判不可信
             // 后，它不在 readable_listing 里，也不该继续挂在侧栏未读上。
             // folder_health 为空（绝大多数库）时谓词恒真，直接用 search_documents
-            // 的 0.09 秒路径；只有真出现隔离时才展开 readable_listing。
+            // 合并一次查询同时得出全局未读与各夹未读；只有真出现隔离时才展开 readable_listing。
             let quarantined: bool = db
                 .query_row("SELECT EXISTS(SELECT 1 FROM folder_health)", [], |row| {
                     row.get(0)
                 })
                 .unwrap_or(false);
-            // 顺序必须由未读驱动：不加 INDEXED BY/CROSS JOIN 时 SQLite 会拿
-            // sources 的 active 索引当驱动表，对 35 万行逐行回查 search_documents，
-            // 冷缓存 5.5 秒。强制先扫 search_summary（未读只有 1,400 行）再回表，
-            // 结果集完全一样。
-            let unread_from = if quarantined {
-                "search_documents d INDEXED BY search_summary CROSS JOIN readable_listing listing ON listing.id=d.mail_id"
-            } else {
-                "search_documents d INDEXED BY search_summary CROSS JOIN message_listing listing ON listing.id=d.mail_id"
-            };
-            stats.unread = db
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM {unread_from}
-                     WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
-                    ),
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(err)?;
-            let folders = crate::local_folders::merged_names(db)?;
-            // 侧栏文件夹未读。以前是一条带 substr + json_extract + COUNT(DISTINCT)
-            // 的大 SQL，每行都在算前缀匹配，26 万行要跑 6 秒，而它在每次列表/
-            // 搜索的返回路径上。现在 SQL 只扫明细，父子归并在 Rust 里做集合
-            // 去重——内存操作，几毫秒。
-            let mut rows = db
-                .prepare(&format!(
-                    // 从未读出发（1,424 封）再 join 35 万行 sources，而不是从
-                    // 35 万行出发。trusted_sources 是带 NOT EXISTS(folder_health)
-                    // 的视图，SQLite 展开后逐行跑子查询，实测 5.5 秒；换 sources
-                    // 直连 + 从未读出发只要 0.5 秒。folder_health 真有数据时在
-                    // 下面 Rust 里按 (account,folder) 过滤，一个 HashSet 的事。
-                    "SELECT s.account_id,s.folder,s.mail_id FROM search_documents d INDEXED BY search_summary
-                    CROSS JOIN message_listing listing ON listing.id=d.mail_id
-                    CROSS JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
-                    WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
-                ))
-                .map_err(err)?;
             let mut unread: std::collections::HashMap<
                 (String, String),
                 std::collections::HashSet<String>,
             > = std::collections::HashMap::new();
-            let scanned = rows
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
+            let folders = crate::local_folders::merged_names(db)?;
+            if quarantined {
+                stats.unread = db
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM search_documents d INDEXED BY search_summary CROSS JOIN readable_listing listing ON listing.id=d.mail_id
+                             WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                let mut rows = db
+                    .prepare(&format!(
+                        "SELECT s.account_id,s.folder,s.mail_id FROM search_documents d INDEXED BY search_summary
+                        CROSS JOIN message_listing listing ON listing.id=d.mail_id
+                        CROSS JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+                        WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
                     ))
-                })
-                .map_err(err)?;
-            let mut quarantined: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            if let Ok(mut hrows) = db.prepare("SELECT account_id,folder FROM folder_health") {
-                if let Ok(rows) =
-                    hrows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                {
-                    for row in rows.flatten() {
-                        quarantined.insert(row);
+                    .map_err(err)?;
+                let scanned = rows
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(err)?;
+                let mut qset: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                if let Ok(mut hrows) = db.prepare("SELECT account_id,folder FROM folder_health") {
+                    if let Ok(rows) =
+                        hrows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for row in rows.flatten() {
+                            qset.insert(row);
+                        }
                     }
                 }
-            }
-            for row in scanned {
-                let (account, folder, mail) = row.map_err(err)?;
-                if quarantined.contains(&(account.clone(), folder.clone())) {
-                    continue;
+                for row in scanned {
+                    let (account, folder, mail) = row.map_err(err)?;
+                    if qset.contains(&(account.clone(), folder.clone())) {
+                        continue;
+                    }
+                    unread.entry((account, folder)).or_default().insert(mail);
                 }
-                unread.entry((account, folder)).or_default().insert(mail);
+            } else {
+                // 无隔离文件夹时，用一次 LEFT JOIN 同时得出全局未读总数（含纯本地无来源未读）
+                // 与各服务器文件夹未读集合，避免扫两遍 message_listing。
+                let mut rows = db
+                    .prepare(&format!(
+                        "SELECT d.mail_id,s.account_id,s.folder FROM search_documents d INDEXED BY search_summary
+                        CROSS JOIN message_listing listing ON listing.id=d.mail_id
+                        LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+                        WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                    ))
+                    .map_err(err)?;
+                let scanned = rows
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(err)?;
+                let mut seen_unread: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for row in scanned {
+                    let (mail, account, folder) = row.map_err(err)?;
+                    seen_unread.insert(mail.clone());
+                    if let (Some(account), Some(folder)) = (account, folder) {
+                        unread.entry((account, folder)).or_default().insert(mail);
+                    }
+                }
+                stats.unread = seen_unread.len() as u64;
             }
             let mut frows = db
                 .prepare(
@@ -3977,5 +4164,51 @@ mod progress_count_tests {
         let hot = store.detail(&mail_id).unwrap();
         assert!(hot.mail.preview.contains("Dear ALL"), "hot={}", hot.mail.preview);
         assert!(store.mail(&mail_id).unwrap().preview.contains("Dear ALL"));
+    }
+
+    #[test]
+    fn snapshot_metadata_merged_unread_and_totals_cache_stay_exact() {
+        let root = temp_root("merged-unread-totals");
+        let store = Store::new(root).unwrap();
+        let mut account = crate::tests::account();
+        account.id = "acc-meta".into();
+        account.email = "meta@example.com".into();
+        account.save_locally = true;
+        store.save_account(&account).unwrap();
+
+        let msg1 = b"From: a@example.com\r\nTo: meta@example.com\r\nSubject: M1\r\nDate: Thu, 24 Dec 2026 09:00:00 +0800\r\nMessage-ID: <m1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody 1\r\n";
+        let msg2 = b"From: b@example.com\r\nTo: meta@example.com\r\nSubject: M2\r\nDate: Thu, 24 Dec 2026 10:00:00 +0800\r\nMessage-ID: <m2@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody 2\r\n";
+        assert!(store.ingest(&account, "INBOX", "1:1", msg1, false).unwrap());
+        // Same msg1 duplicated in Archive folder must still count as 1 global unread!
+        let _ = store.ingest(&account, "Archive", "2:1", msg1, false).unwrap();
+        // msg2 ingested unread, then deactivate its source to simulate local-only unread mail.
+        assert!(store.ingest(&account, "INBOX", "1:2", msg2, false).unwrap());
+        let msg2_id: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND folder='INBOX' AND remote_id='1:2'",
+                params![account.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE sources SET active=0 WHERE account_id=?1 AND folder='INBOX' AND remote_id='1:2'",
+                params![account.id],
+            )
+            .unwrap();
+
+        let snap = store.snapshot_metadata(&store.db().unwrap(), Vec::new(), 0, false).unwrap();
+        assert_eq!(snap.stats.total, 2);
+        assert_eq!(snap.stats.unread, 2, "must count deduped + local-only unread");
+
+        // Mark msg2 read: unread drops to 1 while totals cache remains exact.
+        store.change_mail(&msg2_id, "read", "true").unwrap();
+        let snap2 = store.snapshot_metadata(&store.db().unwrap(), Vec::new(), 0, false).unwrap();
+        assert_eq!(snap2.stats.total, 2);
+        assert_eq!(snap2.stats.unread, 1);
     }
 }

@@ -779,6 +779,26 @@ export default function App({
   // Bounded LRU caches for instant folder switches and 0ms re-opening of read mail.
   const pageCacheRef = useRef<Map<string, MailPage>>(new Map());
   const recoveredPreviewsRef = useRef<Map<string, string>>(new Map());
+  const [visibleRowCap, setVisibleRowCap] = useState(40);
+  const activeScope = queryScope(query);
+  useEffect(() => {
+    if (dataRef.current.messages.length > 40) {
+      setVisibleRowCap(40);
+      const raf = window.requestAnimationFrame(() =>
+        setVisibleRowCap(Number.MAX_SAFE_INTEGER),
+      );
+      return () => window.cancelAnimationFrame(raf);
+    }
+    setVisibleRowCap(Number.MAX_SAFE_INTEGER);
+  }, [activeScope]);
+  useEffect(() => {
+    if (data.messages.length > visibleRowCap) {
+      const raf = window.requestAnimationFrame(() =>
+        setVisibleRowCap(Number.MAX_SAFE_INTEGER),
+      );
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [data.messages.length, visibleRowCap]);
   const detailCacheRef = useRef<
     Map<string, { detail: Detail; approxBytes: number }>
   >(new Map());
@@ -1108,10 +1128,34 @@ export default function App({
           )
             localChanges.current.delete(id);
         }
+        const sameScope = dataScope.current === targetScope;
         dataScope.current = targetScope;
         dataRef.current = merged;
         putPageCache(targetScope, merged);
-        setData(merged);
+        const unchanged =
+          sameScope &&
+          previous.revision === merged.revision &&
+          previous.matched === merged.matched &&
+          previous.totalPending === merged.totalPending &&
+          previous.stats.total === merged.stats.total &&
+          previous.stats.unread === merged.stats.unread &&
+          previous.stats.saved === merged.stats.saved &&
+          previous.logs.length === merged.logs.length &&
+          previous.logs[0] === merged.logs[0] &&
+          previous.messages.length === merged.messages.length &&
+          previous.messages.every((pm, idx) => {
+            const nm = merged.messages[idx];
+            return (
+              pm.id === nm.id &&
+              pm.isRead === nm.isRead &&
+              pm.starred === nm.starred &&
+              pm.pinned === nm.pinned &&
+              pm.preview === nm.preview &&
+              pm.conversationCount === nm.conversationCount &&
+              pm.savedLocally === nm.savedLocally
+            );
+          });
+        if (!unchanged) setData(merged);
       }
       const reading = selectionRef.current;
       if (reading) {
@@ -2436,7 +2480,6 @@ export default function App({
     } finally {
       setSyncing(false);
       setSyncEmail("");
-      pageCacheRef.current.clear();
       void refresh();
     }
   }
@@ -2449,7 +2492,6 @@ export default function App({
         folder: "INBOX",
       });
       toast.success(t("mail.sync.mailCheckedNewMessages", { value0: count }));
-      pageCacheRef.current.clear();
       await refresh();
     } catch (error) {
       toast.error(String(error), { duration: 8000 });
@@ -2484,7 +2526,6 @@ export default function App({
     setSyncingAll(true);
     try {
       const outcome = await call<SyncAllOutcome>("sync_all_folders");
-      pageCacheRef.current.clear();
       await refresh();
       if (stopAllRequested.current || outcome.status === "cancelled") {
         toast.info(
@@ -5470,7 +5511,10 @@ export default function App({
                     {loading ? (
                       <MailListSkeleton />
                     ) : data.messages.length ? (
-                      data.messages.map((m) => {
+                      (visibleRowCap < data.messages.length
+                        ? data.messages.slice(0, visibleRowCap)
+                        : data.messages
+                      ).map((m) => {
                         const selectedFolder = query.remoteFolder
                           ? remoteFolderByKey.get(
                               `${m.accountId}\0${query.remoteFolder}`,
