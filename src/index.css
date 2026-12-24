@@ -11036,12 +11036,77 @@ body.site-body #root {
   opacity: 0;
 }
 
-/* Flat sidebar accounts: 账号名 - 邮箱文件夹名 */
+/* 1:1 macOS Apple Mail sidebar layout */
+.folder-item > .account-dot-inline,
 .account-dot-inline {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
+  width: 6px !important;
+  min-width: 6px !important;
+  max-width: 6px !important;
+  height: 6px !important;
+  flex: 0 0 6px !important;
   border-radius: 50%;
+}
+
+.account-nav-flat {
+  margin-top: 12px;
+}
+
+.account-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 22px;
+  padding: 2px 6px 3px 10px;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.account-section-header.is-active .account-section-title {
+  color: var(--foreground);
+}
+
+.account-section-title {
+  flex: 1;
+  min-width: 0;
+  height: auto !important;
+  min-height: 20px;
+  padding: 0 !important;
+  justify-content: flex-start !important;
+  gap: 5px;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.005em;
+  color: var(--muted) !important;
+  background: transparent !important;
+}
+
+.account-section-title:hover {
+  color: var(--foreground) !important;
+  background: transparent !important;
+}
+
+.account-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.account-section-action-btn {
+  width: 20px !important;
+  height: 20px !important;
+  min-width: 20px !important;
+  padding: 0 !important;
+  border-radius: 5px !important;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+.account-section-header:hover .account-section-action-btn,
+.account-section-header:focus-within .account-section-action-btn,
+.account-section-action-btn.is-visible {
+  opacity: 1;
 }
 
 .remote-folder-row {
@@ -11050,30 +11115,95 @@ body.site-body #root {
   min-width: 0;
 }
 
-.remote-folder-row > .folder-toggle-space {
-  width: 0;
-  flex: 0 0 0;
+.account-nav-flat .remote-folder-list {
+  padding: 0 !important;
 }
 
-.remote-folder-row .folder-item {
+.account-nav-flat .remote-folder-row {
+  gap: 0;
+}
+
+.account-nav-flat .remote-folder-row > .folder-toggle-space {
+  display: none;
+}
+
+.account-nav-flat .remote-folder-row .folder-item {
   width: 100%;
   min-width: 0;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px !important;
+  gap: 9px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--foreground);
 }
 
-.flat-account-fallback {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.account-nav-flat .remote-folder-row .folder-item:hover {
+  background: color-mix(in srgb, var(--foreground) 4.5%, transparent);
+}
+
+.account-nav-flat .remote-folder-row .folder-item.active,
+.dark .account-nav-flat .remote-folder-row .folder-item.active {
+  background: var(--navigation-selected-background);
+  color: var(--navigation-selected-foreground, var(--foreground));
+  font-weight: 600;
+}
+
+.account-nav-flat .remote-folder-row .folder-item > svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: #007aff;
+  stroke-width: 1.75;
+}
+
+.dark .account-nav-flat .remote-folder-row .folder-item > svg {
+  color: #0a84ff;
+}
+
+.account-nav-flat .remote-folder-row .folder-item > svg.text-destructive {
+  color: var(--destructive);
+}
+
+.account-nav-flat .remote-folder-row .folder-item > svg.lucide-star {
+  color: #ff9500;
+}
+
+.dark .account-nav-flat .remote-folder-row .folder-item > svg.lucide-star {
+  color: #ff9f0a;
+}
+
+.account-nav-flat .remote-folder-row .folder-item > span {
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
-.account-nav-flat > .remote-folder-list {
-  padding: 0;
+.account-nav-flat .remote-folder-row .folder-item em {
+  margin-left: auto;
+  padding: 0 2px 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  font-style: normal;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
-.account-nav-flat > .remote-folder-list .folder-item {
-  min-height: 26px;
-  padding: 3px 8px;
+.account-nav-flat .remote-folder-children {
+  padding-left: 16px;
+}
+
+.nav-icon-blue {
+  color: #007aff;
+}
+
+.dark .nav-icon-blue {
+  color: #0a84ff;
 }
 
 /* Settings: Compose Defaults Card */
@@ -11148,22 +11278,22 @@ body.site-body #root {
 }
 
 .mail-sidebar .sidebar {
-  padding: 4px 8px 14px;
+  padding: 4px 10px 14px;
 }
 
 /* Apple Mail Source List density */
 .mail-sidebar .nav-item {
   min-height: 28px;
-  padding: 4px 8px;
-  gap: 8px;
+  padding: 0 10px;
+  gap: 9px;
   font-size: 13px;
   font-weight: 400;
-  border-radius: 6px;
+  border-radius: 7px;
   color: var(--foreground);
 }
 
 .mail-sidebar .nav-item:hover {
-  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+  background: color-mix(in srgb, var(--foreground) 4.5%, transparent);
 }
 
 .mail-sidebar .nav-item.active,

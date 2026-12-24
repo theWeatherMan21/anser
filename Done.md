@@ -3,7 +3,17 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
-## 2026-12-24 · Batch 13（本轮交付）
+## 2026-12-24 · Batch 13.1（侧栏 1:1 对齐 macOS Apple Mail）
+
+- **修复截图中的两项显示问题**：
+  - 修复 `.folder-item > span { flex: 1 }` 将 `.account-dot-inline` 6px 圆点拉伸为长椭圆的问题（并移除账号列表圆点，与 Apple Mail 保持一致；同时为防御性规则加上 `flex: 0 0 6px !important`）。
+  - 移除每行重复的 `Network Management - ` 前缀，恢复完整文件夹名显示。
+- **1:1 对齐 macOS Apple Mail 侧栏**：
+  - 取消外层「我的账号」折叠层，各账号名直接作为柔和灰粗体分区标题（`Network Management`），支持右键管理账号、悬停显示 `+` 与折叠箭头、拖拽排序。
+  - 下方文件夹与顶部 Favorites 左对齐，图标统一为 Apple Mail 蓝色（浅色 `#007aff` / 深色 `#0a84ff`），选中行呈圆角浅灰胶囊加粗文字，右侧等宽灰色未读数字；单账号不再重复渲染虚拟星标行。
+- **验证通过**：`check-ui.mjs`、`check-i18n.mjs`、`tsc -b`、`remote-folder-list.test.tsx`（9/9）、`sync-all-folders.test.tsx`（5/5）、`App.test.tsx`（103/103）。
+
+## 2026-12-24 · Batch 13（`98bfdc2`）
 
 - **项目文档重组**：新建 [Goal.md](Goal.md)、[ToDo.md](ToDo.md)、[Done.md](Done.md) 三文件统一管理目标、待办与进展。
 - **侧栏扁平化与去冗余线条**：

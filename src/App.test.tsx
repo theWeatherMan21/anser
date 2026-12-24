@@ -68,8 +68,28 @@ async function setInputValue(input: HTMLInputElement, value: string) {
   });
 }
 it("collapses account, local storage and tag sections from their headings", async () => {
+  const accountTrigger = host.querySelector(
+    '.account-section-header button[aria-label="工作邮箱"]',
+  );
+  expect(accountTrigger?.getAttribute("aria-expanded")).toBe("true");
+  await click(accountTrigger);
+  expect(accountTrigger?.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    accountTrigger
+      ?.closest(".account-nav-group")
+      ?.querySelector(".remote-folder-list")
+      ?.hasAttribute("hidden"),
+  ).toBe(true);
+  await click(accountTrigger);
+  expect(accountTrigger?.getAttribute("aria-expanded")).toBe("true");
+  expect(
+    accountTrigger
+      ?.closest(".account-nav-group")
+      ?.querySelector(".remote-folder-list")
+      ?.hasAttribute("hidden"),
+  ).toBe(false);
+
   for (const [label, content] of [
-    ["我的账号", ".account-nav"],
     ["保存在这台设备", ".sidebar-folder-nav"],
     ["标签", ".sidebar-tag-nav"],
   ]) {
@@ -84,9 +104,7 @@ it("collapses account, local storage and tag sections from their headings", asyn
   }
 });
 it("opens common account actions from the sidebar context menu", async () => {
-  const trigger =
-    host.querySelector(".flat-account-fallback") ??
-    host.querySelector(".remote-folder-list .folder-item")!;
+  const trigger = host.querySelector(".account-section-header")!;
   expect(trigger).not.toBeNull();
   await act(async () => {
     trigger.dispatchEvent(
@@ -99,22 +117,6 @@ it("opens common account actions from the sidebar context menu", async () => {
       }),
     );
   });
-  const subTrigger = [
-    ...document.querySelectorAll<HTMLElement>(
-      '[data-slot="context-menu-sub-trigger"]',
-    ),
-  ].find((item) => item.textContent?.trim() === "账号操作");
-  if (subTrigger) {
-    await act(async () => {
-      subTrigger.dispatchEvent(
-        new MouseEvent("pointermove", { bubbles: true }),
-      );
-      subTrigger.focus();
-      subTrigger.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
-      );
-    });
-  }
   const items = [
     ...document.querySelectorAll<HTMLElement>(
       '[data-slot="context-menu-item"]',
@@ -2660,7 +2662,7 @@ describe("reading unread mail within its current category", () => {
       y: 48,
       toJSON: () => {},
     });
-    const row = groups[0].querySelector<HTMLElement>(".flat-account-fallback")!;
+    const row = groups[0].querySelector<HTMLElement>(".account-section-header")!;
     await act(async () => {
       row.dispatchEvent(
         new PointerEvent("pointerdown", {
@@ -3124,8 +3126,8 @@ describe("reading unread mail within its current category", () => {
     async (scope) => {
       const target =
         scope === "工作邮箱"
-          ? ([...host.querySelectorAll(".remote-folder-list .folder-item")].find(
-              (b) => b.textContent?.includes("工作邮箱 - 收件箱"),
+          ? (host.querySelector(
+              ".account-section-header .account-section-title",
             ) ?? nav(scope))
           : nav(scope);
       await click(target);

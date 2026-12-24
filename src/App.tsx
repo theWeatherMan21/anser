@@ -374,6 +374,7 @@ export default function App({
       listMode: savedListMode(),
     }),
     [folderLoading, setFolderLoading] = useState<string[]>([]),
+    [collapsedAccounts, setCollapsedAccounts] = useState<string[]>([]),
     [folderErrors, setFolderErrors] = useState<Record<string, string>>({}),
     [loadedFolders, setLoadedFolders] = useState<
       Record<string, RemoteFolder[]>
@@ -3526,7 +3527,7 @@ export default function App({
                   className={`nav-item ${page === "drafts" ? "active" : ""}`}
                   onClick={() => void showDrafts()}
                 >
-                  <FileText size={17} />
+                  <FileText size={17} className="nav-icon-blue" />
                   <span>{t("mail.folder.drafts")}</span>
                 </Button>
                 <Button
@@ -3534,52 +3535,65 @@ export default function App({
                   className={`nav-item ${page === "outbox" ? "active" : ""}`}
                   onClick={() => setPage("outbox")}
                 >
-                  <History size={17} />
+                  <History size={17} className="nav-icon-blue" />
                   <span>{t("outbox.sendHistory")}</span>
                 </Button>
               </nav>
-              <Collapsible
-                open={sidebarSections.accounts}
-                onOpenChange={(open) =>
-                  setSidebarSections((current) => ({
-                    ...current,
-                    accounts: open,
-                  }))
-                }
-              >
-                <div className="nav-section-heading">
-                  <CollapsibleTrigger asChild>
+              {displayedAccounts.length === 0 ? (
+                <Collapsible
+                  open={sidebarSections.accounts}
+                  onOpenChange={(open) =>
+                    setSidebarSections((current) => ({
+                      ...current,
+                      accounts: open,
+                    }))
+                  }
+                >
+                  <div className="nav-section-heading">
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        className="sidebar-section-trigger"
+                        aria-label={t("account.myAccounts")}
+                      >
+                        <ChevronRight
+                          size={13}
+                          className={sidebarSections.accounts ? "rotate-90" : ""}
+                        />
+                        <span>{t("account.myAccounts")}</span>
+                      </Button>
+                    </CollapsibleTrigger>
                     <Button
                       variant="ghost"
-                      className="sidebar-section-trigger"
-                      aria-label={t("account.myAccounts")}
+                      size="icon-xs"
+                      title={t("account.addEmailAccount")}
+                      aria-label={t("account.addEmailAccount")}
+                      disabled={publicPreview}
+                      onClick={() => setAccountDialog(true)}
                     >
-                      <ChevronRight
-                        size={13}
-                        className={sidebarSections.accounts ? "rotate-90" : ""}
-                      />
-                      <span>{t("account.myAccounts")}</span>
+                      <Plus size={15} />
                     </Button>
-                  </CollapsibleTrigger>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    title={t("account.addEmailAccount")}
-                    aria-label={t("account.addEmailAccount")}
-                    disabled={publicPreview}
-                    onClick={() => setAccountDialog(true)}
-                  >
-                    <Plus size={15} />
-                  </Button>
-                </div>
-                <CollapsibleContent className="account-nav">
+                  </div>
+                  <CollapsibleContent className="account-nav">
+                    <Button
+                      variant="ghost"
+                      className="add-account-dashed"
+                      onClick={() => setAccountDialog(true)}
+                    >
+                      <Plus size={14} />
+                      {t("mail.folder.connectFirstMailbox")}
+                    </Button>
+                  </CollapsibleContent>
+                </Collapsible>
+              ) : (
+                <div className="account-nav">
                   {displayedAccounts.map((a, i) => {
                     const foldersForAccount =
                       loadedFolders[a.id] ?? cachedFoldersByAccount[a.id] ?? [];
                     const dragging =
                       accountDrag?.scope === "sidebar" &&
                       accountDrag.sourceId === a.id;
-                    const colorIndex = accountColorIndex.get(a.id) ?? i % 4;
+                    const accountOpen = !collapsedAccounts.includes(a.id);
                     const accountMenuItems = (
                       <>
                         <ContextMenuItem
@@ -3650,21 +3664,125 @@ export default function App({
                     );
                     const hasFlatFolders =
                       !folderErrors[a.id] && foldersForAccount.length > 0;
+                    const accountActive =
+                      page === "mail" &&
+                      query.accountId === a.id &&
+                      !query.folder &&
+                      !query.remoteFolder &&
+                      query.view !== "starred";
                     return (
-                      <div
+                      <Collapsible
                         key={a.id}
+                        open={accountOpen}
+                        onOpenChange={(open) =>
+                          setCollapsedAccounts((prev) =>
+                            open
+                              ? prev.filter((id) => id !== a.id)
+                              : prev.includes(a.id)
+                                ? prev
+                                : [...prev, a.id],
+                          )
+                        }
                         className="account-nav-group account-nav-flat"
                         data-account-drag-id={a.id}
                         data-drag-ghost={dragging ? "true" : undefined}
                       >
-                        {hasFlatFolders ? (
-                          <div className="remote-folder-list">
+                        <ContextMenu>
+                          <ContextMenuTrigger asChild>
+                            <div
+                              className={`account-section-header${accountActive ? " is-active" : ""}`}
+                              onPointerDown={(event) =>
+                                beginAccountDrag(event, "sidebar", a.id)
+                              }
+                            >
+                              <Button
+                                variant="ghost"
+                                className="account-section-title"
+                                title={a.email}
+                                onClick={() => navigate("all", a.id)}
+                              >
+                                <span className="truncate">{a.name}</span>
+                                {!a.enabled && (
+                                  <PauseCircle
+                                    size={12}
+                                    className="paused-account-icon shrink-0 text-muted-foreground"
+                                    aria-label={t("account.paused")}
+                                  />
+                                )}
+                              </Button>
+                              <div className="account-section-actions">
+                                {folderErrors[a.id] ? (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    className="account-section-action-btn is-visible"
+                                    aria-label={t("app.loadRetryFailed")}
+                                    onClick={() =>
+                                      void loadFolders(a.id, { force: true })
+                                    }
+                                  >
+                                    <RefreshCw size={12} />
+                                  </Button>
+                                ) : (
+                                  sidebarAccountError(a, serverFolders) && (
+                                    <Button
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      className="account-section-action-btn is-visible"
+                                      onClick={() => {
+                                        setSettingsSection("tasks");
+                                        setPage("settings");
+                                      }}
+                                      aria-label={t("mail.sync.mailFailed", {
+                                        value0: a.name,
+                                      })}
+                                    >
+                                      <AlertCircle
+                                        size={13}
+                                        className="text-destructive"
+                                      />
+                                    </Button>
+                                  )
+                                )}
+                                {i === 0 && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    className="account-section-action-btn"
+                                    title={t("account.addEmailAccount")}
+                                    aria-label={t("account.addEmailAccount")}
+                                    disabled={publicPreview}
+                                    onClick={() => setAccountDialog(true)}
+                                  >
+                                    <Plus size={13} />
+                                  </Button>
+                                )}
+                                <CollapsibleTrigger asChild>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    className="account-section-action-btn"
+                                    aria-label={a.name}
+                                  >
+                                    <ChevronRight
+                                      size={12}
+                                      className={accountOpen ? "rotate-90" : ""}
+                                    />
+                                  </Button>
+                                </CollapsibleTrigger>
+                              </div>
+                            </div>
+                          </ContextMenuTrigger>
+                          <ContextMenuContent className="w-56">
+                            {accountMenuItems}
+                          </ContextMenuContent>
+                        </ContextMenu>
+                        {hasFlatFolders && (
+                          <CollapsibleContent className="remote-folder-list">
                             <RemoteFolderList
                               folders={foldersForAccount}
                               order={folderOrder[a.id] ?? []}
                               onReorder={(names) => saveFolderOrder(a.id, names)}
-                              accountPrefix={a.name}
-                              accountColor={colorIndex}
                               accountMenuItems={accountMenuItems}
                               selected={
                                 query.accountId === a.id
@@ -3683,7 +3801,11 @@ export default function App({
                               onSelect={(name, tree, delimiter) =>
                                 void openRemoteFolder(a.id, name, tree, delimiter)
                               }
-                              onSelectStarred={() => navigate("starred", a.id)}
+                              onSelectStarred={
+                                data.accounts.length > 1
+                                  ? () => navigate("starred", a.id)
+                                  : undefined
+                              }
                               onMarkRead={(name, tree, delimiter, starred) =>
                                 void markRemoteFolderRead(
                                   a.id,
@@ -3706,87 +3828,13 @@ export default function App({
                                       chooseRemoteFolderAction(folder, "delete")
                               }
                             />
-                          </div>
-                        ) : (
-                          <ContextMenu>
-                            <ContextMenuTrigger asChild>
-                              <div
-                                className="flat-account-fallback"
-                                onPointerDown={(event) =>
-                                  beginAccountDrag(event, "sidebar", a.id)
-                                }
-                              >
-                                <Button
-                                  variant="ghost"
-                                  className={`nav-item folder-item ${page === "mail" && query.accountId === a.id && !query.folder && !query.remoteFolder && query.view !== "starred" ? "active" : ""}`}
-                                  title={a.email}
-                                  onClick={() => navigate("all", a.id)}
-                                >
-                                  <span
-                                    className={`account-dot account-dot-inline color-${colorIndex}`}
-                                  />
-                                  <span className="truncate">{a.name}</span>
-                                  {!a.enabled && (
-                                    <PauseCircle
-                                      size={13}
-                                      className="paused-account-icon shrink-0 text-muted-foreground"
-                                      aria-label={t("account.paused")}
-                                    />
-                                  )}
-                                </Button>
-                                {folderErrors[a.id] ? (
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={t("app.loadRetryFailed")}
-                                    onClick={() =>
-                                      void loadFolders(a.id, { force: true })
-                                    }
-                                  >
-                                    <RefreshCw size={12} />
-                                  </Button>
-                                ) : (
-                                  sidebarAccountError(a, serverFolders) && (
-                                    <Button
-                                      variant="ghost"
-                                      size="icon-xs"
-                                      onClick={() => {
-                                        setSettingsSection("tasks");
-                                        setPage("settings");
-                                      }}
-                                      aria-label={t("mail.sync.mailFailed", {
-                                        value0: a.name,
-                                      })}
-                                    >
-                                      <AlertCircle
-                                        size={14}
-                                        className="text-destructive"
-                                      />
-                                    </Button>
-                                  )
-                                )}
-                              </div>
-                            </ContextMenuTrigger>
-                            <ContextMenuContent className="w-56">
-                              {accountMenuItems}
-                            </ContextMenuContent>
-                          </ContextMenu>
+                          </CollapsibleContent>
                         )}
-                      </div>
+                      </Collapsible>
                     );
                   })}
-                  {!data.accounts.length && (
-                    <Button
-                      variant="ghost"
-                      className="add-account-dashed"
-                      onClick={() => setAccountDialog(true)}
-                    >
-                      <Plus size={14} />
-                      {t("mail.folder.connectFirstMailbox")}
-                    </Button>
-                  )}
-                </CollapsibleContent>
-              </Collapsible>
+                </div>
+              )}
               <Collapsible
                 open={sidebarSections.saved}
                 onOpenChange={(open) => {
