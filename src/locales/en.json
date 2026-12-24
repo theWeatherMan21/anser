@@ -2360,5 +2360,21 @@
   "reader.mcp.copiedField": "Copied to clipboard",
   "reader.mcp.copyFailed": "Copy failed. Select the text to copy it manually.",
   "reader.mcp.openFailed": "Could not open the MCP setup guide",
-  "reader.mcp.clientLabel": "CLI client"
+  "reader.mcp.clientLabel": "CLI client",
+  "reader.tabs.close": "Close tab: {value0}",
+  "reader.tabs.closeAll": "Close all tabs",
+  "reader.tabs.closeLeft": "Close tabs to the left",
+  "reader.tabs.closeOthers": "Close other tabs",
+  "reader.tabs.closeRight": "Close tabs to the right",
+  "reader.tabs.closeTab": "Close tab",
+  "reader.tabs.label": "Mail tabs",
+  "reader.tabs.open": "Open in new tab",
+  "reader.tabs.settingDescription": "Click an email to open it in a tab and switch between open emails.",
+  "reader.tabs.showAll": "Show all mail tabs",
+  "app.navigation": "Main navigation",
+  "reader.backToList": "Back to messages",
+  "reader.returnToMail": "Return to message",
+  "reader.subject.collapse": "Collapse subject",
+  "reader.subject.expand": "Show full subject",
+  "workbench.agenda.open": "{value0} · Agenda ({value1})"
 }

@@ -341,6 +341,7 @@ export interface Preferences {
   readingCacheDays?: number;
   readingCacheLimitMb?: number;
   englishQuoteHeader?: boolean;
+  mailTabsEnabled?: boolean;
   previewLines?: number;
   composeFontFamily?: string;
   composeFontSize?: number;

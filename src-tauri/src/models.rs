@@ -463,6 +463,8 @@ pub struct Preferences {
     pub reading_cache_limit_mb: u64,
     #[serde(default)]
     pub english_quote_header: bool,
+    #[serde(default)]
+    pub mail_tabs_enabled: bool,
     #[serde(default = "default_preview_lines")]
     pub preview_lines: u32,
     #[serde(default)]
@@ -490,6 +492,7 @@ impl Default for Preferences {
             reading_cache_days: default_reading_cache_days(),
             reading_cache_limit_mb: default_reading_cache_limit_mb(),
             english_quote_header: false,
+            mail_tabs_enabled: false,
             preview_lines: default_preview_lines(),
             compose_font_family: String::new(),
             compose_font_size: default_compose_font_size(),

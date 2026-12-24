@@ -2360,5 +2360,21 @@
   "reader.mcp.copiedField": "已复制到剪贴板",
   "reader.mcp.copyFailed": "复制失败，请手动选中复制",
   "reader.mcp.openFailed": "未能打开 MCP 接入指南",
-  "reader.mcp.clientLabel": "命令行客户端"
+  "reader.mcp.clientLabel": "命令行客户端",
+  "reader.tabs.close": "关闭标签页：{value0}",
+  "reader.tabs.closeAll": "关闭全部标签页",
+  "reader.tabs.closeLeft": "关闭左侧标签页",
+  "reader.tabs.closeOthers": "关闭其他标签页",
+  "reader.tabs.closeRight": "关闭右侧标签页",
+  "reader.tabs.closeTab": "关闭标签页",
+  "reader.tabs.label": "邮件标签页",
+  "reader.tabs.open": "在新标签页打开",
+  "reader.tabs.settingDescription": "单击邮件即可打开标签页，方便在多封邮件之间切换。",
+  "reader.tabs.showAll": "查看所有邮件标签页",
+  "app.navigation": "主导航",
+  "reader.backToList": "返回邮件列表",
+  "reader.returnToMail": "返回当前邮件",
+  "reader.subject.collapse": "收起主题",
+  "reader.subject.expand": "展开完整主题",
+  "workbench.agenda.open": "{value0} · 当日清单（{value1}）"
 }

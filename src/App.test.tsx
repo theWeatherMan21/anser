@@ -2767,11 +2767,17 @@ describe("reading unread mail within its current category", () => {
     expect(welcome!.style.getPropertyValue("--wy")).toBe("-0.500");
     const emblem = host.querySelector<HTMLElement>(".welcome-logo-trigger");
     expect(emblem).not.toBeNull();
-    await click(emblem);
-    expect(host.querySelector(".welcome-ripples")).not.toBeNull();
     expect(host.querySelector(".reader-welcome p")?.textContent).toMatch(
       /未读邮件|全部已读/,
     );
+    await click(emblem);
+    expect(host.querySelector(".mail-activity-overview")).not.toBeNull();
+    const backBtn = host.querySelector<HTMLElement>(
+      'button[aria-label="返回欢迎页"]',
+    );
+    expect(backBtn).not.toBeNull();
+    await click(backBtn);
+    expect(host.querySelector(".reader-welcome")).not.toBeNull();
   });
   it("shows a parent folder union, per-folder unread counts, account stars and a direct read action", async () => {
     const seed = await snapshot(localQuery);

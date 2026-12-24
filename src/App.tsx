@@ -17,6 +17,11 @@ import {
 } from "@/lib/i18n";
 import { LanguageSettings } from "./components/language-settings";
 import { WorkspaceSettings } from "./components/workspace-settings";
+import { MailTabSettings } from "./components/mail-tab-settings";
+import {
+  MailReaderTabs,
+  type MailReaderTab,
+} from "./components/mail-reader-tabs";
 import { ComposeQuoteSettings } from "./components/compose-quote-settings";
 import {
   ComposeDefaultsSettings,
@@ -105,7 +110,7 @@ import { ToggleGroup, ToggleGroupItem } from "./components/ui/toggle-group";
 import { disableNativeContextMenu } from "./lib/context-menu";
 import { trackPointerFocus } from "./lib/webview-keys";
 import { useScrollFade } from "./lib/scroll-fade";
-import { NavigationLayout, MailLayout } from "./components/resizable-layout";
+import { NavigationLayout, MailLayout, twoPaneWidth } from "./components/resizable-layout";
 import {
   MailBodySkeleton,
   MailListSkeleton,
@@ -418,6 +423,7 @@ export default function App({
     ),
     [sidebarOpen, setSidebarOpen] = useState(true),
     [selected, setSelected] = useState(initialMailId),
+    [mailTabs, setMailTabs] = useState<MailReaderTab[]>([]),
     [readerExpanded, setReaderExpanded] = useState(false),
     [detail, setDetail] = useState<Detail | null>(null),
     [headerMail, setHeaderMail] = useState<Mail | null>(null),
@@ -518,6 +524,27 @@ export default function App({
       () => ({ ...SYSTEM_COMPOSE_DEFAULTS }),
     ),
     [savingComposeDefaults, setSavingComposeDefaults] = useState(false);
+  const [mailTabsEnabled, setMailTabsEnabled] = useState(false);
+  const [savingMailTabsPreference, setSavingMailTabsPreference] =
+    useState(false);
+  const [isNarrowSinglePane, setIsNarrowSinglePane] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.innerWidth > 0 &&
+      window.innerWidth < twoPaneWidth,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncWidth = () => {
+      setIsNarrowSinglePane(
+        window.innerWidth > 0 && window.innerWidth < twoPaneWidth,
+      );
+    };
+    syncWidth();
+    window.addEventListener("resize", syncWidth);
+    return () => window.removeEventListener("resize", syncWidth);
+  }, []);
+  const activeMailTab = mailTabsEnabled && !!selected;
   const aiPreference = useAiPreference(demo);
   const [folderOrder, setFolderOrder] = useState<Record<string, string[]>>({});
   const folderOrderSaveQueue = useRef<Promise<void>>(Promise.resolve());
@@ -553,6 +580,7 @@ export default function App({
         if (!live) return;
         setShowWorkbench(preferences.showWorkbench ?? true);
         setEnglishQuoteHeader(preferences.englishQuoteHeader ?? false);
+        setMailTabsEnabled(preferences.mailTabsEnabled ?? false);
         setComposeDefaults({
           previewLines:
             typeof preferences.previewLines === "number"
@@ -2169,7 +2197,46 @@ export default function App({
     }
   }
 
+  function selectReaderTab(id: string) {
+    if (selected === id) return;
+    ++notificationGeneration.current;
+    setNotificationToken(null);
+    readingNeighbors.current = null;
+    setSelected(id);
+  }
+  function closeReaderTabs(remaining: MailReaderTab[], fallbackId: string) {
+    if (!remaining.some((tab) => tab.id === selected)) {
+      selectReaderTab(fallbackId);
+    }
+    setMailTabs(remaining);
+  }
+  async function changeMailTabsEnabled(enabled: boolean) {
+    if (savingMailTabsPreference || enabled === mailTabsEnabled) return;
+    setSavingMailTabsPreference(true);
+    try {
+      await call("set_mail_tabs_enabled", { enabled });
+      setMailTabsEnabled(enabled);
+      if (!enabled) setMailTabs([]);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setSavingMailTabsPreference(false);
+    }
+  }
   async function openMail(m: Mail, messages = data.messages) {
+    if (mailTabsEnabled) {
+      const existing = mailTabs.find(
+        (tab) =>
+          tab.id === m.id ||
+          (grouped &&
+            !!m.conversationId &&
+            tab.conversationId === m.conversationId),
+      );
+      if (existing) {
+        selectReaderTab(existing.id);
+        return;
+      }
+    }
     ++notificationGeneration.current;
     setNotificationToken(null);
     setNotificationSelected(null);
@@ -3305,6 +3372,15 @@ export default function App({
         ...localChanges.current.get(activeMailBase.id),
       }
     : null;
+  useLayoutEffect(() => {
+    if (!mailTabsEnabled || !activeMailBase) return;
+    const { id, subject, conversationId } = activeMailBase;
+    setMailTabs((tabs) =>
+      tabs.some((tab) => tab.id === id)
+        ? tabs
+        : [...tabs, { id, subject, conversationId }],
+    );
+  }, [activeMailBase, mailTabsEnabled]);
   const tagNameValue = tagNameDialog?.value.trim() || "";
   const tagNameInvalid =
     !tagNameValue ||
@@ -4611,6 +4687,15 @@ export default function App({
                           void changeWorkbenchVisibility(visible)
                         }
                       />
+                      <MailTabSettings
+                        enabled={mailTabsEnabled}
+                        disabled={
+                          !workbenchPreferenceReady || savingMailTabsPreference
+                        }
+                        onChange={(enabled) =>
+                          void changeMailTabsEnabled(enabled)
+                        }
+                      />
                       <AiPreference preference={aiPreference} />
                       <StorageTools testMailId={selected} />
                       <ReadingCacheSettings />
@@ -4878,6 +4963,14 @@ export default function App({
           ) : (
             <MailLayout
               expanded={readerExpanded}
+              single={
+                isNarrowSinglePane
+                  ? selected
+                    ? "reader"
+                    : "list"
+                  : undefined
+              }
+              onBack={() => setSelected("")}
               list={
                 <section className="message-list">
                   <div className="list-heading">
@@ -5382,7 +5475,12 @@ export default function App({
                 </section>
               }
             >
-              <section className="reader">
+              <MailReaderTabs
+                tabs={mailTabsEnabled ? mailTabs : []}
+                value={selected}
+                onSelect={selectReaderTab}
+                onClose={closeReaderTabs}
+              >
                 {activeMail ? (
                   <>
                     {!!query.search &&
@@ -6072,7 +6170,7 @@ export default function App({
                     onOpenDemo={demoMode}
                   />
                 )}
-              </section>
+              </MailReaderTabs>
             </MailLayout>
           )}
         </SidebarInset>
