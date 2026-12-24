@@ -720,6 +720,7 @@ fn compose_prompt(style: &ComposeStyle, count: usize, template: &str) -> String 
     )
 }
 
+#[allow(dead_code)]
 fn request_body(config: &Config, endpoint: &Url, parts: &[Part]) -> Result<serde_json::Value> {
     request_body_styled(config, endpoint, parts, None)
 }

@@ -451,7 +451,7 @@ fn sync_account(
                     socket
                         .set_write_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    let mut client = imap::Client::new(socket);
+                    let client = imap::Client::new(socket);
                     // login() consumes the greeting emitted by serve().
                     return client
                         .login("fixture", "fixture-only")
@@ -1319,7 +1319,7 @@ fn trace_scenario(drop_after_body: Option<u32>) -> (Vec<String>, Vec<crate::imap
     let mut session = {
         let traced = crate::imap_trace::TracedStream::new(socket);
         let trace_id = traced.conn_id();
-        let mut client = imap::Client::new(traced);
+        let client = imap::Client::new(traced);
         let mut session = client
             .login("fixture", "fixture-only")
             .map_err(|(error, _)| error)

@@ -25,6 +25,7 @@ pub struct Page {
     #[serde(flatten)]
     pub snapshot: Snapshot,
     pub next_cursor: Option<String>,
+    #[allow(dead_code)]
     pub revision: i64,
     pub reset: bool,
     #[serde(default)]
@@ -41,6 +42,7 @@ pub(crate) struct PageRows {
     pub messages: Vec<Mail>,
     pub matched: u64,
     pub next_cursor: Option<String>,
+    #[allow(dead_code)]
     pub revision: i64,
     pub reset: bool,
     pub body_coverage: Coverage,
@@ -48,6 +50,7 @@ pub(crate) struct PageRows {
 #[derive(Debug, Serialize)]
 pub struct Neighbor {
     pub mail: Option<Mail>,
+    #[allow(dead_code)]
     pub revision: i64,
 }
 #[derive(Serialize, Deserialize)]
@@ -196,7 +199,7 @@ pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
         .map(|n| n == 0)
         .unwrap_or(true);
     if revision != projection_revision(&tx)? || index_empty {
-        let (graph, members) = conversation::projection(&tx)?;
+        let (_graph, members) = conversation::projection(&tx)?;
         tx.execute_batch("DELETE FROM conversation_members; DELETE FROM conversation_counts;")
             .map_err(err)?;
         {
@@ -262,6 +265,7 @@ fn startup_warm() -> bool {
 }
 
 impl Store {
+    #[allow(dead_code)]
     pub(crate) fn ensure_conversation_graph(&self) -> Result<()> {
         self.ensure_conversation_graph_for(None).map(|_| ())
     }
@@ -376,6 +380,7 @@ fn bindings(
         q.tag.clone().into(),
     ]
 }
+#[allow(dead_code)]
 fn filtered_where(indexed: bool) -> String {
     filtered_where_ex(indexed, false)
 }
@@ -441,6 +446,7 @@ fn filtered_where_alias(indexed: bool, readable_all: bool, doc: &str, listing: &
     );
     format!("({readable}) AND {where_sql} AND (?11 IS NULL OR {doc}.instant>=?11) AND (?12 IS NULL OR {doc}.instant<?12)")
 }
+#[allow(dead_code)]
 fn filtered(indexed: bool, readable_all: bool) -> String {
     format!(
         "FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id WHERE {}",
@@ -1056,6 +1062,15 @@ fn folder_conv_total(
             |r| r.get(0),
         )
         .map_err(err)?;
+    folder_conv_total_with_primary(tx, account, folder, primary.max(0) as u64, use_fast_secondary)
+}
+fn folder_conv_total_with_primary(
+    tx: &Connection,
+    account: &str,
+    folder: &str,
+    primary: u64,
+    use_fast_secondary: bool,
+) -> Result<u64> {
     let sec_sql = if use_fast_secondary {
         FOLDER_SECONDARY_FAST_SQL
     } else {
@@ -1090,7 +1105,7 @@ fn folder_conv_total(
             extra.insert(root);
         }
     }
-    Ok(primary.max(0) as u64 + extra.len() as u64)
+    Ok(primary + extra.len() as u64)
 }
 /// Exact count of distinct eligible conversation roots. Used only for small
 /// libraries where the scan is instant, and by the background warmer for big ones.
@@ -1516,13 +1531,61 @@ impl Store {
             .load(std::sync::atomic::Ordering::Acquire);
         if fss_ready && from.is_none() && before.is_none() {
             if let Some((folder, 0)) = folder_scan_scope(request, readable_all) {
-                let total = folder_conv_total(
+                let conv_rev: i64 = tx
+                    .query_row(
+                        "SELECT version FROM conversation_revision WHERE id=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let cached_primary = self
+                    .folder_cfi_count_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut list| {
+                        list.retain(|(rev, _, _, _)| *rev == conv_rev);
+                        let pos = list
+                            .iter()
+                            .position(|(_, a, f, _)| a == &request.query.account_id && f == &folder)?;
+                        let entry = list.remove(pos);
+                        let val = entry.3;
+                        list.push(entry);
+                        Some(val)
+                    });
+                let primary = match cached_primary {
+                    Some(v) => v,
+                    None => {
+                        let count: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM conversation_folder_index WHERE account_id=?1 AND source_folder=?2",
+                                params![&request.query.account_id, &folder],
+                                |r| r.get(0),
+                            )
+                            .map_err(err)?;
+                        let v = count.max(0) as u64;
+                        if let Ok(mut list) = self.folder_cfi_count_cache.lock() {
+                            list.retain(|(rev, a, f, _)| {
+                                *rev == conv_rev
+                                    && !(a == &request.query.account_id && f == &folder)
+                            });
+                            list.push((
+                                conv_rev,
+                                request.query.account_id.clone(),
+                                folder.clone(),
+                                v,
+                            ));
+                            while list.len() > crate::store::MAX_FOLDER_CANDIDATES_CACHE {
+                                list.remove(0);
+                            }
+                        }
+                        v
+                    }
+                };
+                let total = folder_conv_total_with_primary(
                     tx,
                     &request.query.account_id,
                     &folder,
-                    0,
-                    None,
-                    None,
+                    primary,
                     true,
                 )?;
                 return Ok(Some(store_total(total, &self.conv_total_cache)));
@@ -1622,7 +1685,7 @@ impl Store {
         let mut rows = primary
             .query(params_from_iter(params.iter()))
             .map_err(err)?;
-        let mut fetch = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<ConvRow>> {
+        let fetch = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<ConvRow>> {
             let Some(row) = rows.next().map_err(err)? else {
                 return Ok(None);
             };
@@ -1812,18 +1875,30 @@ impl Store {
             None => conv_aggregate(tx, request, from, before, readable_all, &roots, trashed)?,
         };
         let t_agg = t0.elapsed().as_millis();
+        let mut listing_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(reps.len());
+        if !reps.is_empty() {
+            let placeholders = (0..reps.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let id_values: Vec<Value> = reps.iter().map(|r| Value::from(r.id.clone())).collect();
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT id,data FROM message_listing WHERE id IN ({placeholders})"
+                ))
+                .map_err(err)?;
+            let mut lrows = stmt.query(params_from_iter(id_values.iter())).map_err(err)?;
+            while let Some(row) = lrows.next().map_err(err)? {
+                listing_map.insert(row.get(0).map_err(err)?, row.get(1).map_err(err)?);
+            }
+        }
         let mut messages = Vec::with_capacity(reps.len());
         let mut last: Option<Cursor> = None;
         for rep in &reps {
-            let data: Option<String> = tx
-                .query_row(
-                    "SELECT data FROM message_listing WHERE id=?1",
-                    [&rep.id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(err)?;
-            let Some(data) = data else { continue };
+            let Some(data) = listing_map.remove(&rep.id) else {
+                continue;
+            };
             let mut mail: Mail = serde_json::from_str(&data).map_err(err)?;
             if let Some(agg) = aggs.remove(&rep.root) {
                 mail.is_read = agg.is_read != 0;
@@ -2122,7 +2197,7 @@ impl Store {
                 }
             };
             let t_rows = std::time::Instant::now();
-            let searching = !request.query.search.trim().is_empty();
+            let _searching = !request.query.search.trim().is_empty();
             // 侧栏统计必须和当前 revision 一致：读信/新到/隔离都会改 revision，
             // 旧缓存只在 revision 未变时命中（同一轮翻页命中），不能用「上一版
             // 也行」的陈旧值冒充实时。重算成本在 release 下单独测量。
@@ -2253,6 +2328,7 @@ impl Store {
             Some((fingerprint.to_string(), revision, coverage.clone()));
         Ok(coverage)
     }
+    #[allow(dead_code)]
     fn read_listing<T>(
         &self,
         mode: ListMode,

@@ -23,7 +23,8 @@ pub fn initialize(db: &Connection) -> Result<()> {
     if version == Some(VERSION) && objects == 15 {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS search_local_time ON search_documents(saved_locally,trashed,instant DESC,mail_id);
-             CREATE INDEX IF NOT EXISTS search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);",
+             CREATE INDEX IF NOT EXISTS search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);
+             CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;",
         )
         .map_err(err)?;
         return tx.commit().map_err(err);
@@ -52,6 +53,7 @@ pub fn initialize(db: &Connection) -> Result<()> {
         CREATE INDEX search_acc_folder_time ON search_documents(account_id,source_folder,instant DESC,mail_id);
         CREATE INDEX search_local_time ON search_documents(saved_locally,trashed,instant DESC,mail_id);
         CREATE INDEX search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);
+        CREATE INDEX search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;
         CREATE INDEX search_unindexable ON search_documents(rowid) WHERE fts_safe=0;
         CREATE VIRTUAL TABLE search_fts USING fts5(all_text,content='search_documents',content_rowid='rowid',tokenize='trigram');
         CREATE VIEW search_source AS WITH projected AS (SELECT id AS mail_id,account_id,

@@ -3,6 +3,22 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 16（切夹元数据 `<2ms` 化、13 项历史 Rust 失败清零、预览日志去重与零警告）
+
+- **`snapshot_metadata` 与文件夹分页再提速（未升 `SCHEMA_VERSION`）**：
+  - `src-tauri/src/search.rs` & `src-tauri/src/store.rs`：新增轻量部分覆盖索引 `search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0`（仅索引未读行，实库约 4 KB，后台延迟 1.5s 一次性补建）。无隔离文件夹时，将原两次带 20+ 相关子查询的未读/星标未读 SQL（实测 `200–277ms`）合并为一次 `search_documents LEFT JOIN sources` + Rust 等价 `sent`/`drafts` 过滤，同时产出 `stats.unread`、`remote_folder_unread` 与 `account_starred_unread`（`<2ms`）。
+  - `src-tauri/src/paging.rs`：新增按 `conversation_revision` 键控的 32 槽 `folder_cfi_count_cache`（读信/星标/预览更新不再重扫 2.2 万行 `conversation_folder_index`，`total` 降至 `0–1ms`）；将 `mail_page_conversations_fast` 中 200 次逐条 `SELECT data FROM message_listing` 合并为单次 `IN (...)` 批量查询。
+- **清零 13 项历史 Rust 失败用例与修复两个真实底层隐患**：
+  - `src-tauri/src/store.rs` & `src-tauri/src/remote.rs`：在 `SCHEMA_VERSION` 已最新时仍执行 `<1ms` 的轻量崩溃恢复 `recover_after_restart`（覆盖 `outbox`、`server_operations`、`archive_jobs`、`directory_operations`、`eml_import_jobs`、`rule_runs`、`sent_uploads`、`compose_sessions`、`work_items`）及仅在内容变化时才落盘的零写 `migrate_folder_roles`；清空 `scripts/verify/known-lib-failures.txt`。
+  - 修复 `fss_*` 触发器在 `ON CONFLICT` / 多 `sources` 副本下可能触发 `UNIQUE constraint failed` 的隐患（`SELECT DISTINCT` + `NOT EXISTS` + `fss-triggers-v2` 一次性重建）。
+  - 修复 `Store::new()` 及后台建索引 DDL 后连接池残留旧 schema 缓存导致首次 `INSERT INTO messages` 偶发 `no such table: messages` 的隐患（提前释放初始化连接并在 DDL 后调用 `close_idle_connections()`）。
+- **预览补救日志去重与零编译警告**：
+  - `src-tauri/src/network.rs`：新增 `should_emit_preview_outcome_log`（10 分钟窗口内相同 0 补全空结果自动静默合并计数，到期或补出新预览时一次汇总落盘）并补齐单测。
+  - 在 `src-tauri/src/lib.rs` 的 `on_window_event` 接通 `startup_window::focus_changed`，并清理全仓库 34 条 Rust 编译期 `unused` / `dead_code` 警告（`cargo check --all-targets` 与 Release 构建均达 **0 警告**）。
+- **验证通过**：
+  - Rust 全量库测试 **`647/647` 通过（0 失败，12 ignored）** + `mcp_stdio` **1/1 通过**（原 13 项历史失败全部转绿）。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,388 对双语 key）、`tsc -b` 全绿。
+
 ## 2026-12-24 · Batch 15（6 GB / 35.7 万封实库性能剖析与切文件夹极速化）
 
 - **实库与 `logs/anser.log` 剖析定位**：

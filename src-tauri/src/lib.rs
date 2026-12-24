@@ -83,6 +83,7 @@ struct AppState {
     opening_mail: Arc<AtomicBool>,
 }
 /// 无屏 UI 取样开关：前端据此决定要不要采帧，未设置环境变量时 enabled=false。
+#[allow(dead_code)]
 fn probe_tokens() -> Vec<String> {
     #[cfg(debug_assertions)]
     {
@@ -1608,6 +1609,7 @@ fn sync_totals_pending(store: &Store) -> bool {
 
 /// 全夹收取的核心多轮循环：统一由这里管理轮次上限、取消、新增累计与最终状态，
 /// 避免前端再包一层 500 次循环，也避免取消或部分失败被误报成「已收到对齐」。
+#[allow(dead_code)]
 pub(crate) fn run_sync_all_loop<F>(
     store: &Store,
     max_rounds: u32,
@@ -3622,6 +3624,9 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
+                if let tauri::WindowEvent::Focused(focused) = event {
+                    startup_window::focus_changed(window.app_handle(), *focused);
+                }
                 #[cfg(target_os = "windows")]
                 if matches!(event, tauri::WindowEvent::Resized(_))
                     && window.is_minimized().unwrap_or(false)

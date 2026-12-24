@@ -148,20 +148,55 @@ impl Store {
         tx.commit().map_err(err)
     }
     // Cached pre-role LIST results remain usable before a network connection.
+    // Only write rows whose normalized JSON actually differs so normal restarts
+    // perform zero writes and do not bump query_revision.
     pub(crate) fn migrate_folder_roles(&self) -> Result<()> {
+        let mut raw_by_key: std::collections::HashMap<(String, String), String> =
+            std::collections::HashMap::new();
+        {
+            let db = self.db()?;
+            let mut stmt = db
+                .prepare("SELECT account_id,name,data FROM remote_folders")
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (acc, name, data) = row.map_err(err)?;
+                raw_by_key.insert((acc, name), data);
+            }
+        }
+        if raw_by_key.is_empty() {
+            return Ok(());
+        }
         let folders = self.remote_folders(None)?;
+        let mut updates: Vec<(String, String, String)> = Vec::new();
+        for folder in folders {
+            let encoded = serde_json::to_string(&folder).map_err(err)?;
+            let unchanged = raw_by_key
+                .get(&(folder.account_id.clone(), folder.name.clone()))
+                .is_some_and(|existing| existing == &encoded);
+            if !unchanged {
+                updates.push((folder.account_id, folder.name, encoded));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
         let mut db = self.db()?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        for folder in folders {
+        for (account_id, name, encoded) in updates {
             tx.execute(
                 "UPDATE remote_folders SET data=?3 WHERE account_id=?1 AND name=?2",
-                params![
-                    folder.account_id,
-                    folder.name,
-                    serde_json::to_string(&folder).map_err(err)?
-                ],
+                params![account_id, name, encoded],
             )
             .map_err(err)?;
         }

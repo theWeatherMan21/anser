@@ -1287,6 +1287,7 @@ pub(crate) type ParallelWorkerFactory<'a, T> =
 /// 已收文件夹按 sources 幂等跳过，不会重复下载；重连前清游标，保证断点
 /// 文件夹一定在重扫范围内；额度（3 次）用尽必须显式报「本轮收取未完成」，
 /// 绝不静默当成功。全量 sweep（sync_inner）与夹具实测共用此入口。
+#[allow(dead_code)]
 pub(crate) fn sync_with_same_round_reconnect<T: std::io::Read + Write>(
     store: &Store,
     a: &Account,
@@ -6314,12 +6315,88 @@ pub(crate) fn backfill_pending_with_session<T: std::io::Read + Write>(
     Ok(outcome)
 }
 
-fn log_preview_outcome(store: &Store, folder: &str, outcome: &PreviewOutcome) {
+/// 进程内去重汇总「无可读正文 / 0 补全」日志，避免同一文件夹反复刷屏；
+/// 10 分钟窗口内相同空结果静默合并计数，窗口期满或补出新预览时一次汇总落盘。
+fn should_emit_preview_outcome_log(
+    root: &std::path::Path,
+    folder: &str,
+    outcome: &PreviewOutcome,
+    now_secs: u64,
+) -> Option<u32> {
     if outcome.requested == 0 {
-        return;
+        return None;
     }
+    #[derive(Hash, PartialEq, Eq)]
+    struct Key {
+        root: std::path::PathBuf,
+        folder: String,
+    }
+    struct State {
+        last_logged_at: u64,
+        last_sig: (usize, u32, u32),
+        suppressed: u32,
+    }
+    static LOG_DEDUP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, State>>> =
+        std::sync::OnceLock::new();
+    const SUPPRESS_WINDOW_SECS: u64 = 600;
+    let map = LOG_DEDUP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Key {
+        root: root.to_path_buf(),
+        folder: folder.to_string(),
+    };
+    let sig = (outcome.requested, outcome.unreadable, outcome.unanswered);
+    if outcome.filled > 0 {
+        let suppressed = guard.remove(&key).map(|s| s.suppressed).unwrap_or(0);
+        return Some(suppressed);
+    }
+    match guard.get_mut(&key) {
+        Some(state)
+            if state.last_sig == sig
+                && now_secs.saturating_sub(state.last_logged_at) < SUPPRESS_WINDOW_SECS =>
+        {
+            state.suppressed = state.suppressed.saturating_add(1);
+            None
+        }
+        Some(state) => {
+            let suppressed = std::mem::take(&mut state.suppressed);
+            state.last_logged_at = now_secs;
+            state.last_sig = sig;
+            Some(suppressed)
+        }
+        None => {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                State {
+                    last_logged_at: now_secs,
+                    last_sig: sig,
+                    suppressed: 0,
+                },
+            );
+            Some(0)
+        }
+    }
+}
+
+fn log_preview_outcome(store: &Store, folder: &str, outcome: &PreviewOutcome) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Some(suppressed) = should_emit_preview_outcome_log(&store.root, folder, outcome, now_secs)
+    else {
+        return;
+    };
+    let suffix = if suppressed > 0 {
+        format!("，已合并同类重复 {suppressed} 次")
+    } else {
+        String::new()
+    };
     let _ = store.log(&format!(
-        "文件夹「{folder}」预览补全：待补 {} 封，补上 {} 封，无正文 {} 封，未应答 {} 封（已按退避重试）",
+        "文件夹「{folder}」预览补全：待补 {} 封，补上 {} 封，无正文 {} 封，未应答 {} 封（已按退避重试{suffix}）",
         outcome.requested, outcome.filled, outcome.unreadable, outcome.unanswered
     ));
 }
@@ -6402,6 +6479,7 @@ pub fn backfill_previews_detailed(
     })
 }
 
+#[allow(dead_code)]
 pub fn backfill_previews(store: &Store, a: &Account, folder: &str, limit: usize) -> Result<u32> {
     backfill_previews_detailed(store, a, folder, limit).map(|r| r.filled)
 }
@@ -7837,6 +7915,7 @@ fn decode_base64_slice(
     Some(decoded)
 }
 
+#[allow(dead_code)]
 pub(crate) fn snippet_text(raw: &[u8]) -> Option<String> {
     snippet_text_with(raw, None)
 }
@@ -7973,11 +8052,6 @@ fn snippet_of_hinted(
         }
     }
     best
-}
-
-/// Strip MIME structure and HTML out of an already decoded body prefix.
-fn snippet_from_plain(text: &str) -> Option<String> {
-    render_preview(&collect_body(text, 1200))
 }
 
 /// Walk the MIME structure and return the body text, headers and boundaries
@@ -8204,7 +8278,7 @@ static SYNC_PROGRESS: std::sync::Mutex<Option<SyncProgress>> = std::sync::Mutex:
 static SYNC_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn sync_progress() -> SyncProgress {
-    let mut progress = SYNC_PROGRESS
+    let progress = SYNC_PROGRESS
         .lock()
         .ok()
         .and_then(|slot| slot.clone())
@@ -9980,6 +10054,50 @@ Content-Transfer-Encoding: quoted-printable\r\n\r\n\
         let out = snippet_text(encoded.as_bytes()).expect("RFC 2047 preview must decode");
         assert!(out.contains("第二阶段管控措施"), "{out}");
         assert!(!out.contains("=?UTF-8?B?"), "{out}");
+    }
+
+    #[test]
+    fn preview_outcome_log_deduplicates_repeated_empty_misses_within_window() {
+        let root = std::path::Path::new("/tmp/preview-dedup-test-root");
+        let miss = PreviewOutcome {
+            requested: 20,
+            filled: 0,
+            unreadable: 20,
+            unanswered: 0,
+        };
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &miss, 1_000),
+            Some(0)
+        );
+        // Same miss signature within 10-minute window is suppressed.
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &miss, 1_120),
+            None
+        );
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &miss, 1_300),
+            None
+        );
+        // After window expires, emits once with suppressed repeat count = 2.
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &miss, 1_700),
+            Some(2)
+        );
+        // A filled outcome always logs immediately and flushes prior suppressed count.
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &miss, 1_710),
+            None
+        );
+        let filled = PreviewOutcome {
+            requested: 5,
+            filled: 3,
+            unreadable: 2,
+            unanswered: 0,
+        };
+        assert_eq!(
+            should_emit_preview_outcome_log(root, "INBOX", &filled, 1_720),
+            Some(1)
+        );
     }
 
     #[test]

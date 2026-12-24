@@ -34,6 +34,7 @@ pub fn hidden_ui() -> bool {
     env("ANSER_HIDDEN_UI").is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
 }
 
+#[allow(dead_code)]
 pub fn probe_path() -> Option<PathBuf> {
     #[cfg(not(debug_assertions))]
     {
@@ -49,6 +50,7 @@ pub fn probe_path() -> Option<PathBuf> {
 
 /// 追加一行取样记录。文件不存在就建，父目录不存在就报错——失败不 panic，
 /// 取样是诊断，不是主流程。
+#[allow(dead_code)]
 pub fn append_probe(line: &str) -> std::io::Result<()> {
     let Some(path) = probe_path() else {
         return Ok(());
@@ -56,6 +58,7 @@ pub fn append_probe(line: &str) -> std::io::Result<()> {
     append_line(&path, line)
 }
 
+#[allow(dead_code)]
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {

@@ -59,6 +59,7 @@ struct CachedCounts {
     remote_folder_unread: Vec<RemoteFolderUnread>,
     account_starred_unread: Vec<AccountUnread>,
 }
+#[allow(dead_code)]
 static LOCAL_COUNT_CACHE: std::sync::Mutex<Option<(std::time::Instant, u32)>> =
     std::sync::Mutex::new(None);
 
@@ -153,9 +154,12 @@ pub struct Store {
     /// 启动预热/同步期间已完成孤立单封增量自愈的投影修订号。
     pub(crate) healed_graph_revision: Arc<std::sync::atomic::AtomicI64>,
     pub(crate) secondary_sources_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) unread_index_ready: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) large_library: Arc<std::sync::atomic::AtomicBool>,
     /// `(conversation_revision, total, saved, bytes)` cache so read/star/preview bumps skip scanning 357k rows.
     totals_cache: Arc<Mutex<Option<(i64, u64, u64, u64)>>>,
+    /// `(conversation_revision, account_id, folder, primary_cfi_count)` 32-slot LRU cache.
+    pub(crate) folder_cfi_count_cache: Arc<Mutex<Vec<(i64, String, String, u64)>>>,
 }
 
 /// server-total 键的两种形态：
@@ -176,6 +180,7 @@ fn parse_server_total_key(key: &str, accounts: &[String]) -> (Option<String>, St
     (None, rest.to_string())
 }
 
+#[allow(dead_code)]
 fn read_account_ids(c: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare("SELECT id FROM accounts")?;
     let rows = st.query_map([], |r| r.get::<_, String>(0))?;
@@ -183,6 +188,7 @@ fn read_account_ids(c: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// 读全部 server-total 键并按账号表消歧。
+#[allow(dead_code)]
 fn read_server_total_pairs(
     c: &rusqlite::Connection,
     accounts: &[String],
@@ -198,6 +204,7 @@ fn read_server_total_pairs(
 
 /// 「已收」的口径：只数与 server-total 键同一批「账号×文件夹」里的来源。
 /// 旧键（无账号段）保持历史语义——该文件夹名下所有账号都算。
+#[allow(dead_code)]
 fn count_sources_for_pairs(
     c: &rusqlite::Connection,
     pairs: &[(Option<String>, String)],
@@ -459,8 +466,10 @@ impl Store {
             folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
             healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             secondary_sources_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unread_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             totals_cache: Arc::new(Mutex::new(None)),
+            folder_cfi_count_cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -480,8 +489,10 @@ impl Store {
             folder_candidates_cache: Arc::new(Mutex::new(Vec::new())),
             healed_graph_revision: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             secondary_sources_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unread_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             totals_cache: Arc::new(Mutex::new(None)),
+            folder_cfi_count_cache: Arc::new(Mutex::new(Vec::new())),
         };
         let db = s.db()?;
         // Ensure local-only pinned mails table exists without bumping SCHEMA_VERSION
@@ -633,6 +644,11 @@ impl Store {
             s.migrate_folder_roles()?;
             db.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(err)?;
+        } else {
+            // user_version 已最新时跳过昂贵的 DDL，但崩溃/重启后的状态恢复（仅触碰小队列表，
+            // <1ms）与按需角色迁移必须每次打开都执行，确保不会把中断中的发送/同步任务卡死。
+            Self::recover_after_restart(&db)?;
+            s.migrate_folder_roles()?;
         }
         // 跨夹次级集合要 (account_id,folder,active,mail_id) 覆盖索引：18 万封的夹
         // 逐行回表要 13.7 秒，索引差集只要几十毫秒。放在 schema 初始化之后（新库
@@ -710,6 +726,7 @@ impl Store {
             }
             listing.commit().map_err(err)?;
         }
+        drop(db);
         if let Err(error) = s.cleanup_archive_migration() {
             s.log(&format!("存档迁移清理待完成：{error}"))?;
         }
@@ -736,44 +753,63 @@ impl Store {
     /// without bumping `SCHEMA_VERSION`. Small DBs populate synchronously (<5ms); large archives
     /// build once on a deferred background thread so cold startup stays instant.
     fn setup_folder_switch_indexes(&self) -> Result<()> {
-        let (has_meta_idx, fss_ready, is_large) = {
+        let (has_meta_idx, has_unread_idx, fss_ready, is_large, ddl_changed) = {
+            let need_fss_triggers = self.setting("fss-triggers-v2")?.as_deref() != Some("1");
             let db = self.db()?;
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS folder_secondary_sources(
-                    account_id TEXT NOT NULL,
-                    folder TEXT NOT NULL,
-                    mail_id TEXT NOT NULL,
-                    PRIMARY KEY(account_id, folder, mail_id)
-                ) WITHOUT ROWID;
-                CREATE TRIGGER IF NOT EXISTS fss_source_insert
-                AFTER INSERT ON sources WHEN NEW.active=1 BEGIN
-                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
-                    SELECT NEW.account_id,NEW.folder,NEW.mail_id
-                    WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder);
-                END;
-                CREATE TRIGGER IF NOT EXISTS fss_source_activate
-                AFTER UPDATE OF active ON sources WHEN NEW.active=1 BEGIN
-                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
-                    SELECT NEW.account_id,NEW.folder,NEW.mail_id
-                    WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder);
-                END;
-                CREATE TRIGGER IF NOT EXISTS fss_doc_insert
-                AFTER INSERT ON search_documents BEGIN
-                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
-                    SELECT s.account_id,s.folder,s.mail_id FROM sources s
-                    WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder;
-                END;
-                CREATE TRIGGER IF NOT EXISTS fss_doc_folder_update
-                AFTER UPDATE OF source_folder ON search_documents WHEN NEW.source_folder IS NOT OLD.source_folder BEGIN
-                    INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
-                    SELECT s.account_id,s.folder,s.mail_id FROM sources s
-                    WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder;
-                END;",
-            )
-            .map_err(err)?;
+            if need_fss_triggers {
+                db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS folder_secondary_sources(
+                        account_id TEXT NOT NULL,
+                        folder TEXT NOT NULL,
+                        mail_id TEXT NOT NULL,
+                        PRIMARY KEY(account_id, folder, mail_id)
+                    ) WITHOUT ROWID;
+                    DROP TRIGGER IF EXISTS fss_source_insert;
+                    DROP TRIGGER IF EXISTS fss_source_activate;
+                    DROP TRIGGER IF EXISTS fss_doc_insert;
+                    DROP TRIGGER IF EXISTS fss_doc_folder_update;
+                    CREATE TRIGGER fss_source_insert
+                    AFTER INSERT ON sources WHEN NEW.active=1 BEGIN
+                        INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                        SELECT NEW.account_id,NEW.folder,NEW.mail_id
+                        WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder)
+                          AND NOT EXISTS(SELECT 1 FROM folder_secondary_sources f WHERE f.account_id=NEW.account_id AND f.folder=NEW.folder AND f.mail_id=NEW.mail_id);
+                    END;
+                    CREATE TRIGGER fss_source_activate
+                    AFTER UPDATE OF active ON sources WHEN NEW.active=1 BEGIN
+                        INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                        SELECT NEW.account_id,NEW.folder,NEW.mail_id
+                        WHERE EXISTS(SELECT 1 FROM search_documents d WHERE d.mail_id=NEW.mail_id AND d.source_folder!=NEW.folder)
+                          AND NOT EXISTS(SELECT 1 FROM folder_secondary_sources f WHERE f.account_id=NEW.account_id AND f.folder=NEW.folder AND f.mail_id=NEW.mail_id);
+                    END;
+                    CREATE TRIGGER fss_doc_insert
+                    AFTER INSERT ON search_documents BEGIN
+                        INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                        SELECT DISTINCT s.account_id,s.folder,s.mail_id FROM sources s
+                        WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder
+                          AND NOT EXISTS(SELECT 1 FROM folder_secondary_sources f WHERE f.account_id=s.account_id AND f.folder=s.folder AND f.mail_id=s.mail_id);
+                    END;
+                    CREATE TRIGGER fss_doc_folder_update
+                    AFTER UPDATE OF source_folder ON search_documents WHEN NEW.source_folder IS NOT OLD.source_folder BEGIN
+                        INSERT OR IGNORE INTO folder_secondary_sources(account_id,folder,mail_id)
+                        SELECT DISTINCT s.account_id,s.folder,s.mail_id FROM sources s
+                        WHERE s.mail_id=NEW.mail_id AND s.active=1 AND s.folder!=NEW.source_folder
+                          AND NOT EXISTS(SELECT 1 FROM folder_secondary_sources f WHERE f.account_id=s.account_id AND f.folder=s.folder AND f.mail_id=s.mail_id);
+                    END;
+                    INSERT OR REPLACE INTO preferences(key,data) VALUES('fss-triggers-v2','1');",
+                )
+                .map_err(err)?;
+            }
             let has_meta_idx: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='search_listing_meta')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let has_unread_idx: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='search_unread_active')",
                     [],
                     |r| r.get(0),
                 )
@@ -785,30 +821,56 @@ impl Store {
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-            let fss_ready = self.setting("secondary-sources-ready-v1")?.as_deref() == Some("1");
-            (has_meta_idx, fss_ready, is_large)
+            let fss_ready = db
+                .query_row(
+                    "SELECT data FROM preferences WHERE key='secondary-sources-ready-v1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(err)?
+                .as_deref()
+                == Some("1");
+            (has_meta_idx, has_unread_idx, fss_ready, is_large, need_fss_triggers)
         };
+        if ddl_changed {
+            self.close_idle_connections();
+        }
         self.large_library
             .store(is_large, std::sync::atomic::Ordering::Release);
         self.secondary_sources_ready
             .store(fss_ready, std::sync::atomic::Ordering::Release);
-        if !has_meta_idx || !fss_ready {
+        self.unread_index_ready
+            .store(has_unread_idx, std::sync::atomic::Ordering::Release);
+        if !has_meta_idx || !has_unread_idx || !fss_ready {
             if !is_large {
-                Self::populate_secondary_sources_and_indexes(self, !has_meta_idx, !fss_ready)?;
+                Self::populate_secondary_sources_and_indexes(
+                    self,
+                    !has_meta_idx,
+                    !has_unread_idx,
+                    !fss_ready,
+                )?;
             } else {
                 let bg = self.clone();
                 let need_meta = !has_meta_idx;
+                let need_unread = !has_unread_idx;
                 let need_fss = !fss_ready;
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                     let started = std::time::Instant::now();
-                    match Self::populate_secondary_sources_and_indexes(&bg, need_meta, need_fss) {
+                    match Self::populate_secondary_sources_and_indexes(
+                        &bg,
+                        need_meta,
+                        need_unread,
+                        need_fss,
+                    ) {
                         Ok(()) => bg.log_diagnostic(
                             "INFO",
                             "perf",
                             &format!(
-                                "folder_switch_indexes ready meta={} fss={} {}ms",
+                                "folder_switch_indexes ready meta={} unread={} fss={} {}ms",
                                 need_meta,
+                                need_unread,
                                 need_fss,
                                 started.elapsed().as_millis()
                             ),
@@ -827,6 +889,7 @@ impl Store {
     fn populate_secondary_sources_and_indexes(
         store: &Store,
         create_meta_idx: bool,
+        create_unread_idx: bool,
         fill_fss: bool,
     ) -> Result<()> {
         if create_meta_idx {
@@ -835,6 +898,19 @@ impl Store {
                 "CREATE INDEX IF NOT EXISTS search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);",
             )
             .map_err(err)?;
+        }
+        if create_unread_idx {
+            let db = store.db()?;
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;",
+            )
+            .map_err(err)?;
+            store
+                .unread_index_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if create_meta_idx || create_unread_idx {
+            store.close_idle_connections();
         }
         if fill_fss {
             let mut db = store.db()?;
@@ -861,6 +937,35 @@ impl Store {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
+    }
+    /// Lightweight (<1ms) startup crash/restart recovery for small queue/session tables
+    /// when `SCHEMA_VERSION` is already current and full DDL initialization is skipped.
+    fn recover_after_restart(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "UPDATE outbox SET status='uncertain',error='应用在发送完成前退出，请先检查服务端已发送邮件' WHERE status='sending';
+            UPDATE server_operations SET status='queued',next_attempt=0 WHERE status='running';
+            UPDATE archive_jobs SET status='queued',revision=revision+1,error='应用退出后继续补存' WHERE status='running';
+            UPDATE directory_operations SET status='queued' WHERE status='preparing';
+            UPDATE directory_operations SET status='uncertain',error='文件夹操作已提交但确认未保存；请核对原目录和目标目录，不会自动重发' WHERE status='submitted';
+            UPDATE directory_operations SET status='confirmed' WHERE status='verifying';
+            UPDATE directory_operations SET status='cleanup_pending' WHERE status='cleanup_running';
+            UPDATE directory_operations SET status='cleanup_uncertain',error='原目录移除已提交但结果未确认；先只读核对，不会自动再次移除' WHERE status='cleanup_submitted';
+            UPDATE eml_import_jobs SET status='interrupted',revision=revision+1,error='interrupted' WHERE status IN ('prepared','queued','running');
+            UPDATE eml_import_items SET path='',fingerprint='' WHERE (path!='' OR fingerprint!='') AND job_id IN (SELECT id FROM eml_import_jobs WHERE status!='running');
+            UPDATE rule_runs SET status='queued',revision=revision+1,error='应用退出后继续规则处理' WHERE status='running';
+            UPDATE sent_uploads SET status='queued',target='',validity=0 WHERE status='preparing';
+            UPDATE sent_uploads SET status='uncertain',error='上传已提交但确认未保存；只能核对，不会自动重复上传' WHERE status='submitted';
+            UPDATE sent_uploads SET status=CASE WHEN uid IS NOT NULL THEN 'confirmed' WHEN origin='smtpReported' AND verification_attempts<5 THEN 'checking' ELSE 'uncertain' END WHERE status='verifying';
+            UPDATE sent_uploads SET status='uncertain' WHERE status='checking' AND (origin!='smtpReported' OR verification_attempts>=5);
+            UPDATE sent_uploads SET status='checking',origin='smtpReported',verification_attempts=0,next_attempt=0,error='服务器报告 SMTP 已保存，等待只读核对；不会再次上传'
+            WHERE status='blocked' AND target!='' AND validity>0 AND uid IS NULL
+            AND error='服务器明确拒绝上传，原件尚未传输：Mail has saved by smtp!'
+            AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=sent_uploads.account_id AND json_extract(a.data,'$.provider')='qq');
+            DELETE FROM compose_sessions;
+            UPDATE work_items SET data=json_remove(data,'$.estimatedMinutes','$.actualMinutes')
+            WHERE json_valid(data) AND (json_type(data,'$.estimatedMinutes') IS NOT NULL OR json_type(data,'$.actualMinutes') IS NOT NULL);",
+        )
+        .map_err(err)
     }
     /// Older builds filled `preview` with MIME structure ("This is a
     /// multi-part message…", boundary lines) because the snippet was cut from
@@ -940,9 +1045,6 @@ impl Store {
     }
     pub(crate) fn set_no_auto_checkpoint(on: bool) {
         NO_AUTO_CHECKPOINT.store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-    fn no_auto_checkpoint() -> bool {
-        NO_AUTO_CHECKPOINT.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// 收完做一次整体写回并截断 WAL：这是唯一一次大的随机写，发生在
     /// 用户已经不用等的时候。
@@ -1529,6 +1631,7 @@ impl Store {
     }
 
     /// 所有文件夹的服务器总数之和（每个文件夹单独存，见 server-total:*）。
+    #[allow(dead_code)]
     pub fn server_mail_total_all(&self) -> Result<u32> {
         let db = self.db()?;
         let mut st = db
@@ -1542,6 +1645,7 @@ impl Store {
         Ok(total.min(u32::MAX as u64) as u32)
     }
 
+    #[allow(dead_code)]
     pub fn count_local_mail(&self) -> Result<u32> {
         // 33 万行的 count(*) 每次几百毫秒，而前端每 5 秒轮询一次进度。
         // 60 秒缓存一次就够：进度条不需要秒级精确，界面响应更要紧。
@@ -2458,9 +2562,6 @@ impl Store {
                 bytes,
                 index_bytes: 0,
             };
-            // 谓词要跟着实际查询里的别名走：下面几条 SQL 用的是 d
-            // （search_documents）和 listing 两种，统一用 d 的列名。
-            let non_unread = crate::search::non_unread_mail_predicate("listing");
             // 未读数只算用户真能读到的邮件：在线-only 邮件所在文件夹被判不可信
             // 后，它不在 readable_listing 里，也不该继续挂在侧栏未读上。
             // folder_health 为空（绝大多数库）时谓词恒真，直接用 search_documents
@@ -2475,7 +2576,26 @@ impl Store {
                 std::collections::HashSet<String>,
             > = std::collections::HashMap::new();
             let folders = crate::local_folders::merged_names(db)?;
-            if quarantined {
+            let mut frows = db
+                .prepare(
+                    "SELECT account_id,name,COALESCE(json_extract(data,'$.delimiter'),''),COALESCE(json_extract(data,'$.roles'),'[]')
+                     FROM remote_folders",
+                )
+                .map_err(err)?;
+            let folder_rows = frows
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            let account_starred_unread = if quarantined {
+                let non_unread = crate::search::non_unread_mail_predicate("listing");
                 stats.unread = db
                     .query_row(
                         &format!(
@@ -2521,57 +2641,172 @@ impl Store {
                     }
                     unread.entry((account, folder)).or_default().insert(mail);
                 }
-            } else {
-                // 无隔离文件夹时，用一次 LEFT JOIN 同时得出全局未读总数（含纯本地无来源未读）
-                // 与各服务器文件夹未读集合，避免扫两遍 message_listing。
-                let mut rows = db
+                let mut starred = db
                     .prepare(&format!(
-                        "SELECT d.mail_id,s.account_id,s.folder FROM search_documents d INDEXED BY search_summary
-                        CROSS JOIN message_listing listing ON listing.id=d.mail_id
-                        LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
-                        WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                        "SELECT d.account_id,COUNT(*) FROM search_documents d INDEXED BY search_summary
+                    CROSS JOIN readable_listing listing ON listing.id=d.mail_id
+                    WHERE d.is_read=0 AND d.starred=1 AND d.trashed=0 AND NOT ({non_unread}) GROUP BY d.account_id",
                     ))
                     .map_err(err)?;
+                let starred_vec = starred
+                    .query_map([], |r| {
+                        Ok(AccountUnread {
+                            account_id: r.get(0)?,
+                            unread: r.get(1)?,
+                        })
+                    })
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                starred_vec
+            } else {
+                // 无隔离文件夹时：用部分覆盖索引 search_unread_active（或退化到 search_summary）
+                // 一次扫描所有未读行，在 Rust 里完成与 non_unread_mail_predicate 完全等价的
+                // sent/drafts 过滤，同时产出 stats.unread、各夹未读与星标未读（从 200ms+ 降到 <2ms）。
+                let mut sent_folders: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut draft_folders: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut has_sent_folder: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut has_drafts_folder: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for (acc, name, _, roles_json) in &folder_rows {
+                    if name == "Sent" {
+                        has_sent_folder.insert(acc.clone());
+                    } else if name == "Drafts" {
+                        has_drafts_folder.insert(acc.clone());
+                    }
+                    if let Ok(roles) = serde_json::from_str::<Vec<String>>(roles_json) {
+                        if roles.iter().any(|r| r == "sent") {
+                            sent_folders.insert((acc.clone(), name.clone()));
+                        }
+                        if roles.iter().any(|r| r == "drafts") {
+                            draft_folders.insert((acc.clone(), name.clone()));
+                        }
+                    }
+                }
+                let sent_outbox: std::collections::HashSet<String> = db
+                    .prepare("SELECT id FROM outbox WHERE status='sent'")
+                    .map_err(err)?
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(err)?;
+                let sql = if self
+                    .unread_index_ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    "SELECT d.mail_id,d.account_id,d.starred,d.source_folder,s.account_id,s.folder,s.remote_id
+                     FROM search_documents d
+                     LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+                     WHERE d.is_read=0 AND d.trashed=0"
+                } else {
+                    "SELECT d.mail_id,d.account_id,d.starred,d.source_folder,s.account_id,s.folder,s.remote_id
+                     FROM search_documents d INDEXED BY search_summary
+                     LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+                     WHERE d.is_read=0 AND d.trashed=0"
+                };
+                struct UnreadRow {
+                    account_id: String,
+                    starred: bool,
+                    doc_source_folder: String,
+                    sources: Vec<(String, String, String)>,
+                }
+                let mut by_mail: std::collections::HashMap<String, UnreadRow> =
+                    std::collections::HashMap::new();
+                let mut rows = db.prepare(sql).map_err(err)?;
                 let scanned = rows
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     })
                     .map_err(err)?;
-                let mut seen_unread: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
                 for row in scanned {
-                    let (mail, account, folder) = row.map_err(err)?;
-                    seen_unread.insert(mail.clone());
-                    if let (Some(account), Some(folder)) = (account, folder) {
-                        unread.entry((account, folder)).or_default().insert(mail);
+                    let (mail_id, acc, starred, doc_sf, s_acc, s_folder, s_remote) =
+                        row.map_err(err)?;
+                    let entry = by_mail.entry(mail_id).or_insert_with(|| UnreadRow {
+                        account_id: acc,
+                        starred,
+                        doc_source_folder: doc_sf,
+                        sources: Vec::new(),
+                    });
+                    if let (Some(sa), Some(sf), Some(sr)) = (s_acc, s_folder, s_remote) {
+                        entry.sources.push((sa, sf, sr));
                     }
                 }
-                stats.unread = seen_unread.len() as u64;
-            }
-            let mut frows = db
-                .prepare(
-                    "SELECT account_id,name,COALESCE(json_extract(data,'$.delimiter'),'')
-                     FROM remote_folders",
-                )
-                .map_err(err)?;
-            let folder_list = frows
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(err)?;
-            let remote_folder_unread = folder_list
+                let mut starred_by_account: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                let mut unread_count: u64 = 0;
+                for (mail_id, info) in by_mail {
+                    let role_excluded = info.sources.iter().any(|(sa, sf, _)| {
+                        sent_folders.contains(&(sa.clone(), sf.clone()))
+                            || draft_folders.contains(&(sa.clone(), sf.clone()))
+                    });
+                    if role_excluded {
+                        continue;
+                    }
+                    let listing_sf = if info.sources.is_empty() || info.sources.len() > 1 {
+                        db.query_row(
+                            "SELECT COALESCE(json_extract(data,'$.sourceFolder'),'') FROM message_listing WHERE id=?1",
+                            [&mail_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        info.doc_source_folder
+                    };
+                    let draft_fallback =
+                        listing_sf == "Drafts" && !has_drafts_folder.contains(&info.account_id);
+                    let sent_fallback = if listing_sf == "Sent" {
+                        if !has_sent_folder.contains(&info.account_id) {
+                            true
+                        } else if !sent_outbox.is_empty() {
+                            info.sources
+                                .iter()
+                                .any(|(_, sf, sr)| sf == "Sent" && sent_outbox.contains(sr))
+                                || db
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM sources s JOIN outbox o ON o.id=s.remote_id WHERE s.mail_id=?1 AND s.folder='Sent' AND o.status='sent')",
+                                        [&mail_id],
+                                        |r| r.get::<_, bool>(0),
+                                    )
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if draft_fallback || sent_fallback {
+                        continue;
+                    }
+                    unread_count += 1;
+                    if info.starred {
+                        *starred_by_account.entry(info.account_id).or_default() += 1;
+                    }
+                    for (sa, sf, _) in info.sources {
+                        unread.entry((sa, sf)).or_default().insert(mail_id.clone());
+                    }
+                }
+                stats.unread = unread_count;
+                let mut starred_vec: Vec<AccountUnread> = starred_by_account
+                    .into_iter()
+                    .map(|(account_id, unread)| AccountUnread { account_id, unread })
+                    .collect();
+                starred_vec.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+                starred_vec
+            };
+            let remote_folder_unread = folder_rows
                 .iter()
-                .map(|(account, name, delimiter)| {
+                .map(|(account, name, delimiter, _)| {
                     let prefix = if delimiter.is_empty() {
                         String::new()
                     } else {
@@ -2601,26 +2836,6 @@ impl Store {
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut starred = db
-                    .prepare(&format!(
-                        // 同上：从 search_summary 的未读条目出发，readable_listing
-                        // 的隔离判定只对这几百行展开。不加的话 SQLite 扫全表并对
-                        // 26 万行逐行跑视图里的两个子查询，实测 5.3 秒。
-                        "SELECT d.account_id,COUNT(*) FROM search_documents d INDEXED BY search_summary
-                    CROSS JOIN readable_listing listing ON listing.id=d.mail_id
-                    WHERE d.is_read=0 AND d.starred=1 AND d.trashed=0 AND NOT ({non_unread}) GROUP BY d.account_id",
-                    ))
-                    .map_err(err)?;
-            let account_starred_unread = starred
-                .query_map([], |r| {
-                    Ok(AccountUnread {
-                        account_id: r.get(0)?,
-                        unread: r.get(1)?,
-                    })
-                })
-                .map_err(err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(err)?;
             *self.counters_cache.lock().map_err(err)? = Some((
                 revision,
                 CachedCounts {

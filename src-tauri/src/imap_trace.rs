@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! IMAP 协议边界脱敏诊断开关（默认关闭）。
 //!
 //! 状态只记录 IMAP 库已确认的结果；未确认时记 unknown，不从原始响应造解析器。
@@ -10,7 +11,6 @@
 //! 不解析日志字符串。
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use imap::extensions::idle::SetReadTimeout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;

@@ -330,7 +330,7 @@ fn with_server<T>(
     socket
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut client = imap::Client::new(socket);
+    let client = imap::Client::new(socket);
     let mut session = client
         .login("fixture", "fixture-only")
         .map_err(|(error, _)| error)

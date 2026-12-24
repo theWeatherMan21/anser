@@ -44,6 +44,7 @@ fn valid_target(url: &Url) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn target(request: &http::Request<Vec<u8>>, allowed: bool) -> Result<Url> {
     target_for(request, allowed, "anser-image")
 }
