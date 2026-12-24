@@ -3,6 +3,26 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 14（移植上游雁信 `v0.1.57`–`v0.1.62` 全部 7 项精选功能）
+
+- **`634f73c` · Wave 1：运行性能与防白屏（`v0.1.58` + `v0.1.59`）**
+  - macOS 启动防白屏：`startup_window.rs` + `main_window_ready`，主界面挂载完成后再显示原生窗口。
+  - 后台队列事件唤醒（`WakeSignal` / `WakeHub` + `close_idle_connections`）：将 `archive_jobs`、`directory_operations`、`eml_imports`、`operations`、`rule_runs`、`sent_uploads` 与定时发送从 0.5–2s 轮询改为 30s 事件唤醒等待；新增 `folder_sync_failure_keys` 早退与 `search_listing_meta` 覆盖索引（未升 `SCHEMA_VERSION`）。
+- **`803fa42` · Wave 2：邮件活动欢迎页与本机 MCP 服务（`v0.1.57` + `v0.1.58/62`）**
+  - 空阅读区新增年度收发热力图与最常往来联系人统计面板（`mail_activity.rs`、`mail-activity.tsx`、`reader-welcome.tsx`），支持按日期筛选且与草稿排除口径一致。
+  - 新增零外部依赖本机 stdio MCP 服务（`--mcp` / `--mcp-write` / `--mcp-account`），移除 WASM 插件依赖，适配 `Weather Observatory` 路径配置与欢迎页接入弹窗（含 `send_draft`）。
+- **`261aede` · Wave 3：可选邮件标签页与窄窗口自适应（`v0.1.60` + `v0.1.61`）**
+  - 新增默认关闭的可选多邮件标签页（`mail_tabs_enabled`、`mail-reader-tabs.tsx`、`mail-tab-settings.tsx`），支持右键批量关闭标签。
+  - 最小窗口下调至 `680×650`，支持三栏→两栏→单栏自适应切换（`reader-subject.tsx`、`resizable-layout.tsx`、`use-mobile.ts`、`settings-layout.tsx`）。
+- **`d057686` · Wave 4：RFC 2369/8058 一键退订与第 26 项 MCP 工具（`v0.1.62`）**
+  - 新增 `unsubscribe.rs`、`mail-unsubscribe.tsx`、`network::unsubscribe_with` 与 `get_unsubscribe_info`/`unsubscribe_mail` 命令：仅在 `List-Unsubscribe=One-Click` 时发起无凭据、不跟随重定向的 HTTPS POST；确认弹窗仅显示目标主机，日志不落完整 URL。
+  - MCP 服务新增 `unsubscribe_mail`（累计 18 基础工具 / 26 总工具，写入门控 + destructive 标注 + 账号作用域校验），同时修复非字符串 `mcp_executable_path` 边界防护。
+- **不变量核验**：`productName="Weather Observatory"`、`identifier="dev.maildesk.desktop"`、`SCHEMA_VERSION = 20261207`、`minWidth=680`/`minHeight=650`、`"visible": false`、零 `tauri-plugin-updater` / `updater:allow-` 残留。
+- **验证通过**：
+  - `check-ui.mjs`、`check-i18n.mjs`（2,388 对双语 key）、`tsc -b`。
+  - Rust **72/72**（`unsubscribe` 19、`mcp::tests` 15、`mail_activity` 3、`paging::tests` 31/7 ignored、`startup_window::tests` 2、`tests::preferences` 1、`mcp_stdio` 1）。
+  - Vitest **99/99 文件（723/723）**（非 App 98 文件 620/620；修复 `mcp_executable_path` 守卫后复跑 `mail-unsubscribe`/`translation-activity`/`preview-backfill` 3 文件 11/11；`App.test.tsx` 103/103）。
+
 ## 2026-12-24 · Batch 13.2（移除上游雁信更新组件 & 上游版本评估）
 
 - **彻底移除上游雁信自动更新组件与插件**：
