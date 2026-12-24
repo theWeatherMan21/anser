@@ -3,6 +3,23 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 17（根治设置/规则保存长时间卡顿、1.9 GB WAL 膨胀、全局列表 `3.8s` 回退与规则报错定位）
+
+- **实库与 `logs/anser.log` 根因定位**：
+  1. **35.7 万行全表对话图反复重建（写锁持锁 20–30 秒 + 单次写入 600 MB WAL）**：`ingest_prepared_into` 已通过 `link_message_live_in` 实时增量维护好 `conversation_members`/`conversation_counts`/`conversation_folder_index`（实库 `missing=0, extra=0`），但未推进 `graph_projection.revision`，导致每次同步收尾与启动 90 秒后触发 `materialize_graph()` 全表 `DELETE + INSERT`；且 `lib.rs` 先做 `checkpoint_wal()` 再跑 `materialize_graph()`，让 600 MB 脏页滞留在 WAL 里。
+  2. **WAL 膨胀至 `1.9 GB` 且阻塞写入**：所有连接关闭了 `wal_autocheckpoint=0`，加上 `checkpoint_wal()` 无超时跑 `TRUNCATE` 以及托盘线程每 5 秒跑一遍无索引的 `readable_listing JOIN search_documents`（持续 3–5 秒锁住 WAL 读水位），导致 WAL 滚雪球到 `1.9 GB`，任何设置/规则保存（`BEGIN IMMEDIATE`）被迫排队数十秒。
+  3. **`path=global`（全部邮件）退回 `3.8s` 慢路径**：实库 `outbox` 中有 9 条 `status='sent'` 记录，导致 `try_simple_global_conv_flags` 每次直接放弃快路径。
+  4. **修改字号等常规设置每次同步跑 `read_cache::prune`**：未改动缓存上限/天数时也在保存路径上扫缓存表。
+- **修复落地（未升 `SCHEMA_VERSION`）**：
+  - `src-tauri/src/conversation.rs`、`src-tauri/src/store.rs`、`src-tauri/src/paging.rs`：新增 `remove_message_live_in` 与 `sync_graph_projection_if_was_current`；大库入库与移入回收站时同步推进 `graph_projection`；`materialize_graph()` 增加零写锁早退及大库 `<=2000` 差异行毫秒级增量追赶，彻底消除 25 秒全表重建。
+  - `src-tauri/src/store.rs` & `src-tauri/src/lib.rs`：恢复 `wal_autocheckpoint = 4000`（~16 MB 非阻塞 PASSIVE 自动写回）；调整同步收尾顺序为「先增量对话图，再非阻塞 WAL checkpoint」；`checkpoint_wal()` 改用 `PASSIVE` + 仅 WAL `>=64MB` 时以 `250ms` 短超时尝试 `TRUNCATE`（绝不阻塞用户写入）；启动检测到遗留超大 WAL 时后台自动清理。
+  - `src-tauri/src/productivity.rs` & `src-tauri/src/store.rs`：托盘每 5 秒未读统计改为优先命中 `counters_cache`（0.001ms），未命中时走 `search_unread_active`/`search_summary` 快路径（`<1ms`）；`update_preferences` 仅在缓存保留天数/上限变化时才执行 `read_cache::prune`。
+  - `src-tauri/src/paging.rs`：`try_simple_global_conv_flags` 通过 `outbox JOIN sources JOIN message_listing` 精准排除少量已发 `outbox` 邮件（`<=500` 封），全部邮件恢复走 `search_listing_meta` 覆盖索引快路径。
+  - `src-tauri/src/store.rs`、`src/components/rules-panel.tsx`、`src/locales/{zh-CN,en}.json`：规则校验错误带上具体规则名（`规则「name」：...`），编辑器禁止保存同目录服务器规则，列表卡片对异常规则标红提示「目标目录冲突」。
+- **验证通过**：
+  - Rust：`cargo check --all-targets` **0 警告**；`paging::tests` **34/34**（7 ignored，含 `outbox` 已发快路径/增量移除/规则名报错新用例）、`store::progress_count_tests` **21/21**、`conversation::tests` **3/3**、`tests::preferences` **1/1**、`read_cache::tests` **3/3**、`rules::` **10/10**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,389 对双语 key）、`tsc -b`、`rules-panel`/`compose-defaults-settings`/`reading-cache-settings`/`storage-tools` 共 4 文件 **26/26** 通过。
+
 ## 2026-12-24 · Batch 16（切夹元数据 `<2ms` 化、13 项历史 Rust 失败清零、预览日志去重与零警告）
 
 - **`snapshot_metadata` 与文件夹分页再提速（未升 `SCHEMA_VERSION`）**：

@@ -242,7 +242,10 @@ function canSaveRule(
   return (
     !steps.length ||
     (steps.every(
-      ({ sourceFolder, destination }) => sourceFolder && destination,
+      ({ sourceFolder, destination }) =>
+        sourceFolder &&
+        destination &&
+        sourceFolder.toLowerCase() !== destination.toLowerCase(),
     ) &&
       accounts.some(
         (a) =>
@@ -542,6 +545,14 @@ export function RulesPanel({
             ? data.accounts.find((account) => account.id === r.accountId)?.name
             : "";
           const steps = ruleActions(r);
+          const hasInvalidRemoteFolders = steps.some(
+            (step) =>
+              remoteAction(step) &&
+              (!step.sourceFolder ||
+                !step.destination ||
+                step.sourceFolder.toLowerCase() ===
+                  step.destination.toLowerCase()),
+          );
           return (
             <article
               className={`rule-card ${r.enabled ? "" : "disabled-rule"}`}
@@ -561,6 +572,11 @@ export function RulesPanel({
                   {r.stop && (
                     <Badge variant="secondary" className="rule-badge">
                       {t("rules.editor.stopMatch")}
+                    </Badge>
+                  )}
+                  {hasInvalidRemoteFolders && (
+                    <Badge variant="destructive" className="rule-badge">
+                      {t("rules.editor.invalidServerFolders")}
                     </Badge>
                   )}
                 </div>

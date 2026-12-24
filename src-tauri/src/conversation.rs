@@ -342,11 +342,26 @@ impl Store {
         if action != "pin" {
             crate::operations::enqueue(db, &mail, action, value == "true")?;
         }
+        let prev_revs = if action == "trash" {
+            let conv: i64 = db
+                .query_row("SELECT version FROM conversation_revision WHERE id=1", [], |r| r.get(0))
+                .unwrap_or(-1);
+            let proj: i64 = db
+                .query_row("SELECT revision FROM graph_projection WHERE id=1", [], |r| r.get(0))
+                .unwrap_or(-2);
+            Some((conv, proj))
+        } else {
+            None
+        };
         db.execute(
             "UPDATE messages SET data=?2 WHERE id=?1",
             rusqlite::params![mail.id, serde_json::to_string(&mail).map_err(err)?],
         )
         .map_err(err)?;
+        if let Some((prev_conv, prev_proj)) = prev_revs {
+            let _ = link_message_live_in(db, &mail);
+            let _ = sync_graph_projection_if_was_current(db, prev_conv, prev_proj);
+        }
         Ok(())
     }
 
@@ -821,6 +836,82 @@ pub(crate) fn link_message_live_in(
     .execute([&target_root])
     .map_err(err)?;
     Ok(Some(target_root))
+}
+
+/// 当增量维护前对话图已与 `conversation_revision` 同步，则在增量更新完成后把
+/// `graph_projection.revision` 同步推进到最新修订号，避免大库每次入库后触发全表重建。
+pub(crate) fn sync_graph_projection_if_was_current(
+    tx: &rusqlite::Connection,
+    prev_conv_rev: i64,
+    prev_proj_rev: i64,
+) -> Result<()> {
+    if prev_conv_rev < 0 || prev_conv_rev != prev_proj_rev {
+        return Ok(());
+    }
+    let current_rev: i64 = tx
+        .prepare_cached("SELECT version FROM conversation_revision WHERE id=1")
+        .map_err(err)?
+        .query_row([], |r| r.get(0))
+        .map_err(err)?;
+    if current_rev != prev_proj_rev {
+        tx.prepare_cached("UPDATE graph_projection SET revision=?1 WHERE id=1")
+            .map_err(err)?
+            .execute([current_rev])
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+/// 增量移除已被删除的邮件在 `conversation_members` 中的记录，并仅重算其所在会话的汇总行。
+pub(crate) fn remove_message_live_in(tx: &rusqlite::Connection, mail_id: &str) -> Result<()> {
+    let old_root: Option<String> = tx
+        .prepare_cached("SELECT root FROM conversation_members WHERE mail_id=?1")
+        .map_err(err)?
+        .query_row([mail_id], |r| r.get(0))
+        .optional()
+        .map_err(err)?;
+    let Some(root) = old_root else {
+        return Ok(());
+    };
+    tx.prepare_cached("DELETE FROM conversation_members WHERE mail_id=?1")
+        .map_err(err)?
+        .execute([mail_id])
+        .map_err(err)?;
+    tx.prepare_cached("DELETE FROM conversation_counts WHERE root=?1")
+        .map_err(err)?
+        .execute([&root])
+        .map_err(err)?;
+    tx.prepare_cached(
+        "INSERT INTO conversation_counts(root,trashed,count,last_instant,source_folder)
+         SELECT cm.root,cm.trashed,COUNT(*),MAX(d.instant),
+           COALESCE((SELECT d2.source_folder FROM conversation_members cm2
+                     JOIN search_documents d2 ON d2.mail_id=cm2.mail_id
+                     WHERE cm2.root=cm.root AND cm2.trashed=cm.trashed
+                     ORDER BY d2.instant DESC LIMIT 1),'')
+         FROM conversation_members cm
+         JOIN search_documents d ON d.mail_id=cm.mail_id
+         WHERE cm.root=?1
+         GROUP BY cm.root,cm.trashed",
+    )
+    .map_err(err)?
+    .execute([&root])
+    .map_err(err)?;
+    tx.prepare_cached("DELETE FROM conversation_folder_index WHERE root=?1")
+        .map_err(err)?
+        .execute([&root])
+        .map_err(err)?;
+    tx.prepare_cached(
+        "INSERT INTO conversation_folder_index(root,account_id,source_folder,last_instant)
+         SELECT DISTINCT cm.root,d.account_id,d.source_folder,
+           MAX(d.instant) OVER (PARTITION BY cm.root,d.account_id,d.source_folder)
+         FROM conversation_members cm
+         JOIN search_documents d ON d.mail_id=cm.mail_id
+         WHERE cm.root=?1",
+    )
+    .map_err(err)?
+    .execute([&root])
+    .map_err(err)?;
+    Ok(())
 }
 
 #[cfg(test)]

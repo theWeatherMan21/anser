@@ -56,15 +56,7 @@ impl Store {
     }
     #[cfg(test)]
     pub fn unread_total(&self) -> Result<u64> {
-        Self::unread_total_in(&*self.db()?)
-    }
-    fn unread_total_in(db: &rusqlite::Connection) -> Result<u64> {
-        let non_unread = crate::search::non_unread_mail_predicate("listing");
-        db.query_row(
-            &format!("SELECT COUNT(*) FROM readable_listing listing JOIN search_documents d ON d.mail_id=listing.id WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"),
-            [],
-            |row| row.get(0),
-        ).map_err(err)
+        self.unread_total_fast_in(&*self.db()?)
     }
     pub(crate) fn unread_total_if_changed(
         &self,
@@ -80,7 +72,10 @@ impl Store {
         if previous == Some(revision) {
             return Ok(None);
         }
-        Ok(Some((revision, Self::unread_total_in(&tx)?)))
+        if let Some(cached) = self.cached_unread_for_revision(revision) {
+            return Ok(Some((revision, cached)));
+        }
+        Ok(Some((revision, self.unread_total_fast_in(&tx)?)))
     }
     pub fn preferences(&self) -> Result<Preferences> {
         Self::preferences_in(&*self.db()?)
@@ -103,9 +98,24 @@ impl Store {
         &self,
         update: impl FnOnce(&mut Preferences) -> T,
     ) -> Result<T> {
-        let result = self.write_preferences(update)?;
-        if let Err(error) = crate::read_cache::prune(self) {
-            let _ = self.log(&format!("阅读缓存设置已保存，但清理未完成：{error}"));
+        let (result, cache_changed) = self.write_preferences(|preferences| {
+            let before = (
+                preferences.reading_cache_days,
+                preferences.reading_cache_limit_mb,
+            );
+            let out = update(preferences);
+            let after = (
+                preferences.reading_cache_days,
+                preferences.reading_cache_limit_mb,
+            );
+            (out, before != after)
+        })?;
+        // 只有实际修改阅读缓存上限/保留天数时才清理缓存，修改默认字号/预览行数等
+        // 常规设置做到毫秒级落盘。
+        if cache_changed {
+            if let Err(error) = crate::read_cache::prune(self) {
+                let _ = self.log(&format!("阅读缓存设置已保存，但清理未完成：{error}"));
+            }
         }
         Ok(result)
     }

@@ -1742,6 +1742,7 @@
   "rules.editor.quotedCondition": "{value0}「{value1}」",
   "rules.editor.read": "已读",
   "rules.editor.readStatus": "已读状态",
+  "rules.editor.invalidServerFolders": "目标目录冲突",
   "rules.editor.removeAction": "移除动作",
   "rules.editor.removeCondition": "移除条件",
   "rules.editor.ruleAccounts": "规则适用账号",

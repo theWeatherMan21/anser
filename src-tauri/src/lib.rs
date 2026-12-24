@@ -1857,21 +1857,18 @@ fn sync_all_with_options(
         outcome
     };
     let _ = app.emit("sync-progress", serde_json::json!({ "accountEmail": "" }));
-    // 只有本轮真正有新入库时才做全量 TRUNCATE checkpoint；零新增轮次仅在 WAL > 16MB 时轻摊。
+    // 先做增量对话图追赶（大库 <5ms），再做非阻塞 WAL checkpoint，避免把重建写入滞留在 WAL 里。
+    if let Ok(db) = store.db() {
+        if let Err(e) = crate::paging::materialize_graph(&db) {
+            let _ = store.log(&format!("收完重建对话图失败：{e}"));
+        }
+    }
     if outcome.added > 0 {
         if let Err(e) = store.checkpoint_wal() {
             let _ = store.log(&format!("收完写回 WAL 失败：{e}"));
         }
     } else {
         store.maybe_checkpoint_wal(16);
-    }
-    // 收完主动把对话图建一次：同步期间为了让列表/搜索不被 27 万行的
-    // UPDATE 拖住，一直跳过了重建。等用户下一次点列表才建的话，他第一个
-    // 动作就要等二十多秒。在这里补，用户看不到。
-    if let Ok(db) = store.db() {
-        if let Err(e) = crate::paging::materialize_graph(&db) {
-            let _ = store.log(&format!("收完重建对话图失败：{e}"));
-        }
     }
     let _ = app.emit("mail-updated", ());
     outcome

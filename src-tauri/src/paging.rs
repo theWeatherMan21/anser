@@ -187,16 +187,120 @@ fn projection_revision(db: &Connection) -> Result<i64> {
     .map_err(err)
 }
 pub(crate) fn materialize_graph(db: &Connection) -> Result<()> {
+    // 1) 无写锁快速早退：修订号已一致且索引非空时直接返回，绝不抢 BEGIN IMMEDIATE 写锁。
+    let pre_rev = graph_revision(db)?;
+    let pre_proj = projection_revision(db)?;
+    let pre_index_empty: bool = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM conversation_folder_index LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    if pre_rev == pre_proj && !pre_index_empty {
+        return Ok(());
+    }
+    // 2) 大库（>20,000 封）增量追赶：先在只读快照上找出少量差异行，再以毫秒级写事务修补并推进
+    // graph_projection，彻底消除全库 35 万行 DELETE+INSERT 持写锁 25 秒与 600MB WAL 暴涨。
+    let is_large: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members LIMIT 1 OFFSET 20000)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let no_quarantine: bool = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM folder_health LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if is_large && !pre_index_empty && no_quarantine {
+        const MAX_INCREMENTAL_DELTA: usize = 2000;
+        let missing: Vec<String> = db
+            .prepare(
+                "SELECT m.id FROM messages m
+                 LEFT JOIN conversation_members cm ON cm.mail_id=m.id
+                 WHERE cm.mail_id IS NULL LIMIT 2001",
+            )
+            .map_err(err)?
+            .query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?;
+        let extra: Vec<String> = if missing.len() <= MAX_INCREMENTAL_DELTA {
+            db.prepare(
+                "SELECT cm.mail_id FROM conversation_members cm
+                 LEFT JOIN messages m ON m.id=cm.mail_id
+                 WHERE m.id IS NULL LIMIT 2001",
+            )
+            .map_err(err)?
+            .query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?
+        } else {
+            Vec::new()
+        };
+        let mismatched: Vec<String> = if missing.len() + extra.len() <= MAX_INCREMENTAL_DELTA {
+            db.prepare(
+                "SELECT cm.mail_id FROM conversation_members cm
+                 JOIN search_documents d ON d.mail_id=cm.mail_id
+                 WHERE cm.trashed!=d.trashed
+                    OR cm.source_folder!=d.source_folder
+                    OR cm.account_id!=d.account_id
+                 LIMIT 2001",
+            )
+            .map_err(err)?
+            .query_map([], |r| r.get(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?
+        } else {
+            Vec::new()
+        };
+        if missing.len() + extra.len() + mismatched.len() <= MAX_INCREMENTAL_DELTA {
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(err)?;
+            let still_no_quarantine: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM folder_health LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if still_no_quarantine {
+                let revision = graph_revision(&tx)?;
+                if revision != projection_revision(&tx)? {
+                    for id in &extra {
+                        conversation::remove_message_live_in(&tx, id)?;
+                    }
+                    for id in missing.iter().chain(mismatched.iter()) {
+                        if let Ok(mail) = Store::mail_in(&tx, id) {
+                            let _ = conversation::link_message_live_in(&tx, &mail);
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE graph_projection SET revision=?1 WHERE id=1",
+                        [revision],
+                    )
+                    .map_err(err)?;
+                }
+                return tx.commit().map_err(err);
+            }
+        }
+    }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(err)?;
     let revision = graph_revision(&tx)?;
     // 新加的 conversation_folder_index 在老库里是空的；只看修订号会跳过
     // 重建，切文件夹就永远报「没有对话」。这里把「索引表为空」也当作需要
     // 重建的信号。
     let index_empty = tx
-        .query_row("SELECT COUNT(*) FROM conversation_folder_index", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .map(|n| n == 0)
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM conversation_folder_index LIMIT 1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
         .unwrap_or(true);
     if revision != projection_revision(&tx)? || index_empty {
         let (_graph, members) = conversation::projection(&tx)?;
@@ -744,14 +848,23 @@ fn try_simple_global_conv_flags(
         values.insert(1, Value::Null);
         String::new()
     } else {
-        let has_sent_outbox: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE status='sent')",
-                [],
-                |r| r.get(0),
+        // outbox 里 status='sent' 通常只有几条到几十条；直接取出对应的 mail_id
+        // 做 NOT IN 排除，避免因有少量已发送记录就整段退回 3.8 秒慢路径。
+        let outbox_sent_ids: Vec<String> = tx
+            .prepare(
+                "SELECT DISTINCT s.mail_id
+                 FROM outbox o
+                 JOIN sources s ON s.remote_id=o.id AND s.folder='Sent' AND s.active=1
+                 JOIN message_listing ml ON ml.id=s.mail_id
+                 WHERE o.status='sent' AND json_extract(ml.data,'$.sourceFolder')='Sent'
+                 LIMIT 501",
             )
-            .unwrap_or(true);
-        if has_sent_outbox {
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?;
+        if outbox_sent_ids.len() > 500 {
             return Ok(None);
         }
         let mut stmt = tx
@@ -804,6 +917,12 @@ fn try_simple_global_conv_flags(
             extra_params.push(acc.into());
             fallback_clauses.push(format!("(d3.account_id=?{ai} AND d3.source_folder='Sent')"));
         }
+        let mut outbox_placeholders: Vec<String> = Vec::new();
+        for mid in outbox_sent_ids {
+            let pi = base_idx + extra_params.len();
+            extra_params.push(mid.into());
+            outbox_placeholders.push(format!("?{pi}"));
+        }
         values.insert(1, Value::Null);
         let mut parts: Vec<String> = Vec::new();
         if !clauses.is_empty() {
@@ -814,6 +933,12 @@ fn try_simple_global_conv_flags(
         }
         if !fallback_clauses.is_empty() {
             parts.push(format!("NOT ({})", fallback_clauses.join(" OR ")));
+        }
+        if !outbox_placeholders.is_empty() {
+            parts.push(format!(
+                "d3.mail_id NOT IN ({})",
+                outbox_placeholders.join(",")
+            ));
         }
         let clause = if parts.is_empty() {
             String::new()
@@ -4709,5 +4834,109 @@ mod tests {
                 "exclude_sent={exclude_sent}"
             );
         }
+    }
+
+    #[test]
+    fn simple_global_conv_aggregate_handles_sent_outbox_and_remove_live_updates_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        // Account has a remote_folders row named 'Sent' without 'sent' role, plus a sent outbox row.
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO remote_folders(account_id,name,data) VALUES(?1,'Sent',?2)",
+                params![
+                    a.id,
+                    r#"{"accountId":"acc","name":"Sent","displayName":"Sent","delimiter":"/","selectable":true,"roles":[]}"#
+                ],
+            )
+            .unwrap();
+        let inbox_msg = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Outbox T\r\nDate: Thu, 24 Dec 2026 09:00:00 +0800\r\nMessage-ID: <ob-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFirst.\r\n";
+        let sent_msg = b"From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Re: Outbox T\r\nDate: Thu, 24 Dec 2026 10:00:00 +0800\r\nMessage-ID: <ob-2@example.com>\r\nIn-Reply-To: <ob-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSent reply.\r\n";
+        assert!(store.ingest(&a, "INBOX", "1:1", inbox_msg, true).unwrap());
+        assert!(store.ingest(&a, "Sent", "outbox-uuid-1", sent_msg, false).unwrap());
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO outbox(id,status,data,raw) VALUES('outbox-uuid-1','sent','{}',X'')",
+                [],
+            )
+            .unwrap();
+        store.ensure_conversation_graph().unwrap();
+
+        let db = store.db().unwrap();
+        let root: String = db
+            .query_row("SELECT root FROM conversation_counts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        for exclude_sent in [false, true] {
+            let mut req = request(ListMode::Conversations, 10);
+            req.query.view = "all".into();
+            req.query.exclude_sent = exclude_sent;
+            let fast = try_simple_global_conv_flags(&db, &req, None, None, true, &[root.clone()])
+                .unwrap()
+                .expect("fast path must trigger even with sent outbox rows");
+            let mut values = bindings(&req, None, None, false);
+            values.push(Value::from(root.clone()));
+            let legacy: (i64, i64, i64) = db
+                .query_row(
+                    &conv_flags_sql(true, 1),
+                    params_from_iter(values.iter()),
+                    |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let got = fast.get(&root).unwrap();
+            assert_eq!(
+                (got.is_read, got.starred, got.has_attachments),
+                legacy,
+                "outbox exclude_sent={exclude_sent}"
+            );
+        }
+
+        // Incremental remove_message_live_in decrements conversation_counts accurately.
+        let sent_id: String = db
+            .query_row(
+                "SELECT mail_id FROM sources WHERE remote_id='outbox-uuid-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conversation::remove_message_live_in(&db, &sent_id).unwrap();
+        let cnt: i64 = db
+            .query_row(
+                "SELECT count FROM conversation_counts WHERE root=?1 AND trashed=0",
+                [&root],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1);
+
+        // save_rules error includes offending rule name.
+        let bad = Rule {
+            id: "bad-admin".into(),
+            name: "admin".into(),
+            account_id: a.id.clone(),
+            enabled: true,
+            mode: "all".into(),
+            conditions: vec![Condition {
+                field: "sender".into(),
+                operator: "contains".into(),
+                value: "admin@example.com".into(),
+            }],
+            actions: vec![RuleAction {
+                action: "serverMove".into(),
+                destination: "INBOX".into(),
+                source_folder: "INBOX".into(),
+            }],
+            action: "serverMove".into(),
+            destination: "INBOX".into(),
+            source_folder: "INBOX".into(),
+            stop: true,
+        };
+        let err_msg = store.save_rules(&[bad]).unwrap_err();
+        assert!(err_msg.contains("admin"), "err_msg={err_msg}");
     }
 }

@@ -1742,6 +1742,7 @@
   "rules.editor.quotedCondition": "{value0} “{value1}”",
   "rules.editor.read": "Read",
   "rules.editor.readStatus": "Read status",
+  "rules.editor.invalidServerFolders": "Folder conflict",
   "rules.editor.removeAction": "Remove action",
   "rules.editor.removeCondition": "Remove condition",
   "rules.editor.ruleAccounts": "Rule accounts",

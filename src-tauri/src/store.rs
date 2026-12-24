@@ -884,6 +884,31 @@ impl Store {
                 });
             }
         }
+        // 老版本因全库重建导致 WAL 膨胀（如 1.9GB）时，在启动后后台轻摊回收，不阻塞冷启动。
+        let wal_mb = std::fs::metadata(self.root.join("mail.sqlite3-wal"))
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(0);
+        if wal_mb >= 64 {
+            let bg = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let started = std::time::Instant::now();
+                let _ = bg.checkpoint_wal();
+                let after_mb = std::fs::metadata(bg.root.join("mail.sqlite3-wal"))
+                    .map(|m| m.len() / (1024 * 1024))
+                    .unwrap_or(0);
+                bg.log_diagnostic(
+                    "INFO",
+                    "perf",
+                    &format!(
+                        "startup_wal_cleanup {}MB -> {}MB ({}ms)",
+                        wal_mb,
+                        after_mb,
+                        started.elapsed().as_millis()
+                    ),
+                );
+            });
+        }
         Ok(())
     }
     fn populate_secondary_sources_and_indexes(
@@ -1012,9 +1037,9 @@ impl Store {
             .map_err(err)?;
         let writable = self.db_flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
         if writable {
-            // 所有连接一律关掉自动 checkpoint，平时只顺序追加 WAL，由 sync 侧按体积主动
-            // PASSIVE checkpoint，收完再 TRUNCATE。
-            let _ = c.pragma_update(None, "wal_autocheckpoint", 0);
+            // 保持 ~16MB（4000 页）非阻塞 PASSIVE 自动 checkpoint，防止日常使用中 WAL 无限膨胀
+            // 到数 GB 拖慢所有读写；只有大批量同步时会主动配合 PASSIVE 摊销。
+            let _ = c.pragma_update(None, "wal_autocheckpoint", 4000);
             let _ = c.execute_batch("PRAGMA optimize;");
             c.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(err)?;
@@ -1087,11 +1112,20 @@ impl Store {
     }
     pub fn checkpoint_wal(&self) -> Result<()> {
         let db = self.db()?;
-        db.pragma_update(None, "wal_autocheckpoint", 1000)
+        // 先走完全不阻塞任何读写的 PASSIVE checkpoint。
+        db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(err)?;
-        let res = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(err);
-        let _ = db.pragma_update(None, "wal_autocheckpoint", 0);
-        res
+        // 仅当 WAL 仍大于 64MB 时，用短超时（250ms）尝试截断回收磁盘空间，
+        // 绝不拿着 60s busy_timeout 阻塞用户的设置/规则保存。
+        let wal_mb = std::fs::metadata(self.root.join("mail.sqlite3-wal"))
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(0);
+        if wal_mb >= 64 {
+            let _ = db.busy_timeout(std::time::Duration::from_millis(250));
+            let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = db.busy_timeout(std::time::Duration::from_secs(60));
+        }
+        Ok(())
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let db = self.db()?;
@@ -1452,7 +1486,14 @@ impl Store {
     }
     pub fn save_rules(&self, rs: &[Rule]) -> Result<()> {
         for r in rs {
-            rules::validate(r)?;
+            rules::validate(r).map_err(|e| {
+                let label = r.name.trim();
+                if label.is_empty() {
+                    e
+                } else {
+                    format!("规则「{label}」：{e}")
+                }
+            })?;
         }
         let mut db = self.db()?;
         let tx = db
@@ -1889,6 +1930,21 @@ impl Store {
         starred: bool,
         extra: Option<&HeaderExtra>,
     ) -> Result<Ingested> {
+        let prev_revs = if self.large_library.load(std::sync::atomic::Ordering::Acquire) {
+            let conv: i64 = tx
+                .prepare_cached("SELECT version FROM conversation_revision WHERE id=1")
+                .ok()
+                .and_then(|mut st| st.query_row([], |r| r.get(0)).ok())
+                .unwrap_or(-1);
+            let proj: i64 = tx
+                .prepare_cached("SELECT revision FROM graph_projection WHERE id=1")
+                .ok()
+                .and_then(|mut st| st.query_row([], |r| r.get(0)).ok())
+                .unwrap_or(-2);
+            Some((conv, proj))
+        } else {
+            None
+        };
         let mut mail = prepared.mail;
         let warnings = mail.parse_warnings.clone();
         let save = a.save_locally;
@@ -1985,12 +2041,16 @@ impl Store {
         if let Some(extra) = extra {
             apply_header_extra(tx, a, folder, remote, extra)?;
         }
-        // 同步期间跳过全库 37 万行 materialize_graph，但新入库邮件必须立刻按
-        // In-Reply-To / References 索引归入已有会话（而非写死成孤立单封），
-        // 保证用户收到新回信后 1 秒内在列表与阅读区都能看到完整会话记录。
-        // 不更新 graph_projection.revision，同步收尾后仍会做全库兜底核对。
+        // 新入库/升级邮件按 In-Reply-To / References 索引即时归入已有会话；
+        // 在大库上若入库前对话图已同步，则顺手推进 graph_projection.revision，
+        // 避免同步结束后再次触发 35 万行全表删除重建。
         if is_new || upgraded {
             let _ = crate::conversation::link_message_live_in(tx, &mail);
+            if let Some((prev_conv, prev_proj)) = prev_revs {
+                let _ = crate::conversation::sync_graph_projection_if_was_current(
+                    tx, prev_conv, prev_proj,
+                );
+            }
         }
         Ok(Ingested {
             is_new,
@@ -2886,6 +2946,160 @@ impl Store {
             remote_folder_unread,
             account_starred_unread,
         })
+    }
+    pub(crate) fn cached_unread_for_revision(&self, revision: i64) -> Option<u64> {
+        self.counters_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(r, _)| *r == revision).map(|(_, c)| c.stats.unread))
+    }
+    pub(crate) fn unread_total_fast_in(&self, db: &Connection) -> Result<u64> {
+        let quarantined: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM folder_health)", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(false);
+        if quarantined {
+            let non_unread = crate::search::non_unread_mail_predicate("listing");
+            return db
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM search_documents d INDEXED BY search_summary
+                         CROSS JOIN readable_listing listing ON listing.id=d.mail_id
+                         WHERE d.is_read=0 AND d.trashed=0 AND NOT ({non_unread})"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(err);
+        }
+        let mut sent_folders: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut draft_folders: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut accounts_with_sent_row: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut accounts_with_drafts_row: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let mut frows = db
+                .prepare(
+                    "SELECT account_id,name,COALESCE(json_extract(data,'$.roles'),'[]')
+                     FROM remote_folders",
+                )
+                .map_err(err)?;
+            let iter = frows
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in iter {
+                let (acc, name, roles_json) = row.map_err(err)?;
+                if name == "Sent" {
+                    accounts_with_sent_row.insert(acc.clone());
+                }
+                if name == "Drafts" {
+                    accounts_with_drafts_row.insert(acc.clone());
+                }
+                if let Ok(roles) = serde_json::from_str::<Vec<String>>(&roles_json) {
+                    if roles.iter().any(|r| r == "sent") {
+                        sent_folders.insert((acc.clone(), name.clone()));
+                    }
+                    if roles.iter().any(|r| r == "drafts") {
+                        draft_folders.insert((acc.clone(), name.clone()));
+                    }
+                }
+            }
+        }
+        let sent_outbox: std::collections::HashSet<String> = db
+            .prepare("SELECT id FROM outbox WHERE status='sent'")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(err)?;
+        let sql = if self
+            .unread_index_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            "SELECT d.mail_id,d.account_id,d.source_folder,s.account_id,s.folder,s.remote_id
+             FROM search_documents d
+             LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+             WHERE d.is_read=0 AND d.trashed=0"
+        } else {
+            "SELECT d.mail_id,d.account_id,d.source_folder,s.account_id,s.folder,s.remote_id
+             FROM search_documents d INDEXED BY search_summary
+             LEFT JOIN sources s ON s.mail_id=d.mail_id AND s.active=1
+             WHERE d.is_read=0 AND d.trashed=0"
+        };
+        struct Info {
+            account_id: String,
+            doc_sf: String,
+            sources: Vec<(String, String, String)>,
+        }
+        let mut by_mail: std::collections::HashMap<String, Info> =
+            std::collections::HashMap::new();
+        let mut stmt = db.prepare(sql).map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(err)?;
+        for row in rows {
+            let (mail_id, acc, doc_sf, sa, sf, sr) = row.map_err(err)?;
+            let entry = by_mail.entry(mail_id).or_insert_with(|| Info {
+                account_id: acc,
+                doc_sf,
+                sources: Vec::new(),
+            });
+            if let (Some(sa), Some(sf), Some(sr)) = (sa, sf, sr) {
+                entry.sources.push((sa, sf, sr));
+            }
+        }
+        let mut count = 0u64;
+        for (mail_id, info) in by_mail {
+            let role_excluded = info.sources.iter().any(|(sa, sf, _)| {
+                sent_folders.contains(&(sa.clone(), sf.clone()))
+                    || draft_folders.contains(&(sa.clone(), sf.clone()))
+            });
+            if role_excluded {
+                continue;
+            }
+            let listing_sf = if info.sources.is_empty() || info.sources.len() > 1 {
+                db.query_row(
+                    "SELECT COALESCE(json_extract(data,'$.sourceFolder'),'') FROM message_listing WHERE id=?1",
+                    [&mail_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| info.doc_sf.clone())
+            } else {
+                info.doc_sf.clone()
+            };
+            let fallback_draft =
+                listing_sf == "Drafts" && !accounts_with_drafts_row.contains(&info.account_id);
+            let fallback_sent = listing_sf == "Sent"
+                && (!accounts_with_sent_row.contains(&info.account_id)
+                    || info
+                        .sources
+                        .iter()
+                        .any(|(_, sf, sr)| sf == "Sent" && sent_outbox.contains(sr)));
+            if fallback_draft || fallback_sent {
+                continue;
+            }
+            count += 1;
+        }
+        Ok(count)
     }
     fn index_size_bytes(&self) -> u64 {
         [
