@@ -47,12 +47,25 @@ async function startProbeDemo() {
 }
 
 const label = isTauri() ? getCurrentWebviewWindow().label : "main";
+function MainWindowReady() {
+  React.useLayoutEffect(() => {
+    if (
+      isTauri() &&
+      label === "main" &&
+      document.documentElement.dataset.platform === "macos"
+    ) {
+      void invoke("main_window_ready").catch(console.error);
+    }
+  }, []);
+  return null;
+}
 void startProbeDemo().finally(() => {
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <AppErrorBoundary>
         {label?.startsWith("external-mail-") ? <ExternalMailWindow /> : <App />}
       </AppErrorBoundary>
+      <MainWindowReady />
     </React.StrictMode>,
   );
 });

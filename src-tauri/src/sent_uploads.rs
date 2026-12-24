@@ -173,7 +173,9 @@ impl Store {
             return Err("需要启用的 IMAP 账号；POP3 仅保留本地副本".into());
         }
         insert(&tx, &a, id, &raw)?;
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        self.wake.sent_uploads.notify();
+        Ok(())
     }
     pub fn sent_upload(&self, id: &str) -> Result<Option<SentUpload>> {
         Self::sent_upload_in(&*self.db()?, id)
@@ -275,6 +277,7 @@ impl Store {
         if changed != 1 {
             return Err("上传任务已变化，回执未保存".into());
         }
+        self.wake.sent_uploads.notify();
         Ok(())
     }
     pub(crate) fn complete_upload(&self, u: &SentUpload) -> Result<()> {
@@ -330,6 +333,7 @@ impl Store {
                 _ => 120,
             };
             self.db()?.execute("UPDATE sent_uploads SET status='checking',error=?2,next_attempt=?3 WHERE id=?1 AND status='verifying' AND origin='smtpReported' AND verification_attempts=?4",params![id,error,chrono::Utc::now().timestamp()+delay,u.verification_attempts]).map_err(err)?;
+            self.wake.sent_uploads.notify();
             return Ok(());
         }
         self.db()?.execute("UPDATE sent_uploads SET status=CASE WHEN status='preparing' THEN 'blocked' ELSE 'uncertain' END,error=?2 WHERE id=?1 AND status IN ('preparing','submitted','verifying','confirmed')",params![id,error]).map_err(err)?;
@@ -340,6 +344,7 @@ impl Store {
         if changed != 1 {
             return Err("上传任务已变化，服务器报告待核对".into());
         }
+        self.wake.sent_uploads.notify();
         Ok(())
     }
     pub(crate) fn reject_upload_before_literal(&self, id: &str, error: &str) -> Result<()> {
@@ -399,25 +404,35 @@ impl Store {
 }
 pub fn start(store: Store, app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
-        if let Ok(jobs) = store.due_uploads() {
-            for job in jobs {
-                if !store.claim_upload(&job).unwrap_or(false) {
-                    continue;
+        let seen = store.wake.sent_uploads.snapshot();
+        match store.due_uploads() {
+            Ok(jobs) if !jobs.is_empty() => {
+                for job in jobs {
+                    if !store.claim_upload(&job).unwrap_or(false) {
+                        continue;
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::network::upload_sent(&store, &job)
+                    }));
+                    if !matches!(result, Ok(Ok(()))) {
+                        let error = match result {
+                            Ok(Err(e)) => e,
+                            _ => "上传操作中断，请查看发送记录".into(),
+                        };
+                        let _ = store.fail_upload(&job.id, &error);
+                    }
+                    let _ = app.emit("mail-updated", ());
                 }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::network::upload_sent(&store, &job)
-                }));
-                if !matches!(result, Ok(Ok(()))) {
-                    let error = match result {
-                        Ok(Err(e)) => e,
-                        _ => "上传操作中断，请查看发送记录".into(),
-                    };
-                    let _ = store.fail_upload(&job.id, &error);
-                }
-                let _ = app.emit("mail-updated", ());
             }
+            Ok(_) => store
+                .wake
+                .sent_uploads
+                .wait_timeout_since(seen, std::time::Duration::from_secs(30)),
+            Err(_) => store
+                .wake
+                .sent_uploads
+                .wait_timeout_since(seen, std::time::Duration::from_secs(5)),
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
     });
 }
 

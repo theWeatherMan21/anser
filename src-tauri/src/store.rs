@@ -4,8 +4,54 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex, RwLock},
+    time::Duration,
 };
+/// Generation-counted wakeup signal so background workers sleep without
+/// high-frequency polling yet wake immediately on local mutations without
+/// missed notifications.
+#[derive(Default)]
+pub(crate) struct WakeSignal {
+    generation: Mutex<u64>,
+    cv: Condvar,
+}
+impl WakeSignal {
+    pub fn notify(&self) {
+        if let Ok(mut gen) = self.generation.lock() {
+            *gen = gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+    pub fn snapshot(&self) -> u64 {
+        self.generation.lock().map(|g| *g).unwrap_or(0)
+    }
+    pub fn wait_timeout_since(&self, seen: u64, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let Ok(guard) = self.generation.lock() else {
+            std::thread::sleep(timeout);
+            return;
+        };
+        if *guard != seen {
+            return;
+        }
+        let _ = self
+            .cv
+            .wait_timeout_while(guard, timeout, |gen| *gen == seen);
+    }
+}
+#[derive(Default)]
+pub(crate) struct WakeHub {
+    pub operations: WakeSignal,
+    pub directory_operations: WakeSignal,
+    pub sent_uploads: WakeSignal,
+    pub archive_jobs: WakeSignal,
+    pub rule_runs: WakeSignal,
+    pub eml_imports: WakeSignal,
+    pub scheduled: WakeSignal,
+    pub realtime: WakeSignal,
+}
 #[derive(Clone)]
 struct CachedCounts {
     stats: Stats,
@@ -90,6 +136,7 @@ pub struct BatchDetailItem {
 pub struct Store {
     pub root: PathBuf,
     db_pool: Arc<Mutex<Vec<Connection>>>,
+    pub(crate) wake: Arc<WakeHub>,
     detail_cache: Arc<Mutex<Vec<(String, String, bool, CachedDetailPayload)>>>,
     pub(crate) archive_gate: Arc<RwLock<()>>,
     pub(crate) conversation_cache: Arc<Mutex<Option<(i64, Arc<crate::conversation::Index>)>>>,
@@ -387,6 +434,7 @@ impl Store {
         let s = Self {
             root,
             db_pool: Arc::new(Mutex::new(Vec::new())),
+            wake: Arc::new(WakeHub::default()),
             detail_cache: Arc::new(Mutex::new(Vec::new())),
             archive_gate: Arc::new(RwLock::new(())),
             conversation_cache: Arc::new(Mutex::new(None)),
@@ -700,6 +748,11 @@ impl Store {
         c.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         Ok(c)
+    }
+    pub(crate) fn close_idle_connections(&self) {
+        if let Ok(mut pool) = self.db_pool.lock() {
+            pool.clear();
+        }
     }
     pub fn db(&self) -> Result<PooledConnection> {
         let cached = self.db_pool.lock().ok().and_then(|mut pool| pool.pop());

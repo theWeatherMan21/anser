@@ -215,8 +215,18 @@ impl Store {
         folder: &str,
         active_uids: &[u32],
     ) -> Result<()> {
-        let active: HashSet<i64> = active_uids.iter().map(|&u| u as i64).collect();
         let mut db = self.db()?;
+        let has_any: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_failures WHERE account_id=?1 AND folder=?2)",
+                params![account_id, folder],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if !has_any {
+            return Ok(());
+        }
+        let active: HashSet<i64> = active_uids.iter().map(|&u| u as i64).collect();
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
@@ -249,22 +259,41 @@ impl Store {
         tx.commit().map_err(err)
     }
 
+    pub(crate) fn folder_sync_failure_keys(
+        &self,
+        account_id: &str,
+        folder: &str,
+    ) -> Result<(HashSet<String>, HashSet<String>)> {
+        let db = self.db()?;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT remote_id, status FROM sync_failures WHERE account_id=?1 AND folder=?2",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![account_id, folder], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        let mut bypassed = HashSet::new();
+        let mut all = HashSet::new();
+        for row in rows {
+            let (remote_id, status) = row.map_err(err)?;
+            if status == "skipped" || status == "header_only" {
+                bypassed.insert(remote_id.clone());
+            }
+            all.insert(remote_id);
+        }
+        Ok((bypassed, all))
+    }
+
+    #[cfg(test)]
     pub(crate) fn bypassed_sync_failures(
         &self,
         account_id: &str,
         folder: &str,
     ) -> Result<HashSet<String>> {
-        let db = self.db()?;
-        let mut stmt = db
-            .prepare(
-                "SELECT remote_id FROM sync_failures
-                 WHERE account_id=?1 AND folder=?2 AND status IN ('skipped','header_only')",
-            )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![account_id, folder], |r| r.get::<_, String>(0))
-            .map_err(err)?;
-        rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(err)
+        Ok(self.folder_sync_failure_keys(account_id, folder)?.0)
     }
 
     /// 冷却期内的失败邮件本轮先跳过，避免一封坏邮件每轮都卡住整个文件夹翻页。

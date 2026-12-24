@@ -52,6 +52,8 @@ mod scheduling;
 mod search;
 mod sent_uploads;
 mod signatures;
+#[cfg(target_os = "macos")]
+mod startup_window;
 mod store;
 mod sync_control;
 mod sync_failures;
@@ -2610,12 +2612,28 @@ fn mail_navigation_target(url: &url::Url) -> Option<String> {
 }
 fn show_main_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
+    if !startup_window::request_show(app) {
+        return;
+    }
+    show_main_window_now(app);
+}
+fn show_main_window_now(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
     let _ = app.show();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+#[tauri::command]
+fn main_window_ready(window: tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        startup_window::ready(window.app_handle());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
 }
 #[tauri::command]
 fn open_mail_ai_settings(app: tauri::AppHandle) -> Result<()> {
@@ -3052,6 +3070,8 @@ fn queue_eml_arguments(app: &tauri::AppHandle, args: Vec<String>, cwd: &Path) ->
 
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(startup_window::Presentation::default());
     // 诊断并行实例门控：ANSER_ALLOW_MULTI_INSTANCE=1 时跳过单实例插件，
     // 允许同一 bundle 标识的隔离实例并行起（默认行为完全不变）。
     // 背景：单实例锁以编译期 bundle 标识为准，与 Info.plist 无关，
@@ -3062,6 +3082,9 @@ pub fn run() {
         builder
     } else {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if args.len() == 2 && args[1] == "--autostart" {
+                return;
+            }
             #[cfg(target_os = "windows")]
             if notification_open::queue_arguments(app, &args) {
                 return;
@@ -3320,6 +3343,7 @@ pub fn run() {
                                 if let Err(error) = app.save_window_state(window_state_flags()) {
                                     let _ = store.log(&format!("退出前保存窗口状态失败：{error}"));
                                 }
+                                store.close_idle_connections();
                                 app.exit(0);
                             });
                         }
@@ -3387,12 +3411,16 @@ pub fn run() {
             let scheduled_gate = send_gate.clone();
             let scheduled_handle = handle.clone();
             std::thread::spawn(move || loop {
+                let seen = scheduled_store.wake.scheduled.snapshot();
+                let mut sent_any = false;
+                let mut gate_busy = false;
                 if let Ok(_guard) = scheduled_gate.try_lock() {
                     if quitting.load(Ordering::Acquire) {
                         break;
                     }
                     match scheduled_store.claim_scheduled(chrono::Utc::now()) {
                         Ok(Some(mail)) => {
+                            sent_any = true;
                             let draft = mail.draft.clone();
                             let result = network::send_scheduled(&scheduled_store, mail);
                             notifications::sent(
@@ -3411,8 +3439,28 @@ pub fn run() {
                             let _ = scheduled_store.log(&format!("定时发送检查失败：{e}"));
                         }
                     }
+                } else {
+                    gate_busy = true;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                if sent_any {
+                    continue;
+                }
+                let wait = if gate_busy {
+                    std::time::Duration::from_secs(1)
+                } else {
+                    match scheduled_store.next_scheduled_at() {
+                        Ok(Some(at)) => {
+                            let secs = (at - chrono::Utc::now()).num_seconds().clamp(1, 30) as u64;
+                            std::time::Duration::from_secs(secs)
+                        }
+                        Ok(None) => std::time::Duration::from_secs(30),
+                        Err(_) => std::time::Duration::from_secs(5),
+                    }
+                };
+                scheduled_store
+                    .wake
+                    .scheduled
+                    .wait_timeout_since(seen, wait);
             });
             std::thread::spawn(move || {
                 // 打开 App 即刻开始同步（0 延迟）：连接池与快路径已让首屏渲染 <1s，
@@ -3593,6 +3641,7 @@ pub fn run() {
             work_items::save_work_item,
             work_items::delete_work_item,
             open_mail_ai_settings,
+            main_window_ready,
             open_mail_reminder,
             translation::clear_translation_cache,
             get_preferences,

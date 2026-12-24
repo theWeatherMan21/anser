@@ -1757,7 +1757,7 @@ fn sync_imap_scope_core<T: std::io::Read + Write>(
             ids.reverse();
             let mut remote_ids = Vec::with_capacity(ids.len());
             let lookup = crate::remote::ReceiveLookup::new(store)?;
-            let bypassed = store.bypassed_sync_failures(&a.id, &folder)?;
+            let (bypassed, _failure_keys) = store.folder_sync_failure_keys(&a.id, &folder)?;
             // 刚失败过的邮件先晾一会儿，别让同一封每轮都阻塞后面的文件夹。
             // 只在整个邮箱的批量收取里启用冷却跳过：收件箱单folder每轮仍要重试。
             let cooling = if only.is_none() {

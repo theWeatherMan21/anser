@@ -234,6 +234,9 @@ impl Store {
             }
         }
         tx.commit().map_err(err)?;
+        if !ids.is_empty() {
+            self.wake.operations.notify();
+        }
         Ok(ids.len() as u64)
     }
 
@@ -250,6 +253,9 @@ impl Store {
             Self::change_mail_in(&tx, &related, action, value)?;
         }
         tx.commit().map_err(err)?;
+        if matches!(action, "read" | "star") {
+            self.wake.operations.notify();
+        }
         self.maybe_checkpoint_wal_throttled(32);
         Ok(())
     }

@@ -328,7 +328,11 @@ impl Store {
             }
             _ => return Err("staleImport".into()),
         }
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        if action == "start" {
+            self.wake.eml_imports.notify();
+        }
+        Ok(())
     }
     pub(crate) fn process_eml_import(&self, id: &str) -> Result<bool> {
         let db = self.db()?;
@@ -471,20 +475,36 @@ impl Store {
 }
 pub fn start(store: Store, app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
+        let seen = store.wake.eml_imports.snapshot();
         let id=store.db().and_then(|db|db.query_row("SELECT id FROM eml_import_jobs WHERE status IN ('queued','running') ORDER BY created_at LIMIT 1",[],|r|r.get::<_,String>(0)).optional().map_err(err));
-        if let Ok(Some(id)) = id {
-            // One bounded file per iteration; publish changes at most twice a second.
-            let tick = Instant::now();
-            loop {
-                if !store.process_eml_import(&id).unwrap_or(false)
-                    || tick.elapsed().as_millis() >= 500
-                {
-                    break;
+        match id {
+            Ok(Some(id)) => {
+                // One bounded file per iteration; publish changes at most twice a second.
+                let tick = Instant::now();
+                let mut more = false;
+                loop {
+                    if !store.process_eml_import(&id).unwrap_or(false) {
+                        break;
+                    }
+                    if tick.elapsed().as_millis() >= 500 {
+                        more = true;
+                        break;
+                    }
+                }
+                let _ = app.emit("mail-updated", ());
+                if more {
+                    continue;
                 }
             }
-            let _ = app.emit("mail-updated", ());
+            Ok(None) => store
+                .wake
+                .eml_imports
+                .wait_timeout_since(seen, std::time::Duration::from_secs(30)),
+            Err(_) => store
+                .wake
+                .eml_imports
+                .wait_timeout_since(seen, std::time::Duration::from_secs(5)),
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     });
 }
 

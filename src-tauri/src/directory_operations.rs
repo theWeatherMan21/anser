@@ -204,6 +204,7 @@ impl Store {
         let mail: Mail = serde_json::from_str(&data).map_err(err)?;
         let id = Self::queue_directory_in(&tx, &mail, source, target, kind)?;
         tx.commit().map_err(err)?;
+        self.wake.directory_operations.notify();
         Ok(id)
     }
     pub(crate) fn queue_directory_in(
@@ -387,7 +388,9 @@ impl Store {
             _ => return Err("此任务不能重发；结果未确认时请先核对目标目录".into()),
         };
         tx.execute("UPDATE directory_operations SET status=?2,error='',next_attempt=0,updated_at=?3 WHERE id=?1",params![id,status,chrono::Utc::now().timestamp()]).map_err(err)?;
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        self.wake.directory_operations.notify();
+        Ok(())
     }
     pub(crate) fn claim_copy(&self, op: &DirectoryOperation) -> Result<bool> {
         let next = match op.status.as_str() {
@@ -568,6 +571,7 @@ impl Store {
 pub fn start(store: Store, app: tauri::AppHandle) {
     let active = Arc::new(Mutex::new(HashSet::<String>::new()));
     std::thread::spawn(move || loop {
+        let seen = store.wake.directory_operations.snapshot();
         if let Ok(accounts) = store.accounts() {
             for a in accounts
                 .into_iter()
@@ -624,10 +628,14 @@ pub fn start(store: Store, app: tauri::AppHandle) {
                     if let Ok(mut busy) = active.lock() {
                         busy.remove(&a.id);
                     }
+                    store.wake.directory_operations.notify();
                 });
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        store
+            .wake
+            .directory_operations
+            .wait_timeout_since(seen, Duration::from_secs(30));
     });
 }
 
