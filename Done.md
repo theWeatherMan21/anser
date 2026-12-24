@@ -3,6 +3,13 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-24 · Batch 18.1（侧边栏 Apple Mail 舒展行距与账号分组标题防截断）
+
+- **对标 macOS Mail 侧边栏视觉节奏**：
+  - `src/index.css`：将主导航（`.mail-sidebar .nav-item`）、远程账号文件夹（`.account-nav-flat .remote-folder-row .folder-item`）、本地存档与标签（`.mail-sidebar .sidebar-folder-nav` / `.folder-item`）及底部功能入口统一调整为 `32px` 行高、`4px` 纵向行距（底部 `3px`）、`10px` 图标与文字间距、`13.5px` 字号与 `8px` 选中胶囊圆角；分组间距提升至 `16px`，小屏（`max-height: 780px`）自动收至 `30px` 行高 + `3px` 间距。
+  - 修复账号分组标题（如 `Network Management`）在非悬停态被隐藏操作按钮占位截断为 `Network Managem...` 的问题：`.account-section-actions` 默认收起宽度，悬停/聚焦/加载中时平滑展开。
+- **验证通过**：`check-ui.mjs`、`check-i18n.mjs`（2,389 对双语 key）、`tsc -b`。
+
 ## 2026-12-24 · Batch 18（过滤规则调整毫秒化、全局聚合覆盖索引修复与 iCloud 账号认证兼容）
 
 - **过滤规则调整从 `1.5–3s` 降至 `<5ms`（瞬时响应）**：
