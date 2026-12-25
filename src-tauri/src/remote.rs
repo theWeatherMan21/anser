@@ -99,16 +99,21 @@ impl Store {
             rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
                 .map_err(err)?
         };
+        let mut removed_folders: Vec<String> = Vec::new();
         for name in existing
             .keys()
             .filter(|name| !normalized.contains_key(*name))
         {
+            if name != "Sent" && name != "Drafts" {
+                removed_folders.push(name.clone());
+            }
             tx.execute(
                 "DELETE FROM remote_folders WHERE account_id=?1 AND name=?2",
                 params![account, name],
             )
             .map_err(err)?;
         }
+        let has_listed_folders = !normalized.is_empty();
         for (name, data) in normalized {
             if existing.get(&name) != Some(&data) {
                 tx.execute(
@@ -145,7 +150,114 @@ impl Store {
                 }
             }
         }
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        if has_listed_folders && !removed_folders.is_empty() {
+            if let Err(error) = self.cleanup_removed_folder_sources(account, &removed_folders) {
+                let _ = self.log(&format!("清理已移除远端文件夹旧来源失败：{error}"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn cleanup_removed_folder_sources(
+        &self,
+        account: &str,
+        removed_folders: &[String],
+    ) -> Result<usize> {
+        let mut cleaned = 0usize;
+        for folder in removed_folders {
+            if folder == "Sent" || folder == "Drafts" {
+                continue;
+            }
+            let skip: bool = {
+                let db = self.db()?;
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM remote_folders WHERE account_id=?1 AND name=?2)
+                         OR EXISTS(SELECT 1 FROM folder_health WHERE account_id=?1 AND folder=?2)",
+                    params![account, folder],
+                    |r| r.get(0),
+                )
+                .map_err(err)?
+            };
+            if skip {
+                continue;
+            }
+            let active_count: i64 = self
+                .db()?
+                .query_row(
+                    "SELECT COUNT(*) FROM sources WHERE account_id=?1 AND folder=?2 AND active=1",
+                    params![account, folder],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if active_count == 0 {
+                continue;
+            }
+            self.reconcile_folder(account, folder, &[])?;
+            cleaned += active_count.max(0) as usize;
+            let _ = self.log(&format!(
+                "已停用已移除远端文件夹「{folder}」的 {active_count} 条旧来源（保留全部本地存档）"
+            ));
+        }
+        Ok(cleaned)
+    }
+    pub(crate) fn cleanup_stale_unlisted_sources_once(&self) -> Result<usize> {
+        const MARKER: &str = "stale-folder-sources-cleaned-v1";
+        if self.setting(MARKER)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let targets: Vec<(String, Vec<String>)> = {
+            let db = self.db()?;
+            let accounts: Vec<String> = db
+                .prepare("SELECT id FROM accounts")
+                .map_err(err)?
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for acc in accounts {
+                let listed: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM preferences WHERE key=?1 AND data='1')
+                             AND EXISTS(SELECT 1 FROM remote_folders WHERE account_id=?2)",
+                        params![format!("remote-folders-listed:{acc}"), &acc],
+                        |r| r.get(0),
+                    )
+                    .map_err(err)?;
+                if !listed {
+                    continue;
+                }
+                let folders: Vec<String> = db
+                    .prepare(
+                        "SELECT DISTINCT s.folder FROM sources s
+                         WHERE s.account_id=?1 AND s.active=1
+                           AND s.folder NOT IN ('Sent','Drafts')
+                           AND s.remote_id LIKE '%:%'
+                           AND NOT EXISTS(SELECT 1 FROM remote_folders rf WHERE rf.account_id=s.account_id AND rf.name=s.folder)
+                           AND NOT EXISTS(SELECT 1 FROM folder_health fh WHERE fh.account_id=s.account_id AND fh.folder=s.folder)",
+                    )
+                    .map_err(err)?
+                    .query_map([&acc], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(err)?;
+                if !folders.is_empty() {
+                    out.push((acc, folders));
+                }
+            }
+            out
+        };
+        let mut total = 0usize;
+        for (acc, folders) in &targets {
+            total += self.cleanup_removed_folder_sources(acc, folders)?;
+        }
+        self.set_setting(MARKER, "1")?;
+        if total > 0 {
+            let _ = self.log(&format!(
+                "启动清理完成：已停用已删除/重命名远端文件夹的 {total} 条过期来源"
+            ));
+        }
+        Ok(total)
     }
     // Cached pre-role LIST results remain usable before a network connection.
     // Only write rows whose normalized JSON actually differs so normal restarts
@@ -318,19 +430,105 @@ impl Store {
         }
         tx.commit().map_err(err)
     }
-    pub fn source(&self, id: &str) -> Result<(String, String)> {
+    pub fn sources_for_mail(&self, id: &str) -> Result<Vec<(String, String)>> {
         let db = self.db()?;
-        let source=db.query_row("SELECT folder,remote_id FROM trusted_sources WHERE mail_id=?1 AND active=1 ORDER BY folder='INBOX' COLLATE NOCASE DESC LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
-        if let Some(source) = source {
-            return Ok(source);
+        let sources: Vec<(String, String)> = db
+            .prepare_cached(
+                "SELECT ts.folder, ts.remote_id
+                 FROM trusted_sources ts
+                 WHERE ts.mail_id=?1 AND ts.active=1
+                 ORDER BY
+                   EXISTS(SELECT 1 FROM remote_folders rf WHERE rf.account_id=ts.account_id AND rf.name=ts.folder) DESC,
+                   (ts.remote_id LIKE '%:%') DESC,
+                   ts.folder='INBOX' COLLATE NOCASE DESC",
+            )
+            .map_err(err)?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        if !sources.is_empty() {
+            return Ok(sources);
         }
-        let isolated:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sources s JOIN folder_health h ON h.account_id=s.account_id AND h.folder=s.folder WHERE s.mail_id=?1 AND s.active=1)",[id],|r|r.get(0)).map_err(err)?;
+        let isolated: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources s JOIN folder_health h ON h.account_id=s.account_id AND h.folder=s.folder WHERE s.mail_id=?1 AND s.active=1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
         Err(if isolated {
             "这封邮件的服务器来源尚未通过核查，请重新收取真实文件夹后再打开"
         } else {
             "邮件已不在服务器上，且没有本地副本"
         }
         .into())
+    }
+    pub fn source(&self, id: &str) -> Result<(String, String)> {
+        self.sources_for_mail(id)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "邮件已不在服务器上，且没有本地副本".into())
+    }
+    pub fn fallback_remote_sources(
+        &self,
+        mail: &Mail,
+        tried: &[(String, String)],
+    ) -> Result<Vec<(String, String)>> {
+        let db = self.db()?;
+        let mut results: Vec<(String, String)> = Vec::new();
+        // 1. Exact same UIDVALIDITY:UID in another live server folder (e.g. renamed IMAP folder).
+        for (_, remote_id) in tried {
+            if !remote_id.contains(':') {
+                continue;
+            }
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT ts.folder, ts.remote_id
+                     FROM trusted_sources ts
+                     WHERE ts.account_id=?1 AND ts.remote_id=?2 AND ts.active=1
+                       AND EXISTS(SELECT 1 FROM remote_folders rf WHERE rf.account_id=ts.account_id AND rf.name=ts.folder)
+                     LIMIT 5",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![mail.account_id, remote_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let pair = row.map_err(err)?;
+                if !tried.contains(&pair) && !results.contains(&pair) {
+                    results.push(pair);
+                }
+            }
+        }
+        // 2. Same Message-ID in another live server folder of the same account.
+        if !mail.message_id.is_empty() && results.len() < 5 {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT ts.folder, ts.remote_id
+                     FROM messages m
+                     JOIN trusted_sources ts ON ts.mail_id=m.id AND ts.account_id=m.account_id AND ts.active=1
+                     WHERE m.account_id=?1
+                       AND json_extract(m.data,'$.messageId')=?2
+                       AND EXISTS(SELECT 1 FROM remote_folders rf WHERE rf.account_id=ts.account_id AND rf.name=ts.folder)
+                     LIMIT 5",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![mail.account_id, mail.message_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let pair = row.map_err(err)?;
+                if !tried.contains(&pair) && !results.contains(&pair) {
+                    results.push(pair);
+                }
+            }
+        }
+        Ok(results)
     }
     pub fn source_available(&self, a: &Account, folder: &str, remote: &str) -> Result<bool> {
         ReceiveLookup::new(self)?.source_available(a, folder, remote)
@@ -923,5 +1121,206 @@ mod folder_tests {
         folder.roles = vec![FolderRole::All];
         assert!(!excluded_from_auto_sync(&folder));
         assert!(!folder.roles.contains(&FolderRole::Archive));
+    }
+
+    #[test]
+    fn sources_for_mail_prefers_live_remote_folders_and_imap_uids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = crate::tests::account();
+        store.save_account(&a).unwrap();
+        let rf = |name: &str| RemoteFolder {
+            account_id: a.id.clone(),
+            detected_roles: None,
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: None,
+            selectable: true,
+            sync_error: None,
+            roles: vec![],
+        };
+        store.save_remote_folders(&a.id, &[rf("The Great Baltic")]).unwrap();
+        let db = store.db().unwrap();
+        db.execute(
+            "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES(?1,'Poland','108:17005','m1',1), (?1,'Sent','uuid-1','m1',1), (?1,'The Great Baltic','108:17005','m1',1)",
+            [&a.id],
+        )
+        .unwrap();
+        let ranked = store.sources_for_mail("m1").unwrap();
+        assert_eq!(ranked[0], ("The Great Baltic".into(), "108:17005".into()));
+        assert_eq!(ranked[1], ("Poland".into(), "108:17005".into()));
+        assert_eq!(ranked[2], ("Sent".into(), "uuid-1".into()));
+        assert_eq!(
+            store.source("m1").unwrap(),
+            ("The Great Baltic".into(), "108:17005".into())
+        );
+    }
+
+    #[test]
+    fn fallback_remote_sources_finds_renamed_folder_by_uid_and_message_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = crate::tests::account();
+        store.save_account(&a).unwrap();
+        let rf = |name: &str| RemoteFolder {
+            account_id: a.id.clone(),
+            detected_roles: None,
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: None,
+            selectable: true,
+            sync_error: None,
+            roles: vec![],
+        };
+        store.save_remote_folders(&a.id, &[rf("The Great Baltic")]).unwrap();
+        let (mut m1, _, _) = archive::parse(&crate::tests::raw(), &a, "Poland").unwrap();
+        m1.id = "stale-poland".into();
+        m1.hash = "h1".into();
+        m1.message_id = "<same-msg@example.com>".into();
+        m1.saved_locally = false;
+        let mut m2 = m1.clone();
+        m2.id = "live-baltic".into();
+        m2.hash = "h2".into();
+        let mut m3 = m1.clone();
+        m3.id = "live-baltic-other-uid".into();
+        m3.hash = "h3".into();
+        {
+            let db = store.db().unwrap();
+            for m in [&m1, &m2, &m3] {
+                db.execute(
+                    "INSERT INTO messages(id,account_id,hash,data,parser_version) VALUES(?1,?2,?3,?4,?5)",
+                    params![m.id, a.id, m.hash, serde_json::to_string(m).unwrap(), archive::PARSER_VERSION],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES
+                 (?1,'Poland','108:17005','stale-poland',1),
+                 (?1,'The Great Baltic','108:17005','live-baltic',1),
+                 (?1,'The Great Baltic','108:19999','live-baltic-other-uid',1)",
+                [&a.id],
+            )
+            .unwrap();
+        }
+        let fb = store
+            .fallback_remote_sources(&m1, &[("Poland".into(), "108:17005".into())])
+            .unwrap();
+        assert_eq!(fb[0], ("The Great Baltic".into(), "108:17005".into()));
+        assert!(fb.contains(&("The Great Baltic".into(), "108:19999".into())));
+    }
+
+    #[test]
+    fn save_remote_folders_and_startup_cleanup_deactivate_removed_sources_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let mut a = crate::tests::account();
+        a.save_locally = false;
+        store.save_account(&a).unwrap();
+        let rf = |name: &str| RemoteFolder {
+            account_id: a.id.clone(),
+            detected_roles: None,
+            name: name.into(),
+            display_name: name.into(),
+            delimiter: None,
+            selectable: true,
+            sync_error: None,
+            roles: vec![],
+        };
+        store
+            .save_remote_folders(&a.id, &[rf("Poland"), rf("The Great Baltic")])
+            .unwrap();
+
+        let (mut m_orphan, _, _) = archive::parse(&crate::tests::raw(), &a, "Poland").unwrap();
+        m_orphan.id = "orphan-online".into();
+        m_orphan.hash = "ho".into();
+        m_orphan.saved_locally = false;
+        let mut m_local = m_orphan.clone();
+        m_local.id = "saved-local".into();
+        m_local.hash = "hl".into();
+        m_local.saved_locally = true;
+        let mut m_shared = m_orphan.clone();
+        m_shared.id = "shared-live".into();
+        m_shared.hash = "hs".into();
+        m_shared.saved_locally = false;
+        {
+            let db = store.db().unwrap();
+            for m in [&m_orphan, &m_local, &m_shared] {
+                db.execute(
+                    "INSERT INTO messages(id,account_id,hash,data,parser_version) VALUES(?1,?2,?3,?4,?5)",
+                    params![m.id, a.id, m.hash, serde_json::to_string(m).unwrap(), archive::PARSER_VERSION],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES
+                 (?1,'Poland','108:1','orphan-online',1),
+                 (?1,'Poland','108:2','saved-local',1),
+                 (?1,'Poland','108:3','shared-live',1),
+                 (?1,'The Great Baltic','108:3','shared-live',1),
+                 (?1,'Sent','outbox-1','saved-local',1)",
+                [&a.id],
+            )
+            .unwrap();
+        }
+
+        // Passing empty folder list must NOT wipe existing sources.
+        store.save_remote_folders(&a.id, &[]).unwrap();
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM sources WHERE folder='Poland' AND active=1", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+
+        // Re-populate remote_folders with Poland so the subsequent diff detects Poland as removed.
+        store
+            .save_remote_folders(&a.id, &[rf("Poland"), rf("The Great Baltic")])
+            .unwrap();
+        // Removing Poland when valid folders remain cleans up stale sources while keeping local & shared.
+        store.save_remote_folders(&a.id, &[rf("The Great Baltic")]).unwrap();
+        let db = store.db().unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM sources WHERE folder='Poland' AND active=1", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM messages WHERE id='orphan-online'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM messages WHERE id='saved-local'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM messages WHERE id='shared-live'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM sources WHERE folder='Sent' AND active=1", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
+        drop(db);
+
+        // Simulate pre-existing stale unlisted folder for one-time startup cleanup.
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES(?1,'LegacyRenamed','108:99','saved-local',1)",
+                [&a.id],
+            )
+            .unwrap();
+        assert_eq!(store.cleanup_stale_unlisted_sources_once().unwrap(), 1);
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM sources WHERE folder='LegacyRenamed' AND active=1", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(store.cleanup_stale_unlisted_sources_once().unwrap(), 0);
     }
 }

@@ -7054,9 +7054,47 @@ fn is_definitive_remote_error(error: &str) -> bool {
         || error.contains("服务器邮件内容已变化")
 }
 
+fn is_source_fallback_error(error: &str) -> bool {
+    error.contains("EXAMINE")
+        || error.contains("No Response")
+        || error.contains("服务器未返回该文件夹")
+        || error.contains("邮件已不在服务器上")
+        || error.contains("无法在服务器")
+        || error.contains("服务器文件夹已重建")
+}
+
 pub fn read_remote(store: &Store, a: &Account, mail: &Mail) -> Result<Vec<u8>> {
-    let (folder, remote) = store.source(&mail.id)?;
-    read_remote_source(store, a, mail, &folder, &remote)
+    let sources = store.sources_for_mail(&mail.id)?;
+    let mut tried: Vec<(String, String)> = Vec::with_capacity(sources.len() + 5);
+    let mut last_err = String::new();
+    for (folder, remote) in sources {
+        match read_remote_source(store, a, mail, &folder, &remote) {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                tried.push((folder, remote));
+                last_err = error;
+            }
+        }
+    }
+    if a.protocol == "imap" && is_source_fallback_error(&last_err) {
+        if let Ok(fallbacks) = store.fallback_remote_sources(mail, &tried) {
+            for (folder, remote) in fallbacks {
+                match read_remote_source(store, a, mail, &folder, &remote) {
+                    Ok(raw) => return Ok(raw),
+                    Err(error) => {
+                        tried.push((folder, remote));
+                        last_err = error;
+                    }
+                }
+            }
+        }
+    }
+    if last_err.contains("EXAMINE") {
+        return Err(format!(
+            "服务器文件夹已不存在或已重命名（原始错误：{last_err}），请同步文件夹列表后重试"
+        ));
+    }
+    Err(last_err)
 }
 pub(crate) fn read_remote_source(
     _store: &Store,

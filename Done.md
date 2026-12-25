@@ -3,6 +3,18 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 21.3（根治远端目录重命名导致 `EXAMINE failed` + 修复搜索/全局列表 `474ms` `outbox` 慢查询）
+
+- **根治打开在线邮件报 `No Response: EXAMINE failed`**（`src-tauri/src/remote.rs`、`src-tauri/src/network.rs`、`src-tauri/src/lib.rs`）：
+  - **实库根因**：服务端将文件夹 `Poland` 重命名为 `The Great Baltic` 后，`save_remote_folders` 移除了 `remote_folders` 中的 `Poland`，但 `sources` 中仍残留 **3,698 条 `active=1` 的旧 `Poland` 来源**（全部能在 `The Great Baltic` 精确匹配到相同 `remote_id` `108:xxxx` 与 `messageId`，其中 0 条为 `saved_locally=1` 归档）。搜索 `B26420` 命中旧 `Poland` 记录后，读信直接发 `EXAMINE "Poland"` 失败。
+  - **多源优先级与自动兜底**：新增 `Store::sources_for_mail`（优先当前仍存在于 `remote_folders` 的活目录、再优先真实 `UIDVALIDITY:UID` 来源、最后 `INBOX`）与 `Store::fallback_remote_sources`（按同账号 `remote_id` 及 `messageId` 查找活目录候选）；`network::read_remote` 自动依次尝试所有直连与兜底来源（仍严格校验 `header_message_id` 防错信），失败时给出清晰中文提示。
+  - **已移除远端目录安全清理（不升 `SCHEMA_VERSION`，绝不删本地归档）**：`save_remote_folders` 仅在非空目录清单下自动调用 `cleanup_removed_folder_sources` 停用被移除目录的旧来源（复用 `reconcile_folder`，仅清理无其他活跃来源且 `saved_locally=0` 的孤立元数据）；新增一次性后台启动任务 `cleanup_stale_unlisted_sources_once` 自动愈合历史残留（如 3,698 条 `Poland` 过期记录）。
+- **修复 `outbox` 查询退化为全扫 39.3 万行 `sources_active`（`474ms` → `5.9ms`）**（`src-tauri/src/paging.rs`）：
+  - 新增 `outbox_sent_mail_ids`：改由 `sources(account_id, folder, remote_id)` 主键逐条精准查找已发 `outbox` 记录并关联 `message_listing` 校验 `$.sourceFolder='Sent'`（兼容新建入库触发器时序与 `sent_mail_predicate` 口径），在 `resolve_role_predicates` 与 `try_simple_global_conv_flags` 中同时启用。
+- **验证通过（零警告、零失败）**：
+  - Rust：`cargo check --all-targets` **0 警告**；`paging::tests` **36/36 通过（7 ignored）**；`remote::folder_tests` **7/7 通过**（含多源排序、重命名兜底、空目录不误删与启动清理 3 项新测试）；`mcp_stdio` **1/1 通过**。
+  - 实库复测：`outbox` 已发查询 **474.12ms → 5.90ms**（**80× 提速**）。
+
 ## 2026-12-25 · Batch 21.2（根治写信浮窗无法缩放、`Alt+W`/`Cmd+W` 关整窗、以及搜索与切夹秒级卡顿）
 
 - **根治写信浮窗无法拖拉缩放与 iframe 吞事件**（`src/components/ui/dialog.tsx`、`src/components/compose-dialog.tsx`、`src/lib/compose-window.ts`、`src/index.css`）：

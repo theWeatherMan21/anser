@@ -571,6 +571,52 @@ fn filtered(indexed: bool, readable_all: bool) -> String {
 fn units(request: &PageRequest, materialized: bool) -> String {
     units_ex(request, materialized, false)
 }
+/// Looks up `mail_id`s of `outbox` rows with `status='sent'` via the
+/// `sources(account_id, folder, remote_id)` primary key instead of scanning
+/// `sources_active(active=1)` across 390k+ rows.
+fn outbox_sent_mail_ids(
+    tx: &Connection,
+    accounts: &[String],
+) -> Result<Option<Vec<String>>> {
+    let oids: Vec<String> = tx
+        .prepare_cached("SELECT id FROM outbox WHERE status='sent' LIMIT 501")
+        .map_err(err)?
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+    if oids.len() > 500 {
+        return Ok(None);
+    }
+    if oids.is_empty() || accounts.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT s.mail_id
+             FROM sources s
+             JOIN message_listing ml ON ml.id=s.mail_id
+             WHERE s.account_id=?1 AND s.folder='Sent' AND s.remote_id=?2
+               AND s.active=1 AND json_extract(ml.data,'$.sourceFolder')='Sent'",
+        )
+        .map_err(err)?;
+    for acc in accounts {
+        for oid in &oids {
+            let rows = stmt
+                .query_map(params![acc, oid], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            for row in rows {
+                found.insert(row.map_err(err)?);
+                if found.len() > 500 {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(found.into_iter().collect()))
+}
+
 struct ResolvedRoleFilters {
     helper_ctes: Vec<String>,
     sent_sql: String,
@@ -694,23 +740,11 @@ fn resolve_role_predicates(
     let sent_sql = if !need_sent {
         "0".to_string()
     } else if sent_pairs.len() <= 64 {
-        let mut outbox_sent_ids: Vec<String> = tx
-            .prepare_cached(
-                "SELECT DISTINCT s.mail_id
-                 FROM outbox o
-                 JOIN sources s ON s.remote_id=o.id AND s.folder='Sent' AND s.active=1
-                 JOIN search_documents d0 ON d0.mail_id=s.mail_id
-                 WHERE o.status='sent' AND d0.source_folder='Sent'
-                 LIMIT 501",
-            )
-            .map_err(err)?
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(err)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(err)?;
+        let mut outbox_sent_ids_opt = outbox_sent_mail_ids(tx, &accounts)?;
         let mut fallback_ids: Vec<String> = Vec::new();
-        let mut overflow = outbox_sent_ids.len() > 500;
+        let mut overflow = outbox_sent_ids_opt.is_none();
         if !overflow {
+            let outbox_len = outbox_sent_ids_opt.as_ref().map_or(0, Vec::len);
             let mut fstmt = tx
                 .prepare_cached(
                     "SELECT mail_id FROM search_documents
@@ -725,7 +759,7 @@ fn resolve_role_predicates(
                         .map_err(err)?
                         .collect::<std::result::Result<Vec<_>, _>>()
                         .map_err(err)?;
-                    if fallback_ids.len() + ids.len() + outbox_sent_ids.len() > 500 {
+                    if fallback_ids.len() + ids.len() + outbox_len > 500 {
                         overflow = true;
                         break;
                     }
@@ -739,7 +773,9 @@ fn resolve_role_predicates(
             pred
         } else {
             let mut id_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            id_set.extend(outbox_sent_ids.drain(..));
+            if let Some(mut outbox_ids) = outbox_sent_ids_opt.take() {
+                id_set.extend(outbox_ids.drain(..));
+            }
             id_set.extend(fallback_ids.drain(..));
             let mut ors: Vec<String> = Vec::new();
             if !sent_pairs.is_empty() {
@@ -1303,25 +1339,18 @@ fn try_simple_global_conv_flags(
         values.insert(1, Value::Null);
         String::new()
     } else {
-        // outbox 里 status='sent' 通常只有几条到几十条；直接取出对应的 mail_id
-        // 做 NOT IN 排除，避免因有少量已发送记录就整段退回 3.8 秒慢路径。
-        let outbox_sent_ids: Vec<String> = tx
-            .prepare(
-                "SELECT DISTINCT s.mail_id
-                 FROM outbox o
-                 JOIN sources s ON s.remote_id=o.id AND s.folder='Sent' AND s.active=1
-                 JOIN message_listing ml ON ml.id=s.mail_id
-                 WHERE o.status='sent' AND json_extract(ml.data,'$.sourceFolder')='Sent'
-                 LIMIT 501",
-            )
+        // outbox 里 status='sent' 通常只有几条到几十条；通过主键查找对应的 mail_id
+        // 做 NOT IN 排除，避免因有少量已发送记录就整段退回 3.8 秒慢路径或全扫 sources。
+        let all_accounts: Vec<String> = tx
+            .prepare_cached("SELECT id FROM accounts")
             .map_err(err)?
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(err)?;
-        if outbox_sent_ids.len() > 500 {
+        let Some(outbox_sent_ids) = outbox_sent_mail_ids(tx, &all_accounts)? else {
             return Ok(None);
-        }
+        };
         let mut stmt = tx
             .prepare(
                 "SELECT account_id,name,COALESCE(json_extract(data,'$.roles'),'[]') FROM remote_folders",

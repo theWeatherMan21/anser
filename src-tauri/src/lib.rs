@@ -3487,6 +3487,13 @@ pub fn run() {
             eml_imports::start(store.clone(), app.handle().clone());
             rule_runs::start(store.clone(), app.handle().clone());
             archive_tier::start_automatic(store.clone());
+            let stale_cleanup_store = store.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Err(error) = stale_cleanup_store.cleanup_stale_unlisted_sources_once() {
+                    let _ = stale_cleanup_store.log(&format!("启动清理过期远端来源失败：{error}"));
+                }
+            });
             #[cfg(target_os = "macos")]
             {
                 let menu_lang = store.interface_language().map_err(std::io::Error::other)?;
