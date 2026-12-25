@@ -2340,6 +2340,23 @@ kbd {
   flex-direction: column;
   gap: 15px;
 }
+.rule-form {
+  gap: 0;
+}
+.rule-form-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.rule-form-scroll > [data-slot="scroll-area-viewport"] {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.rule-form-scroll > [data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+}
 .account-form fieldset {
   border: 0;
   margin: 0;
@@ -13578,8 +13595,8 @@ body.site-body #root {
 .rule-editor-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 8px;
+  padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
   border-radius: 10px;
   background: color-mix(in srgb, var(--card) 85%, transparent);

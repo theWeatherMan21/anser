@@ -1070,7 +1070,7 @@ export function RulesPanel({
           </DialogHeader>
           {editing && (
             <form
-              className="rule-form flex min-h-0 flex-1 flex-col overflow-hidden"
+              className="rule-form flex min-h-0 flex-1 flex-col gap-0 overflow-hidden"
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!valid || saving) return;
@@ -1089,8 +1089,11 @@ export function RulesPanel({
                 }
               }}
             >
-              <ScrollArea fade="vertical" className="min-h-0 flex-1">
-                <div className="flex flex-col gap-3 px-6 py-4">
+              <ScrollArea
+                fade="vertical"
+                className="rule-form-scroll min-h-0 flex-1"
+              >
+                <div className="flex flex-col gap-3 px-6 py-4 pb-4">
                   <div className="rule-editor-summary">
                     <strong>{t("rules.editor.summaryPrefix")}</strong>{" "}
                     {editing.conditions.every((c) => !c.value.trim()) ? (
@@ -1900,7 +1903,7 @@ export function RulesPanel({
                   )}
                 </div>
               </ScrollArea>
-              <DialogFooter className="shrink-0 border-t px-6 py-4">
+              <DialogFooter className="relative z-10 shrink-0 border-t bg-card px-6 py-3.5">
                 {rulesList.some((r) => r.id === editing.id) && (
                   <Button
                     type="button"

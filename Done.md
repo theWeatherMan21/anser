@@ -3,6 +3,13 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.0-fix1（修复过滤规则编辑弹窗底部按钮被滚动区遮盖）
+
+- **修复「编辑过滤规则」弹窗遮盖**（`src/components/rules-panel.tsx`、`src/index.css`）：
+  - 根因：`<ScrollArea>` 缺少 `display: flex; flex-direction: column; overflow: hidden` 与视口 `flex: 1 1 auto; min-height: 0`，导致在 `max-h-[90vh]` 弹窗内 WKWebView 允许内容溢出并覆盖在 `<DialogFooter>` 上（同时 `.rule-form` 的 `gap: 15px` 额外挤占了底部间距）。
+  - 修复：为 `<ScrollArea>` 增加 `.rule-form-scroll` 约束、`.rule-form` 设 `gap: 0`、`<DialogFooter>` 增加 `relative z-10 bg-card` 不透明固定置底，并适度收紧分组内边距。
+  - 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.0 → 0.2.0-fix1`。
+
 ## 2026-12-25 · v0.2.0（全局 ONLYOFFICE 版本号规范 + 过滤规则性能百倍提速与规则绑定执行流）
 
 - **版本号规范升级为全局 Universal Rule 并同步 `0.2.0`**（`~/.gemini/config/rules/versioning.md`、`VERSION`、`scripts/bump-version.sh`、`AGENTS.md`、`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）：
