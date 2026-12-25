@@ -6,6 +6,7 @@ import { AiPreference } from "./components/ai-preference";
 import { mailAiSettingsEvent } from "@/lib/mail-ai";
 import {
   chooseBestPreview,
+  isDirtyPreview,
   needsPreviewBackfill,
   shouldReplacePreview,
 } from "./lib/mail-preview";
@@ -785,7 +786,9 @@ export default function App({
   // newest N once per folder visit instead.
   // Bounded LRU caches for instant folder switches and 0ms re-opening of read mail.
   const pageCacheRef = useRef<Map<string, MailPage>>(new Map());
-  const recoveredPreviewsRef = useRef<Map<string, string>>(new Map());
+  const recoveredPreviewsRef = useRef<
+    Map<string, { preview: string; force: boolean }>
+  >(new Map());
   const [visibleRowCap, setVisibleRowCap] = useState(40);
   const activeScope = queryScope(query);
   useEffect(() => {
@@ -841,62 +844,90 @@ export default function App({
       if (removed) detailCacheBytesRef.current -= removed.approxBytes;
     }
   };
+  const previewCacheKey = (m: Pick<Mail, "id" | "conversationCount">) =>
+    `${m.id}\0${m.conversationCount ?? 1}`;
   const patchMailPreviews = useCallback(
-    (updates: Array<{ id: string; preview: string }>) => {
+    (
+      updates: Array<{
+        id: string;
+        conversationId?: string;
+        preview: string;
+        force?: boolean;
+      }>,
+    ) => {
       if (!updates.length) return;
-      const map = new Map<string, string>();
+      const byId = new Map<string, { preview: string; force: boolean }>();
+      const byConversation = new Map<
+        string,
+        { preview: string; force: boolean }
+      >();
       for (const item of updates) {
         const clean = chooseBestPreview(item.preview);
-        if (item.id && clean) {
-          const existing = map.get(item.id);
-          if (!existing || shouldReplacePreview(existing, clean)) {
-            map.set(item.id, clean);
+        if (!clean) continue;
+        const force = Boolean(item.force);
+        if (item.id) {
+          const existing = byId.get(item.id);
+          if (
+            !existing ||
+            (force && !existing.force) ||
+            (force === existing.force &&
+              shouldReplacePreview(existing.preview, clean))
+          ) {
+            byId.set(item.id, { preview: clean, force });
           }
         }
-      }
-      if (!map.size) return;
-      const recovered = recoveredPreviewsRef.current;
-      for (const [id, clean] of map.entries()) {
-        const prev = recovered.get(id);
-        if (!prev || shouldReplacePreview(prev, clean)) {
-          recovered.delete(id);
-          recovered.set(id, clean);
+        if (item.conversationId && force) {
+          byConversation.set(item.conversationId, { preview: clean, force });
         }
       }
-      while (recovered.size > 512) {
-        const oldest = recovered.keys().next().value;
-        if (oldest === undefined) break;
-        recovered.delete(oldest);
-      }
-      setData((prev) => {
+      if (!byId.size && !byConversation.size) return;
+      const recovered = recoveredPreviewsRef.current;
+      const isConversations = queryRef.current.listMode !== "messages";
+      const pickPatch = (m: Mail) =>
+        byId.get(m.id) ??
+        (isConversations && m.conversationId
+          ? byConversation.get(m.conversationId)
+          : undefined);
+      const canApply = (
+        current: string | undefined,
+        patch: { preview: string; force: boolean },
+      ) =>
+        patch.force
+          ? patch.preview !== (current ?? "").trim()
+          : shouldReplacePreview(current, patch.preview);
+      const applyList = (list: Mail[]) => {
         let changed = false;
-        const messages = prev.messages.map((m) => {
-          const next = map.get(m.id);
-          if (next && shouldReplacePreview(m.preview, next)) {
+        const messages = list.map((m) => {
+          const patch = pickPatch(m);
+          if (patch && canApply(m.preview, patch)) {
             changed = true;
-            return { ...m, preview: next };
+            const key = previewCacheKey(m);
+            recovered.delete(key);
+            recovered.set(key, patch);
+            return { ...m, preview: patch.preview };
           }
           return m;
         });
+        while (recovered.size > 512) {
+          const oldest = recovered.keys().next().value;
+          if (oldest === undefined) break;
+          recovered.delete(oldest);
+        }
+        return { changed, messages };
+      };
+      setData((prev) => {
+        const { changed, messages } = applyList(prev.messages);
         return changed ? { ...prev, messages } : prev;
       });
       for (const [scope, cached] of pageCacheRef.current.entries()) {
-        let changed = false;
-        const messages = cached.messages.map((m) => {
-          const next = map.get(m.id);
-          if (next && shouldReplacePreview(m.preview, next)) {
-            changed = true;
-            return { ...m, preview: next };
-          }
-          return m;
-        });
+        const { changed, messages } = applyList(cached.messages);
         if (changed) pageCacheRef.current.set(scope, { ...cached, messages });
       }
       setHeaderMail((current) => {
         if (!current) return current;
-        const next = map.get(current.id);
-        return next && shouldReplacePreview(current.preview, next)
-          ? { ...current, preview: next }
+        const patch = pickPatch(current);
+        return patch && canApply(current.preview, patch)
+          ? { ...current, preview: patch.preview }
           : current;
       });
     },
@@ -1154,10 +1185,15 @@ export default function App({
             ? {
                 ...mergedRaw,
                 messages: mergedRaw.messages.map((m) => {
-                  const kept = recovered.get(m.id);
-                  return kept && shouldReplacePreview(m.preview, kept)
-                    ? { ...m, preview: kept }
-                    : m;
+                  const kept = recovered.get(previewCacheKey(m));
+                  if (!kept) return m;
+                  const replace =
+                    !m.preview ||
+                    isDirtyPreview(m.preview) ||
+                    (kept.force
+                      ? kept.preview !== m.preview
+                      : shouldReplacePreview(m.preview, kept.preview));
+                  return replace ? { ...m, preview: kept.preview } : m;
                 }),
               }
             : mergedRaw;
@@ -1533,7 +1569,12 @@ export default function App({
         void refreshLive();
       });
       const removePreviewListener = await listen<
-        Array<{ id: string; preview: string }>
+        Array<{
+          id: string;
+          conversationId?: string;
+          preview: string;
+          force?: boolean;
+        }>
       >("mail-previews-updated", ({ payload }) => {
         if (Array.isArray(payload) && payload.length) {
           patchMailPreviews(payload);

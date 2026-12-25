@@ -2061,6 +2061,43 @@ impl Store {
         );
         Ok(updated > 0)
     }
+    /// Resolves `(conversation_root, is_latest_non_draft)` for a mail ID so
+    /// `mail-previews-updated` events can hot-update the conversation's list row
+    /// even when the latest reply lives in another folder.
+    pub(crate) fn preview_event_context(&self, mail_id: &str) -> Option<(String, bool)> {
+        let db = self.db().ok()?;
+        let root: String = db
+            .query_row(
+                "SELECT root FROM conversation_members WHERE mail_id=?1",
+                [mail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        let latest_id: Option<String> = db
+            .query_row(
+                "SELECT cm.mail_id
+                 FROM conversation_members cm
+                 WHERE cm.root=?1
+                   AND cm.trashed=(SELECT trashed FROM conversation_members WHERE mail_id=?2)
+                   AND lower(cm.source_folder) != 'drafts'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM remote_folders rf,
+                       json_each(COALESCE(json_extract(rf.data,'$.roles'),'[]')) r
+                     WHERE rf.account_id=cm.account_id
+                       AND rf.name=cm.source_folder
+                       AND r.value='drafts'
+                   )
+                 ORDER BY cm.instant DESC, cm.mail_id DESC
+                 LIMIT 1",
+                params![root, mail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?;
+        let is_latest = latest_id.as_deref() == Some(mail_id);
+        Some((root, is_latest))
+    }
     #[cfg(test)]
     pub fn has_source(&self, account: &str, folder: &str, remote: &str) -> Result<bool> {
         self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE account_id=?1 AND folder=?2 AND remote_id=?3)",params![account,folder,remote],|r|r.get(0)).map_err(err)

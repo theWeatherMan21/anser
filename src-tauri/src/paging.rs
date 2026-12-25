@@ -2912,6 +2912,9 @@ impl Store {
             &mut messages,
             &mut next_cursor,
         )?;
+        if request.query.view != "sent" && request.query.view != "drafts" {
+            apply_latest_conversation_previews(tx, &mut messages, trashed)?;
+        }
         let matched = total.unwrap_or(0);
         let t_data = t0.elapsed().as_millis();
         let snapshot = self.snapshot_metadata(tx, messages, matched, false)?;
@@ -3157,6 +3160,10 @@ impl Store {
                     &mut messages,
                     &mut next_cursor,
                 )?;
+                if request.query.view != "sent" && request.query.view != "drafts" {
+                    let trashed = if request.query.view == "trash" { 1 } else { 0 };
+                    apply_latest_conversation_previews(&tx, &mut messages, trashed)?;
+                }
             } else {
                 apply_pin_order_for_messages(
                     &tx,
@@ -3554,6 +3561,66 @@ impl Store {
         }
         Err("邮件列表持续变化，请刷新后重试".into())
     }
+}
+
+fn apply_latest_conversation_previews(
+    tx: &Connection,
+    messages: &mut [Mail],
+    trashed: i64,
+) -> Result<()> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in messages.iter() {
+        if m.conversation_count > 1
+            && !m.conversation_id.is_empty()
+            && seen.insert(m.conversation_id.clone())
+        {
+            roots.push(m.conversation_id.clone());
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT COALESCE(json_extract(ml.data,'$.preview'),'')
+             FROM conversation_members cm
+             JOIN message_listing ml ON ml.id=cm.mail_id
+             WHERE cm.root=?1
+               AND cm.trashed=?2
+               AND lower(cm.source_folder) != 'drafts'
+               AND NOT EXISTS (
+                 SELECT 1 FROM remote_folders rf,
+                   json_each(COALESCE(json_extract(rf.data,'$.roles'),'[]')) r
+                 WHERE rf.account_id=cm.account_id
+                   AND rf.name=cm.source_folder
+                   AND r.value='drafts'
+               )
+             ORDER BY cm.instant DESC, cm.mail_id DESC
+             LIMIT 3",
+        )
+        .map_err(err)?;
+    let mut latest_by_root: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(roots.len());
+    for root in roots {
+        let mut rows = stmt.query(params![root, trashed]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let preview: String = row.get(0).map_err(err)?;
+            let clean = Store::tidy_preview(&preview);
+            if !clean.is_empty() {
+                latest_by_root.insert(root, clean);
+                break;
+            }
+        }
+    }
+    for m in messages.iter_mut() {
+        if m.conversation_count > 1 {
+            if let Some(latest) = latest_by_root.get(&m.conversation_id) {
+                m.preview = latest.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6140,5 +6207,30 @@ mod tests {
         let page = store.mail_page(&req).unwrap();
         assert_eq!(page.snapshot.matched, 1);
         assert!(page.snapshot.messages[0].subject.contains("稀有预算审核"));
+    }
+
+    #[test]
+    fn conversation_row_preview_uses_latest_cross_folder_non_draft_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = account();
+        store.save_account(&a).unwrap();
+        store
+            .save_remote_folders(&a.id, &[folder(&a, "INBOX"), folder(&a, "Team")])
+            .unwrap();
+
+        let original = b"From: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: Shipment 42\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <ship-42-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is a much longer original inquiry message in INBOX asking about shipping schedule and container details.\r\n";
+        let reply = b"From: Bob <bob@example.com>\r\nTo: alice@example.com\r\nSubject: Re: Shipment 42\r\nDate: Tue, 29 Sep 2026 11:00:00 +0800\r\nMessage-ID: <ship-42-2@example.com>\r\nIn-Reply-To: <ship-42-1@example.com>\r\nReferences: <ship-42-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOK confirmed!\r\n";
+        store.ingest(&a, "INBOX", "1:1", original, false).unwrap();
+        store.ingest(&a, "Team", "2:1", reply, false).unwrap();
+
+        let mut req = request(ListMode::Conversations, 20);
+        req.query.account_id = a.id.clone();
+        req.query.remote_folder = "INBOX".into();
+        req.query.view = "remote".into();
+        let page = store.mail_page(&req).unwrap();
+        assert_eq!(page.snapshot.messages.len(), 1);
+        assert_eq!(page.snapshot.messages[0].conversation_count, 2);
+        assert_eq!(page.snapshot.messages[0].preview, "OK confirmed!");
     }
 }

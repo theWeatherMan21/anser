@@ -711,7 +711,14 @@ export function ConversationReader({
   onComposeAddress?: (address: Address) => void;
   onAddContact?: (address: Address) => void;
   onReloadDetail?: () => void;
-  onPreviewsLoaded?: (updates: Array<{ id: string; preview: string }>) => void;
+  onPreviewsLoaded?: (
+    updates: Array<{
+      id: string;
+      conversationId?: string;
+      preview: string;
+      force?: boolean;
+    }>,
+  ) => void;
 }) {
   const [messages, setMessages] = useState<Mail[]>([selected.mail]);
   const [details, setDetails] = useState<Record<string, Detail>>({
@@ -976,11 +983,34 @@ export function ConversationReader({
         setDetails((current) =>
           current[id] === d ? current : { ...current, [id]: d },
         );
+        if (onPreviewsLoaded) {
+          const preview = chooseBestPreview(d.mail.preview, d.mail.body);
+          if (preview) {
+            const isNewest =
+              messages[messages.length - 1]?.id === id;
+            const updates: Array<{
+              id: string;
+              conversationId?: string;
+              preview: string;
+              force?: boolean;
+            }> = [{ id, preview }];
+            if (isNewest) {
+              updates.push({
+                id: selected.mail.id,
+                conversationId:
+                  selected.mail.conversationId || d.mail.conversationId,
+                preview,
+                force: true,
+              });
+            }
+            onPreviewsLoaded(updates);
+          }
+        }
       })
       .catch((e) => {
         setDetailErrors((current) => ({ ...current, [id]: String(e) }));
       });
-  }, []);
+  }, [messages, onPreviewsLoaded, selected.mail.conversationId, selected.mail.id]);
   const { visibleMessages, hiddenEarlierCount } = useMemo(() => {
     if (messages.length <= WINDOW_THRESHOLD) {
       return { visibleMessages: messages, hiddenEarlierCount: 0 };
@@ -1085,13 +1115,29 @@ export function ConversationReader({
         if (Object.keys(loadedBatch).length) {
           setDetails((current) => ({ ...current, ...loadedBatch }));
           if (onPreviewsLoaded) {
-            const updates: Array<{ id: string; preview: string }> = [];
+            const newestId = visibleMessages[visibleMessages.length - 1]?.id;
+            const updates: Array<{
+              id: string;
+              conversationId?: string;
+              preview: string;
+              force?: boolean;
+            }> = [];
             for (const [id, value] of Object.entries(loadedBatch)) {
               const preview = chooseBestPreview(
                 value.mail.preview,
                 value.mail.body,
               );
-              if (preview) updates.push({ id, preview });
+              if (!preview) continue;
+              updates.push({ id, preview });
+              if (id === newestId) {
+                updates.push({
+                  id: selected.mail.id,
+                  conversationId:
+                    selected.mail.conversationId || value.mail.conversationId,
+                  preview,
+                  force: true,
+                });
+              }
             }
             if (updates.length) onPreviewsLoaded(updates);
           }
@@ -1327,6 +1373,25 @@ export function ConversationReader({
           return nextList;
         });
         setLoadedThread(selected.mail.id);
+        const newestTurn = nextList[nextList.length - 1];
+        if (onPreviewsLoaded && newestTurn && newestTurn.id !== selected.mail.id) {
+          const loadedNewest = detailsRef.current[newestTurn.id]?.mail;
+          const preview = chooseBestPreview(
+            loadedNewest?.preview ?? newestTurn.preview,
+            loadedNewest?.body ?? newestTurn.body,
+          );
+          if (preview) {
+            onPreviewsLoaded([
+              {
+                id: selected.mail.id,
+                conversationId:
+                  selected.mail.conversationId || newestTurn.conversationId,
+                preview,
+                force: true,
+              },
+            ]);
+          }
+        }
         // 打开邮件停在最新那封的最上方，只在真正打开这个对话时做一次；
         // 后续 revision 变化（同步、刷新）不再动滚动位置。
         if (jumpedThread.current !== selected.mail.id) {

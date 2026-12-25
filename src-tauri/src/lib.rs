@@ -352,13 +352,20 @@ async fn prefetch_mail_details(
             if let Ok(detail) = store.detail(&id) {
                 let next_preview = detail.mail.preview.trim();
                 if !next_preview.is_empty() && next_preview != old_preview {
-                    let _ = app.emit(
-                        "mail-previews-updated",
-                        vec![serde_json::json!({
+                    let ctx = store.preview_event_context(&detail.mail.id);
+                    let payload = match ctx {
+                        Some((conv_id, true)) => serde_json::json!({
+                            "id": detail.mail.id,
+                            "conversationId": conv_id,
+                            "preview": detail.mail.preview,
+                            "force": true
+                        }),
+                        _ => serde_json::json!({
                             "id": detail.mail.id,
                             "preview": detail.mail.preview
-                        })],
-                    );
+                        }),
+                    };
+                    let _ = app.emit("mail-previews-updated", vec![payload]);
                 }
             }
         }
@@ -2584,7 +2591,15 @@ async fn backfill_folder_previews(
         if !updates.is_empty() {
             let payload: Vec<_> = updates
                 .into_iter()
-                .map(|(id, preview)| serde_json::json!({ "id": id, "preview": preview }))
+                .map(|(id, preview)| match store.preview_event_context(&id) {
+                    Some((conv_id, true)) => serde_json::json!({
+                        "id": id,
+                        "conversationId": conv_id,
+                        "preview": preview,
+                        "force": true
+                    }),
+                    _ => serde_json::json!({ "id": id, "preview": preview }),
+                })
                 .collect();
             let _ = app.emit("mail-previews-updated", payload);
         }
@@ -2618,7 +2633,15 @@ async fn backfill_recent_previews(
         if !updates.is_empty() {
             let payload: Vec<_> = updates
                 .into_iter()
-                .map(|(id, preview)| serde_json::json!({ "id": id, "preview": preview }))
+                .map(|(id, preview)| match store.preview_event_context(&id) {
+                    Some((conv_id, true)) => serde_json::json!({
+                        "id": id,
+                        "conversationId": conv_id,
+                        "preview": preview,
+                        "force": true
+                    }),
+                    _ => serde_json::json!({ "id": id, "preview": preview }),
+                })
                 .collect();
             let _ = app.emit("mail-previews-updated", payload);
         }

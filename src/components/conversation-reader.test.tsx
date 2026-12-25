@@ -854,3 +854,74 @@ it("按对话模式下 1 封独立邮件也统一使用会话卡片排版，且�
   expect(host.querySelector(".conversation-start")).toBeNull();
   expect(host.querySelector(".reader-jump-controls")).toBeNull();
 });
+
+it("打开会话时即使用最新回信更短的预览也强制同步刷新到列表代表行", async () => {
+  const older = {
+    ...selected.mail,
+    id: "turn-old",
+    conversationId: "conv-42",
+    conversationCount: 2,
+    preview:
+      "This is a very long original inquiry message in INBOX asking about shipping schedule and container details.",
+  };
+  const newer = {
+    ...selected.mail,
+    id: "turn-new",
+    conversationId: "conv-42",
+    conversationCount: 2,
+    hash: "h-new",
+    preview: "OK confirmed!",
+    body: "OK confirmed!",
+  };
+  backend.call.mockImplementation((command: string, args?: unknown) => {
+    if (command === "mail_conversation") return Promise.resolve([older, newer]);
+    if (command === "mail_details_batch") {
+      const ids = (args as { ids: string[] }).ids;
+      return Promise.resolve(
+        ids.map((id) => ({
+          id,
+          detail: id === "turn-new" ? { ...selected, mail: newer } : null,
+          error: null,
+        })),
+      );
+    }
+    return Promise.resolve([]);
+  });
+  const onPreviewsLoaded = vi.fn();
+  const noop = vi.fn();
+  await act(async () =>
+    root.render(
+      <ConversationReader
+        selected={{ ...selected, mail: older }}
+        revision={0}
+        accounts={[]}
+        demo
+        editorOpen={false}
+        scrollRef={scrollRef}
+        translationActions={null}
+        onReply={noop}
+        onReedit={noop}
+        onEdit={noop}
+        onSent={noop}
+        onExport={noop}
+        onAttachment={async () => {}}
+        onAction={noop}
+        onLink={noop}
+        onPreviewsLoaded={onPreviewsLoaded}
+      />,
+    ),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+  expect(onPreviewsLoaded).toHaveBeenCalledWith(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "turn-old",
+        conversationId: "conv-42",
+        preview: "OK confirmed!",
+        force: true,
+      }),
+    ]),
+  );
+});

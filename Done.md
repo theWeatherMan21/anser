@@ -3,6 +3,16 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.1-fix3（修复会话列表正文预览不随最新一封回复自动刷新的问题）
+
+- **后端会话列表统一取最新非草稿回信的预览**（`src-tauri/src/paging.rs`、`src-tauri/src/store.rs`、`src-tauri/src/lib.rs`）：
+  - 根因：在按文件夹筛选（如 `INBOX`）或排除已发送时，会话代表行取自当前目录内的旧邮件；当同一会话在 `Jevon 组` / `Sent` 等目录已有更新回复时，列表虽显示最新总封数且点开直达最新回信，但左侧正文预览仍停留在旧邮件。
+  - 修复：新增走 `cm_root_instant` 索引的 `apply_latest_conversation_previews`，在 `mail_page_conversations_fast` 与回退 `mail_page` 中统一用最新非草稿回信的可读预览回填；`mail-previews-updated` 事件附带 `conversationId` 与 `force: true`（仅当该邮件为所在会话最新非草稿回信时）。
+- **前端预览热更新支持跨目录强制覆盖且按会话轮次区分缓存**（`src/App.tsx`、`src/components/conversation-reader.tsx`）：
+  - `ConversationReader` 在 `mail_conversation`、`mail_details_batch` 与 `reloadTurn` 返回时，同步把最新一封回信的预览以 `force: true` 推回列表代表行（即使新回复比旧邮件更短，如 `"OK confirmed!"` 也能立即刷新）。
+  - `recoveredPreviewsRef` 改为按 `${id}\0${conversationCount}` 键控，防止新回信到达后旧轮次缓存反向覆盖。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.1-fix2 → 0.2.1-fix3`。
+
 ## 2026-12-25 · v0.2.1-fix2（修复在线邮件头哈希误报「规则原件内容已变化」并补充规则任务批量操作）
 
 - **兼容在线 `HEADER.FIELDS` 邮件头的原件校验**（`src-tauri/src/archive.rs`、`src-tauri/src/rule_runs.rs`、`src-tauri/src/archive_jobs.rs`、`src-tauri/src/network.rs`）：
