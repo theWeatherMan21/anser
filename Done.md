@@ -3,6 +3,15 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 22.1（修复历史会话折叠按钮无响应与同步进度条右溢出）
+
+- **历史会话展开按钮改为原生 `<details>`/`<summary>` 纯 CSS 切换**（`src/lib/mail-quote-fold.ts`、`src/components/mail-content.tsx`、`src/lib/mail-html.ts`、`src/lib/mail-translation.ts`）：
+  - 根因：HTML 邮件正文运行在禁用脚本的 `<iframe sandbox="allow-same-origin allow-top-navigation-by-user-activation">` 内，macOS WKWebView 会静默拦截其中所有 JS DOM 事件监听（原 `<button>` 的 `click` 监听永远不会触发）；同时补充了对包裹孤立分隔线的向上提升及「末尾仅剩裸分隔线无实质历史正文」不渲染按钮的保护。
+  - 修复：改为浏览器原生 `<details>`/`<summary>` + 纯 CSS `[open]` 状态切换与双语标签显隐（无需 iframe 内 JS 事件）；父窗口 `MutationObserver` 监听 `open` 属性变化并同步 `aria-expanded`/深色模式重绘/iframe 高度自适应；深色模式重写跳过折叠按钮，AI 翻译跳过按钮文案且在 `latestReplyOnly` 下跳过已折叠历史段。
+- **修复同步进度条溢出卡片右圆角与扫描中提前满条**（`src/index.css`、`src/App.tsx`）：
+  - `.sync-overlay` 补齐 `grid-template-columns: minmax(0, 1fr)` / `min-width: 0` / `overflow: hidden`，`.sync-overlay-track`、`.sync-overlay-text`、`.sync-overlay-title`、`.sync-overlay-totals`、`.sidebar-activity` 补齐收缩与裁剪约束。
+  - 同步仍在进行中（`active=true`）且 `all_local_total >= all_server_total` 时改用文件夹进度并封顶 `99%`，全部完成后再显示 `100%`。
+
 ## 2026-12-25 · Batch 22（整账户同步进度统计、默认全账户搜索+点夹收窄、写信浮窗位置记忆、未读切换与全栈性能大优化）
 
 - **同步提示窗显示整账户「已同步 / IMAP 服务器总量」且计数不换行**（`src-tauri/src/network.rs`、`src-tauri/src/store.rs`、`src-tauri/src/lib.rs`、`src/App.tsx`、`src/index.css`）：

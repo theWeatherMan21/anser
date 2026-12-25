@@ -348,11 +348,17 @@ function findHtmlQuoteStart(doc: Document): Element | null {
 const FOLD_STYLE_ID = "anser-quote-fold-style";
 
 const FOLD_STYLE_CSS = `
-[data-anser-folded-quote="collapsed"] {
+details[data-anser-folded-quote] {
+  display: block !important;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+details[data-anser-folded-quote]:not([open]) > [data-anser-folded-quote-body="true"] {
   display: none !important;
 }
-[data-anser-quote-toggle="true"] {
-  display: inline-flex;
+details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"] {
+  display: inline-flex !important;
   align-items: center;
   gap: 6px;
   margin: 12px 0 4px;
@@ -364,25 +370,37 @@ const FOLD_STYLE_CSS = `
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   font-size: 12px;
   line-height: 1.4;
-  cursor: pointer;
+  cursor: pointer !important;
   user-select: none;
+  list-style: none !important;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
-[data-anser-quote-toggle="true"]:hover {
+details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"]::-webkit-details-marker,
+details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"]::marker {
+  display: none !important;
+  content: "" !important;
+}
+details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"]:hover {
   background: rgba(128, 128, 128, 0.18);
   border-color: rgba(128, 128, 128, 0.42);
 }
-[data-anser-quote-toggle="true"] .anser-quote-dots {
+details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"] .anser-quote-dots {
   font-weight: 700;
   letter-spacing: 1px;
   line-height: 1;
 }
-[data-mail-color-scheme="dark"] [data-anser-quote-toggle="true"] {
+details[data-anser-folded-quote]:not([open]) > summary[data-anser-quote-toggle="true"] .anser-quote-label-hide {
+  display: none !important;
+}
+details[data-anser-folded-quote][open] > summary[data-anser-quote-toggle="true"] .anser-quote-label-show {
+  display: none !important;
+}
+[data-mail-color-scheme="dark"] details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"] {
   border-color: rgba(255, 255, 255, 0.2);
   background: rgba(255, 255, 255, 0.08);
   color: #c8c8cc;
 }
-[data-mail-color-scheme="dark"] [data-anser-quote-toggle="true"]:hover {
+[data-mail-color-scheme="dark"] details[data-anser-folded-quote] > summary[data-anser-quote-toggle="true"]:hover {
   background: rgba(255, 255, 255, 0.15);
   border-color: rgba(255, 255, 255, 0.32);
 }
@@ -393,7 +411,7 @@ export function foldQuotedHistoryInDocument(
   options: {
     showLabel: string;
     hideLabel: string;
-    onToggle?: () => void;
+    onToggle?: (expanded: boolean) => void;
   },
 ): () => void {
   if (!doc.body || doc.querySelector('[data-anser-quote-toggle="true"]')) {
@@ -401,17 +419,49 @@ export function foldQuotedHistoryInDocument(
   }
   const start = findHtmlQuoteStart(doc);
   if (!start || !start.parentElement) return () => {};
-  const parent = start.parentElement;
 
-  // Ensure there is actual folded content (not an empty marker)
+  let anchor: Element = start;
+  while (
+    anchor.parentElement &&
+    anchor.parentElement !== doc.body &&
+    !anchor.nextSibling
+  ) {
+    let hasVisiblePrev = false;
+    let prev = anchor.previousSibling;
+    while (prev) {
+      if (nodeHasVisibleContent(prev)) {
+        hasVisiblePrev = true;
+        break;
+      }
+      prev = prev.previousSibling;
+    }
+    if (!hasVisiblePrev) {
+      anchor = anchor.parentElement;
+    } else {
+      break;
+    }
+  }
+  const parent = anchor.parentElement;
+  if (!parent) return () => {};
+
+  // Ensure there is actual folded content (not an empty marker or bare separator)
   const nodesToFold: Node[] = [];
-  let cursor: Node | null = start;
+  let cursor: Node | null = anchor;
   while (cursor) {
     nodesToFold.push(cursor);
     cursor = cursor.nextSibling;
   }
   const hasFoldedText = nodesToFold.some(nodeHasVisibleContent);
   if (!hasFoldedText) return () => {};
+  if (nodesToFold.length === 1 && nodesToFold[0] === anchor) {
+    if (anchor.tagName === "HR") return () => {};
+    if (!anchor.querySelector("img, svg, video, table")) {
+      const trimmed = normalizeLine(anchor.textContent || "");
+      if (isReplySeparatorLine(trimmed) || isHorizontalDashLine(trimmed)) {
+        return () => {};
+      }
+    }
+  }
 
   if (!doc.getElementById(FOLD_STYLE_ID)) {
     const style = doc.createElement("style");
@@ -420,52 +470,56 @@ export function foldQuotedHistoryInDocument(
     (doc.head || doc.documentElement).appendChild(style);
   }
 
-  const wrapper = doc.createElement("div");
-  wrapper.setAttribute("data-anser-folded-quote", "collapsed");
+  const details = doc.createElement("details");
+  details.setAttribute("data-anser-folded-quote", "collapsed");
 
-  const button = doc.createElement("button");
-  button.type = "button";
-  button.setAttribute("data-anser-quote-toggle", "true");
-  button.setAttribute("aria-expanded", "false");
-  button.setAttribute("aria-label", options.showLabel);
-  button.title = options.showLabel;
+  const summary = doc.createElement("summary");
+  summary.setAttribute("data-anser-quote-toggle", "true");
+  summary.setAttribute("aria-expanded", "false");
+  summary.setAttribute("aria-label", options.showLabel);
+  summary.title = options.showLabel;
 
   const dots = doc.createElement("span");
   dots.className = "anser-quote-dots";
   dots.setAttribute("aria-hidden", "true");
   dots.textContent = "•••";
 
-  const label = doc.createElement("span");
-  label.textContent = options.showLabel;
+  const showSpan = doc.createElement("span");
+  showSpan.className = "anser-quote-label-show";
+  showSpan.textContent = options.showLabel;
 
-  button.append(dots, label);
+  const hideSpan = doc.createElement("span");
+  hideSpan.className = "anser-quote-label-hide";
+  hideSpan.textContent = options.hideLabel;
 
-  parent.insertBefore(button, start);
-  parent.insertBefore(wrapper, start);
+  summary.append(dots, showSpan, hideSpan);
+
+  const bodyWrapper = doc.createElement("div");
+  bodyWrapper.setAttribute("data-anser-folded-quote-body", "true");
   for (const node of nodesToFold) {
-    wrapper.appendChild(node);
+    bodyWrapper.appendChild(node);
   }
 
-  const onClick = (event: Event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const expanded = wrapper.getAttribute("data-anser-folded-quote") === "expanded";
-    const nextExpanded = !expanded;
-    wrapper.setAttribute(
+  details.append(summary, bodyWrapper);
+  parent.appendChild(details);
+
+  const MutationObs = doc.defaultView?.MutationObserver ?? MutationObserver;
+  const observer = new MutationObs(() => {
+    const expanded = details.hasAttribute("open");
+    details.setAttribute(
       "data-anser-folded-quote",
-      nextExpanded ? "expanded" : "collapsed",
+      expanded ? "expanded" : "collapsed",
     );
-    const nextLabel = nextExpanded ? options.hideLabel : options.showLabel;
-    button.setAttribute("aria-expanded", String(nextExpanded));
-    button.setAttribute("aria-label", nextLabel);
-    button.title = nextLabel;
-    label.textContent = nextLabel;
-    options.onToggle?.();
-  };
-  button.addEventListener("click", onClick);
+    const nextLabel = expanded ? options.hideLabel : options.showLabel;
+    summary.setAttribute("aria-expanded", String(expanded));
+    summary.setAttribute("aria-label", nextLabel);
+    summary.title = nextLabel;
+    options.onToggle?.(expanded);
+  });
+  observer.observe(details, { attributes: true, attributeFilter: ["open"] });
 
   return () => {
-    button.removeEventListener("click", onClick);
+    observer.disconnect();
   };
 }
 
@@ -531,7 +585,16 @@ export function splitPlainQuotedHistory(body: string): {
   if (cutLine <= 0) return { authored: body, quoted: "" };
   const authored = lines.slice(0, cutLine).join("\n").trimEnd();
   const quoted = lines.slice(cutLine).join("\n").trimStart();
-  if (!authored.trim() || !quoted.trim()) {
+  const hasRealQuotedContent = quoted
+    .split(/\r?\n/)
+    .map(normalizeLine)
+    .some(
+      (line) =>
+        line.length > 0 &&
+        !isReplySeparatorLine(line) &&
+        !isHorizontalDashLine(line),
+    );
+  if (!authored.trim() || !quoted.trim() || !hasRealQuotedContent) {
     return { authored: body, quoted: "" };
   }
   return { authored, quoted };

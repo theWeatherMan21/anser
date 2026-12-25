@@ -1189,6 +1189,13 @@ export function planMailTranslation(
   function visit(parent: HTMLElement, depth = 0) {
     if (cutoff) return;
     if (depth > 120) throw new Error(t("ai.translation.messageNestingTooDeep"));
+    if (parent.hasAttribute("data-anser-quote-toggle")) return;
+    if (
+      latestReplyOnly &&
+      parent !== root &&
+      parent.hasAttribute("data-anser-folded-quote")
+    )
+      return;
     if (!visible(parent) || protectedCodeTags.test(parent.tagName)) return;
     if (latestReplyOnly && parent !== root && isQuoteContainer(parent)) return;
     let run: Node[] = [];
@@ -1196,6 +1203,19 @@ export function planMailTranslation(
     for (let i = 0; i < children.length; i++) {
       if (cutoff) return;
       const node = children[i];
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const nodeEl = node as Element;
+        if (nodeEl.hasAttribute("data-anser-quote-toggle")) {
+          collect(parent, run);
+          run = [];
+          continue;
+        }
+        if (latestReplyOnly && nodeEl.hasAttribute("data-anser-folded-quote")) {
+          collect(parent, run);
+          run = [];
+          continue;
+        }
+      }
       if (
         node.nodeType === Node.ELEMENT_NODE &&
         (block(node as Element) ||

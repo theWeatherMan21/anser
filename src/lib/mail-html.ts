@@ -869,6 +869,11 @@ export function applyMailColorScheme(
 
   for (const element of doc.body.querySelectorAll<HTMLElement>("*")) {
     if (skippedTags.has(element.tagName)) continue;
+    if (
+      element.hasAttribute("data-anser-quote-toggle") ||
+      element.closest("[data-anser-quote-toggle]")
+    )
+      continue;
     const computed = view.getComputedStyle(element);
     if (computed.display === "none") continue;
     const parent = element.parentElement;

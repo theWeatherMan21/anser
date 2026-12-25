@@ -299,6 +299,7 @@ export function MailContent({
       "data-anser-image-unavailable",
       "data-anser-light-image-surface",
       "data-mail-color-scheme",
+      "data-anser-folded-quote",
     ]);
     const mutations = new MutationObserver((records) => {
       const meaningful = records.some(
@@ -327,7 +328,18 @@ export function MailContent({
       ? foldQuotedHistoryInDocument(doc, {
           showLabel: t("reader.quote.showHistory"),
           hideLabel: t("reader.quote.hideHistory"),
-          onToggle: resize,
+          onToggle: (expanded) => {
+            if (expanded && colorSchemeRef.current === "dark") {
+              applyMailColorScheme(
+                doc,
+                colorSchemeRef.current,
+                backgroundRef.current,
+                false,
+              );
+            }
+            resize();
+            scheduleResize();
+          },
         })
       : () => {};
     if (!nativeFrame) {

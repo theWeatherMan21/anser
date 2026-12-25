@@ -4383,39 +4383,43 @@ export default function App({
                       className="sync-overlay-fill"
                       style={{
                         width: `${
-                          !syncProgress.totals_pending &&
-                          syncProgress.all_server_total > 0
-                            ? Math.min(
-                                100,
-                                Math.max(
-                                  4,
-                                  Math.round(
-                                    (syncProgress.all_local_total /
-                                      syncProgress.all_server_total) *
-                                      100,
-                                  ),
-                                ),
-                              )
-                            : syncProgress.folders > 0
+                          !syncProgress.active
+                            ? 100
+                            : !syncProgress.totals_pending &&
+                                syncProgress.all_server_total > 0 &&
+                                syncProgress.all_local_total <
+                                  syncProgress.all_server_total
                               ? Math.min(
-                                  100,
+                                  99,
                                   Math.max(
-                                    5,
+                                    4,
                                     Math.round(
-                                      ((Math.max(0, syncProgress.index - 1) +
-                                        (syncProgress.server_total > 0
-                                          ? Math.min(
-                                              1,
-                                              syncProgress.local_total /
-                                                syncProgress.server_total,
-                                            )
-                                          : 0)) /
-                                        Math.max(1, syncProgress.folders)) *
+                                      (syncProgress.all_local_total /
+                                        syncProgress.all_server_total) *
                                         100,
                                     ),
                                   ),
                                 )
-                              : 12
+                              : syncProgress.folders > 0
+                                ? Math.min(
+                                    99,
+                                    Math.max(
+                                      5,
+                                      Math.round(
+                                        ((Math.max(0, syncProgress.index - 1) +
+                                          (syncProgress.server_total > 0
+                                            ? Math.min(
+                                                1,
+                                                syncProgress.local_total /
+                                                  syncProgress.server_total,
+                                              )
+                                            : 0)) /
+                                          Math.max(1, syncProgress.folders)) *
+                                          100,
+                                      ),
+                                    ),
+                                  )
+                                : 12
                         }%`,
                       }}
                     />

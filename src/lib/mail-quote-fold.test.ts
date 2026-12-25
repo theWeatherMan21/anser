@@ -13,7 +13,7 @@ function htmlDoc(body: string): Document {
 }
 
 describe("foldQuotedHistoryInDocument", () => {
-  it("auto-folds Coremail/Foxmail '---- Replied Message ----' history and expands on toggle click", () => {
+  it("auto-folds Coremail/Foxmail '---- Replied Message ----' history using native <details>/<summary> and syncs state on open toggle", async () => {
     const doc = htmlDoc(
       `<div><p>Dear Jared, VGM保函请查收。</p></div>` +
         `<div>---- Replied Message ----</div>` +
@@ -27,27 +27,82 @@ describe("foldQuotedHistoryInDocument", () => {
       onToggle,
     });
 
-    const toggle = doc.querySelector<HTMLButtonElement>(
-      '[data-anser-quote-toggle="true"]',
+    const toggle = doc.querySelector<HTMLElement>(
+      'summary[data-anser-quote-toggle="true"]',
     )!;
-    const folded = doc.querySelector<HTMLElement>("[data-anser-folded-quote]")!;
+    const folded = doc.querySelector<HTMLDetailsElement>(
+      "details[data-anser-folded-quote]",
+    )!;
+    const foldedBody = folded.querySelector<HTMLElement>(
+      '[data-anser-folded-quote-body="true"]',
+    )!;
     expect(toggle).toBeTruthy();
+    expect(toggle.tagName).toBe("SUMMARY");
+    expect(folded.tagName).toBe("DETAILS");
+    expect(folded.open).toBe(false);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(folded.getAttribute("data-anser-folded-quote")).toBe("collapsed");
-    expect(folded.textContent).toContain("---- Replied Message ----");
-    expect(folded.textContent).toContain("Earlier email body");
+    expect(toggle.querySelector(".anser-quote-label-show")?.textContent).toBe(
+      "显示历史会话",
+    );
+    expect(toggle.querySelector(".anser-quote-label-hide")?.textContent).toBe(
+      "收起历史会话",
+    );
+    expect(foldedBody.textContent).toContain("---- Replied Message ----");
+    expect(foldedBody.textContent).toContain("Earlier email body");
     expect(doc.body.textContent).toContain("VGM保函请查收");
 
-    toggle.click();
+    folded.open = true;
+    await Promise.resolve();
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(folded.getAttribute("data-anser-folded-quote")).toBe("expanded");
-    expect(toggle.textContent).toContain("收起历史会话");
+    expect(toggle.getAttribute("aria-label")).toBe("收起历史会话");
     expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(onToggle).toHaveBeenLastCalledWith(true);
 
-    toggle.click();
+    folded.open = false;
+    await Promise.resolve();
     expect(folded.getAttribute("data-anser-folded-quote")).toBe("collapsed");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("显示历史会话");
     expect(onToggle).toHaveBeenCalledTimes(2);
+    expect(onToggle).toHaveBeenLastCalledWith(false);
     dispose();
+  });
+
+  it("lifts wrapped solo separator so separator and trailing history fold together", () => {
+    const doc = htmlDoc(
+      `<div><p>Latest reply.</p></div>` +
+        `<div><div>---- Replied Message ----</div></div>` +
+        `<div><p>Old body</p></div>`,
+    );
+    foldQuotedHistoryInDocument(doc, {
+      showLabel: "显示历史会话",
+      hideLabel: "收起历史会话",
+    });
+
+    const folded = doc.querySelector<HTMLDetailsElement>(
+      "details[data-anser-folded-quote]",
+    )!;
+    expect(folded).toBeTruthy();
+    const foldedBody = folded.querySelector(
+      '[data-anser-folded-quote-body="true"]',
+    )!;
+    expect(foldedBody.textContent).toContain("---- Replied Message ----");
+    expect(foldedBody.textContent).toContain("Old body");
+    expect(doc.body.textContent).toContain("Latest reply.");
+  });
+
+  it("does not render a toggle for a trailing bare separator with no quoted content", () => {
+    const doc = htmlDoc(
+      `<div><p>Latest reply only.</p></div>` +
+        `<div>---- Original Message ----</div>`,
+    );
+    foldQuotedHistoryInDocument(doc, {
+      showLabel: "Show",
+      hideLabel: "Hide",
+    });
+    expect(doc.querySelector('[data-anser-quote-toggle="true"]')).toBeNull();
   });
 
   it("folds Gmail, Outlook, and Apple Mail quote containers while keeping pure forwards expanded", () => {
@@ -108,5 +163,10 @@ describe("splitPlainQuotedHistory", () => {
 
     const pureQuote = splitPlainQuotedHistory("> Only quoted text\n> Line 2");
     expect(pureQuote.quoted).toBe("");
+
+    const bareTrailingSeparator = splitPlainQuotedHistory(
+      "Latest reply only.\n\n---- Original Message ----\n",
+    );
+    expect(bareTrailingSeparator.quoted).toBe("");
   });
 });
