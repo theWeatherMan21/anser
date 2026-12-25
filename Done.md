@@ -3,6 +3,20 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 23（群发邮件工作台：Excel 多单元格分组识别、预设持久化与逐组发送）
+
+- **Rust 预设持久化与静默批量发送通知**（`src-tauri/src/models.rs`、`src-tauri/src/productivity.rs`、`src-tauri/src/lib.rs`）：
+  - 新增 `BulkRecipientGroup` / `BulkSendPreset` 结构与 `get_bulk_send_presets` / `save_bulk_send_presets` 命令，存入现有 `preferences` 表（`bulk-send-presets`，不升 `SCHEMA_VERSION`），校验非空 ID/名称并保证最多一个默认预设。
+  - `send_mail` 新增可选 `suppress_notification: Option<bool>` 参数，群发时抑制每封独立系统通知，仅在整批结束时汇总提示。
+- **Excel 多单元格解析引擎**（`src/lib/bulk-recipients.ts`）：
+  - 优先解析剪贴板 HTML `<table>`（保留 `<br>`/`<p>`/`<div>` 换行），回退 RFC-4180 TSV（完整支持 Excel 双引号多行单元格与转义引号）。
+  - 默认「每个含邮箱的单元格 = 一组收件人」，支持分号、中英文逗号、空格、斜杠及 `Name <email>` 混排并按邮箱去重；若检测到标准两列「组名 | 邮箱」，自动跳过表头并提取组名。
+  - 支持全局抄送与本组抄送合并去重（自动剔除已在收件人中的地址）及可选 `{{组名}}` / `{{group}}` 占位符替换。
+- **群发邮件工作台**（`src/components/bulk-compose-panel.tsx`、`src/App.tsx`、`src/index.css`、`src/locales/{zh-CN,en}.json`）：
+  - 主导航新增「群发邮件」入口；左侧集中管理预设（选择、快速更新、另存为、设为默认自动加载、删除）、Excel 粘贴区（追加/替换/手动识别）及编号卡片式收件组列表（行内 `<RecipientInput />` 自动补全编辑、搜索筛选、新增/删除/清空、实时发送状态）。
+  - 右侧共用完整邮件编辑区（发件人、可展开全局抄送、主题、`RichEditor` 富文本/纯文本/Markdown/HTML 源码、AI 正文翻译、附件、签名开关、发送间隔 `0.5s/1.5s/3s`）。
+  - 逐组独立发送（独立 `id`）、实时进度条、支持「停止剩余」与一键「重发失败的 X 组」。
+
 ## 2026-12-25 · Batch 22.1（修复历史会话折叠按钮无响应与同步进度条右溢出）
 
 - **历史会话展开按钮改为原生 `<details>`/`<summary>` 纯 CSS 切换**（`src/lib/mail-quote-fold.ts`、`src/components/mail-content.tsx`、`src/lib/mail-html.ts`、`src/lib/mail-translation.ts`）：

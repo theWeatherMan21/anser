@@ -1581,6 +1581,15 @@ export async function call<T = void>(
       case "get_preferences":
         result = readDemoPreferences();
         break;
+      case "get_bulk_send_presets":
+        result = JSON.parse(demoStorage.getItem(key + "-bulk-presets") || "[]");
+        break;
+      case "save_bulk_send_presets":
+        demoStorage.setItem(
+          key + "-bulk-presets",
+          JSON.stringify(args.presets || []),
+        );
+        break;
       case "set_ai_enabled":
       case "set_mail_tabs_enabled":
         demoStorage.setItem(
@@ -1784,6 +1793,7 @@ export async function call<T = void>(
         "list_contacts",
         "sync_auto_contacts",
         "get_preferences",
+        "get_bulk_send_presets",
         "get_interface_language",
         "list_outbox",
         "server_operations",

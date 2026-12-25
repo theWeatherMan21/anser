@@ -160,6 +160,7 @@ import {
   ListFilter,
   Mail as MailIcon,
   MailOpen,
+  Mails,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -263,6 +264,7 @@ import { ShortcutsDialog } from "./components/shortcuts-dialog";
 import { MailActionTooltip } from "./components/mail-action-tooltip";
 import { MailUnsubscribe } from "./components/mail-unsubscribe";
 import { ContactsPanel } from "./components/contacts-panel";
+import { BulkComposePanel } from "./components/bulk-compose-panel";
 import { OutboxPanel } from "./components/outbox-panel";
 import { ArchiveIntegrity } from "./components/archive-integrity";
 import { ArchiveSizeMetric, ArchiveTier } from "./components/archive-tier";
@@ -3830,6 +3832,14 @@ export default function App({
                   <History size={17} className="nav-icon-blue" />
                   <span>{t("outbox.sendHistory")}</span>
                 </Button>
+                <Button
+                  variant="ghost"
+                  className={`nav-item ${page === "bulk" ? "active" : ""}`}
+                  onClick={() => setPage("bulk")}
+                >
+                  <Mails size={17} className="nav-icon-blue" />
+                  <span>{t("bulk.title")}</span>
+                </Button>
               </nav>
               {displayedAccounts.length === 0 ? (
                 <Collapsible
@@ -4575,6 +4585,15 @@ export default function App({
                 }}
               />
             </section>
+          ) : page === "bulk" ? (
+            <BulkComposePanel
+              accounts={data.accounts}
+              defaultAccountId={query.accountId}
+              composeDefaults={composeDefaults}
+              englishQuoteHeader={englishQuoteHeader}
+              onSent={() => void refresh()}
+              onOpenAccountDialog={() => setAccountDialog(true)}
+            />
           ) : page === "outbox" ? (
             <OutboxPanel onDraft={setDraft} />
           ) : page === "rules" ? (

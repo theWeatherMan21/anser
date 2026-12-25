@@ -652,6 +652,61 @@ impl Store {
             .map_err(err)?;
         Ok(())
     }
+
+    pub fn bulk_send_presets(&self) -> Result<Vec<BulkSendPreset>> {
+        let raw: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT data FROM preferences WHERE key='bulk-send-presets'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        raw.map(|data| serde_json::from_str(&data).map_err(err))
+            .unwrap_or(Ok(Vec::new()))
+    }
+
+    pub fn save_bulk_send_presets(&self, presets: &[BulkSendPreset]) -> Result<()> {
+        let mut normalized = Vec::with_capacity(presets.len());
+        let mut seen_default = false;
+        let now = chrono::Utc::now().to_rfc3339();
+        for item in presets {
+            let id = item.id.trim();
+            if id.is_empty() {
+                return Err("群发预设 ID 不能为空".into());
+            }
+            let name = item.name.trim();
+            if name.is_empty() {
+                return Err("群发预设名称不能为空".into());
+            }
+            let is_default = item.is_default && !seen_default;
+            if is_default {
+                seen_default = true;
+            }
+            normalized.push(BulkSendPreset {
+                id: id.into(),
+                name: name.into(),
+                account_id: item.account_id.trim().into(),
+                global_cc: item.global_cc.trim().into(),
+                groups: item.groups.clone(),
+                is_default,
+                updated_at: if item.updated_at.trim().is_empty() {
+                    now.clone()
+                } else {
+                    item.updated_at.clone()
+                },
+            });
+        }
+        let encoded = serde_json::to_string(&normalized).map_err(err)?;
+        self.db()?
+            .execute(
+                "INSERT INTO preferences(key,data) VALUES('bulk-send-presets',?1) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+                [encoded],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -715,5 +770,68 @@ mod auto_contacts_tests {
         assert!(!after_delete
             .iter()
             .any(|c| c.email.eq_ignore_ascii_case("a.czapnik@terramar.pl")));
+    }
+}
+
+#[cfg(test)]
+mod bulk_preset_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_send_presets_roundtrip_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+
+        assert!(store.bulk_send_presets().unwrap().is_empty());
+
+        let presets = vec![
+            BulkSendPreset {
+                id: "p1".into(),
+                name: "  Europe Agents  ".into(),
+                account_id: "acc1".into(),
+                global_cc: "ops@example.com".into(),
+                groups: vec![BulkRecipientGroup {
+                    id: "g1".into(),
+                    name: "Poland".into(),
+                    to: "a@pl.example, b@pl.example".into(),
+                    cc: "mgr@pl.example".into(),
+                }],
+                is_default: true,
+                updated_at: String::new(),
+            },
+            BulkSendPreset {
+                id: "p2".into(),
+                name: "Asia Agents".into(),
+                account_id: "acc1".into(),
+                global_cc: String::new(),
+                groups: vec![],
+                is_default: true,
+                updated_at: "2026-12-25T00:00:00Z".into(),
+            },
+        ];
+
+        store.save_bulk_send_presets(&presets).unwrap();
+        let loaded = store.bulk_send_presets().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Europe Agents");
+        assert!(loaded[0].is_default);
+        assert!(!loaded[0].updated_at.is_empty());
+        assert!(!loaded[1].is_default, "only one default preset allowed");
+        assert_eq!(loaded[0].groups[0].name, "Poland");
+        assert_eq!(loaded[0].groups[0].to, "a@pl.example, b@pl.example");
+
+        let err_empty_name = store.save_bulk_send_presets(&[BulkSendPreset {
+            id: "p3".into(),
+            name: "   ".into(),
+            ..Default::default()
+        }]);
+        assert!(err_empty_name.is_err());
+
+        let err_empty_id = store.save_bulk_send_presets(&[BulkSendPreset {
+            id: " ".into(),
+            name: "Valid Name".into(),
+            ..Default::default()
+        }]);
+        assert!(err_empty_id.is_err());
     }
 }

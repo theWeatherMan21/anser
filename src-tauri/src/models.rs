@@ -612,6 +612,35 @@ pub enum FolderRole {
     Important,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkRecipientGroup {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub cc: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSendPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub global_cc: String,
+    #[serde(default)]
+    pub groups: Vec<BulkRecipientGroup>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

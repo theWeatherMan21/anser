@@ -499,3 +499,20 @@ export interface AppleMailRuleCandidate {
   warnings: string[];
   importable: boolean;
 }
+
+export interface BulkRecipientGroup {
+  id: string;
+  name: string;
+  to: string;
+  cc: string;
+}
+
+export interface BulkSendPreset {
+  id: string;
+  name: string;
+  accountId: string;
+  globalCc: string;
+  groups: BulkRecipientGroup[];
+  isDefault: boolean;
+  updatedAt: string;
+}

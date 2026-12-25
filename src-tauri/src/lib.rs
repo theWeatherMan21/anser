@@ -1061,6 +1061,20 @@ fn get_preferences(state: tauri::State<AppState>) -> Result<Preferences> {
     state.store.preferences()
 }
 #[tauri::command]
+fn get_bulk_send_presets(state: tauri::State<AppState>) -> Result<Vec<BulkSendPreset>> {
+    state.store.bulk_send_presets()
+}
+#[tauri::command]
+async fn save_bulk_send_presets(
+    state: tauri::State<'_, AppState>,
+    presets: Vec<BulkSendPreset>,
+) -> Result<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.save_bulk_send_presets(&presets))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
 fn reading_cache_status(state: tauri::State<AppState>) -> Result<read_cache::ReadingCacheStatus> {
     read_cache::status(&state.store)
 }
@@ -2191,6 +2205,7 @@ async fn send_mail(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
     draft: Compose,
+    suppress_notification: Option<bool>,
 ) -> Result<String> {
     let store = state.store.clone();
     let send_gate = state.send_gate.clone();
@@ -2202,7 +2217,9 @@ async fn send_mail(
             }
             network::send(&store, &draft)
         });
-        notifications::sent(&store, &app, &draft, &result, false);
+        if !suppress_notification.unwrap_or(false) {
+            notifications::sent(&store, &app, &draft, &result, false);
+        }
         let _ = app.emit("mail-updated", ());
         result
     })
@@ -3995,6 +4012,8 @@ pub fn run() {
             open_mail_reminder,
             translation::clear_translation_cache,
             get_preferences,
+            get_bulk_send_presets,
+            save_bulk_send_presets,
             reading_cache_status,
             clear_reading_cache,
             get_interface_language,
