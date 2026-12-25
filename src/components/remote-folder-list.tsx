@@ -203,7 +203,12 @@ export const RemoteFolderList = memo(function RemoteFolderList({
   const formatLabel = (text: string) =>
     accountPrefix ? `${accountPrefix} - ${text}` : text;
   const starred = !hasFlagged && onSelectStarred && (
-    <div className="remote-folder-row" key="virtual-starred">
+    <div
+      className="remote-folder-row"
+      key="virtual-starred"
+      data-mail-drop-kind="starred"
+      data-mail-drop-label={formatLabel(t("common.starredMail"))}
+    >
       <span className="folder-toggle-space" />
       <ContextMenu>
         <ContextMenuTrigger asChild>
@@ -396,18 +401,29 @@ function FolderBranch({
   }, [activePath]);
   const dropClass =
     dropAt?.path === node.path ? ` drop-${dropAt.place}` : "";
+  const dropKind = flagged ? "starred" : node.folder ? "remote" : undefined;
   const row = (
     <div
       className={`remote-folder-row${dragPath === node.path ? " is-dragging" : ""}${dropClass}`}
       data-folder-path={node.path}
       data-folder-parent={parentPath}
       data-folder-reorder={node.folder || hasChildren ? "true" : undefined}
+      data-mail-drop-kind={dropKind}
+      data-mail-drop-account={dropKind === "remote" ? node.folder?.accountId : undefined}
+      data-mail-drop-folder={dropKind === "remote" ? node.folder?.name : undefined}
+      data-mail-drop-label={displayLabel}
+      data-mail-drop-selectable={
+        dropKind === "remote" ? String(Boolean(node.folder?.selectable)) : undefined
+      }
+      data-mail-drop-error={dropKind === "remote" ? String(Boolean(syncError)) : undefined}
+      data-mail-drag-expand={hasChildren && !open ? "folder" : undefined}
     >
       {hasChildren ? (
         <CollapsibleTrigger asChild>
           <Button
             variant="ghost"
             size="icon-xs"
+            data-mail-drag-expand-trigger="true"
             aria-label={t("server.folder.folder", {
               value0: open
                 ? t("reader.recipients.collapse")

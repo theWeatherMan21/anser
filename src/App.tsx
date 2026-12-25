@@ -10,6 +10,15 @@ import {
   needsPreviewBackfill,
   shouldReplacePreview,
 } from "./lib/mail-preview";
+import {
+  computeCmdClickSelection,
+  computeRangeSelection,
+  evaluateMailDrop,
+  findDragExpandElement,
+  findMailDropTarget,
+  type MailDropTarget,
+} from "./lib/mail-drag";
+import { directorySource } from "./lib/server-destinations";
 import { DesktopTitlebar } from "./components/desktop-titlebar";
 import {
   createMailListTimeFormatter,
@@ -137,6 +146,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
@@ -150,8 +160,10 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   FileText,
   Folder,
+  FolderInput as FolderInputIcon,
   FolderPlus,
   GripVertical,
   HardDrive,
@@ -677,6 +689,37 @@ export default function App({
   const navigationRequest = useRef(0);
   const navigationPending = useRef(false);
   const shortcutMutationPending = useRef(false);
+  const selectionAnchorRef = useRef<string | null>(null);
+  const selectionCursorRef = useRef<string | null>(null);
+  const suppressedMailClickRef = useRef(false);
+  const mailDragFloatingRef = useRef<HTMLDivElement>(null);
+  const [mailDrag, setMailDrag] = useState<{
+    mails: Mail[];
+    ids: string[];
+    x: number;
+    y: number;
+    copyMode: boolean;
+    targetLabel: string;
+    targetMode:
+      | "move"
+      | "copy"
+      | "local-folder"
+      | "archive"
+      | "star"
+      | "trash"
+      | "tag"
+      | null;
+    targetValid: boolean;
+  } | null>(null);
+  const mailDragSessionRef = useRef<{
+    cleanup: (() => void) | null;
+  } | null>(null);
+  useEffect(
+    () => () => {
+      mailDragSessionRef.current?.cleanup?.();
+    },
+    [],
+  );
   const dataScope = useRef("");
   const [navigationLoading, setNavigationLoading] = useState(false);
   const [shortcutsDialogOpen, setShortcutsDialogOpen] = useState(false);
@@ -1863,6 +1906,88 @@ export default function App({
         )
       )
         return;
+      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (checked.length > 0) {
+          e.preventDefault();
+          setChecked([]);
+        }
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key.toLowerCase() === "a" || e.code === "KeyA")
+      ) {
+        if (
+          page === "mail" &&
+          data.messages.length > 0 &&
+          !target?.closest(".reader")
+        ) {
+          e.preventDefault();
+          setChecked(data.messages.map((m) => m.id));
+        }
+        return;
+      }
+      if (
+        e.key === " " &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        page === "mail" &&
+        selected &&
+        !target?.closest(
+          'button:not(.mail-row-main), a, [role="checkbox"], [role="switch"]',
+        )
+      ) {
+        const reader = readerRef.current;
+        if (reader && reader.scrollHeight > reader.clientHeight + 4) {
+          e.preventDefault();
+          const step = Math.max(240, Math.round(reader.clientHeight * 0.85));
+          reader.scrollBy({
+            top: e.shiftKey ? -step : step,
+            behavior: "smooth",
+          });
+          return;
+        }
+      }
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        ["ArrowUp", "ArrowDown"].includes(e.key)
+      ) {
+        if (page !== "mail" || !data.messages.length) return;
+        const delta = e.key === "ArrowUp" ? -1 : 1;
+        const currentAnchor =
+          selectionAnchorRef.current || selected || data.messages[0].id;
+        if (!selectionAnchorRef.current)
+          selectionAnchorRef.current = currentAnchor;
+        const currentCursor = selectionCursorRef.current || currentAnchor;
+        const idx = data.messages.findIndex((m) => m.id === currentCursor);
+        const nextIdx =
+          idx < 0
+            ? 0
+            : Math.max(0, Math.min(data.messages.length - 1, idx + delta));
+        const targetId = data.messages[nextIdx]?.id;
+        if (targetId) {
+          e.preventDefault();
+          selectionCursorRef.current = targetId;
+          setChecked(
+            computeRangeSelection(data.messages, currentAnchor, targetId),
+          );
+          const escapedId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(targetId)
+              : targetId.replace(/["\\]/g, "\\$&");
+          const rowEl = document.querySelector<HTMLElement>(
+            `.mail-rows .mail-row[data-mail-id="${escapedId}"]`,
+          );
+          rowEl?.scrollIntoView?.({ block: "nearest" });
+        }
+        return;
+      }
       if (
         !e.metaKey &&
         !e.ctrlKey &&
@@ -1876,10 +2001,21 @@ export default function App({
           )
         )
           return;
-        if (page !== "mail" || !selected) return;
+        if (page !== "mail") return;
+        if (!selected) {
+          if (data.messages.length > 0) {
+            e.preventDefault();
+            const first = data.messages[0];
+            selectionAnchorRef.current = first.id;
+            selectionCursorRef.current = first.id;
+            void openMail(first);
+          }
+          return;
+        }
         const direction = e.key === "ArrowUp" ? "previous" : "next";
         if (canNavigate(direction)) {
           e.preventDefault();
+          if (checked.length > 0) setChecked([]);
           void navigateReading(direction);
         }
         return;
@@ -2537,6 +2673,18 @@ export default function App({
       };
     setHeaderMail(m);
     setSelected(m.id);
+    selectionAnchorRef.current = m.id;
+    selectionCursorRef.current = m.id;
+    requestAnimationFrame(() => {
+      const escapedId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(m.id)
+          : m.id.replace(/["\\]/g, "\\$&");
+      const rowEl = document.querySelector<HTMLElement>(
+        `.mail-rows .mail-row[data-mail-id="${escapedId}"]`,
+      );
+      rowEl?.scrollIntoView?.({ block: "nearest" });
+    });
     try {
       const mode = query.listMode;
       // 已读单封邮件直接跳过冗余的 mail_conversation 与整表 refresh；
@@ -3617,22 +3765,34 @@ export default function App({
             ? t("common.starredMail")
             : activeAccount?.name) ||
           viewNames[query.view];
-  const nav = (view: string, Icon: typeof Inbox, count?: number) => (
-    <Button
-      variant="ghost"
-      className={`nav-item ${page === "mail" && query.view === view && !query.accountId && !query.folder && !query.tag ? "active" : ""}`}
-      onClick={() => navigate(view)}
-      key={view}
-    >
-      <Icon size={16} className={`nav-icon nav-icon-${view}`} />
-      <span>{viewNames[view]}</span>
-      {!!count && (
-        <em className={view === "all" ? "nav-unread-count" : "nav-total-count"}>
-          {count}
-        </em>
-      )}
-    </Button>
-  );
+  const nav = (view: string, Icon: typeof Inbox, count?: number) => {
+    const dropKind =
+      view === "starred"
+        ? "starred"
+        : view === "local"
+          ? "archive"
+          : view === "trash"
+            ? "trash"
+            : undefined;
+    return (
+      <Button
+        variant="ghost"
+        className={`nav-item ${page === "mail" && query.view === view && !query.accountId && !query.folder && !query.tag ? "active" : ""}`}
+        onClick={() => navigate(view)}
+        key={view}
+        data-mail-drop-kind={dropKind}
+        data-mail-drop-label={dropKind ? viewNames[view] : undefined}
+      >
+        <Icon size={16} className={`nav-icon nav-icon-${view}`} />
+        <span>{viewNames[view]}</span>
+        {!!count && (
+          <em className={view === "all" ? "nav-unread-count" : "nav-total-count"}>
+            {count}
+          </em>
+        )}
+      </Button>
+    );
+  };
   const activeMailBase =
     detail?.mail.id === selected
       ? detail.mail
@@ -3685,6 +3845,408 @@ export default function App({
     return map;
   }, [data.accounts]);
   const checkedSet = useMemo(() => new Set(checked), [checked]);
+  const mailDragIdSet = useMemo(
+    () => new Set(mailDrag?.ids ?? []),
+    [mailDrag?.ids],
+  );
+  const foldersByAccountId = useMemo(() => {
+    const map = new Map<string, RemoteFolder[]>();
+    for (const folder of serverFolders) {
+      const list = map.get(folder.accountId);
+      if (list) list.push(folder);
+      else map.set(folder.accountId, [folder]);
+    }
+    for (const [accountId, folders] of Object.entries(loadedFolders)) {
+      if (folders.length) map.set(accountId, folders);
+    }
+    return map;
+  }, [loadedFolders, serverFolders]);
+  async function transferMailsToServerFolder(
+    ids: string[],
+    accountId: string,
+    targetFolder: string,
+    kind: "move" | "copy",
+    targetLabel?: string,
+  ) {
+    if (!ids.length) return;
+    if (demo) {
+      toast.info(t("demo.modeNotPerformServer"));
+      return;
+    }
+    const mailPool = new Map<string, Mail>();
+    for (const item of dataRef.current.messages) mailPool.set(item.id, item);
+    if (detail?.mail) mailPool.set(detail.mail.id, detail.mail);
+    const targets = ids
+      .map((id) => mailPool.get(id))
+      .filter((item): item is Mail => !!item && item.accountId === accountId);
+    if (!targets.length) {
+      toast.warning(t("mail.drag.crossAccountBlocked"));
+      return;
+    }
+    const accountFolders = foldersByAccountId.get(accountId) ?? [];
+    const resolvedLabel =
+      targetLabel ||
+      accountFolders.find((f) => f.name === targetFolder)?.displayName ||
+      targetFolder;
+    let queued = 0;
+    let skipped = 0;
+    let lastError = "";
+    for (const mail of targets) {
+      try {
+        const sources = await call<string[]>("copy_sources", { id: mail.id });
+        let source: string;
+        try {
+          source = directorySource(
+            mail,
+            sources,
+            accountFolders,
+            queryRef.current.view,
+            queryRef.current.remoteFolder,
+          );
+        } catch (err) {
+          if (sources.length === 1) source = sources[0];
+          else if (mail.sourceFolder && sources.includes(mail.sourceFolder))
+            source = mail.sourceFolder;
+          else throw err;
+        }
+        if (
+          kind === "move" &&
+          source.toLowerCase() === targetFolder.toLowerCase()
+        ) {
+          skipped++;
+          continue;
+        }
+        await call(
+          kind === "move" ? "queue_server_move" : "queue_server_copy",
+          {
+            id: mail.id,
+            source,
+            target: targetFolder,
+          },
+        );
+        queued++;
+      } catch (e) {
+        lastError = String(e);
+      }
+    }
+    if (queued > 0) {
+      toast.success(
+        t(
+          kind === "move"
+            ? "mail.drag.queuedMoveToast"
+            : "mail.drag.queuedCopyToast",
+          { value0: queued, value1: resolvedLabel },
+        ),
+        {
+          action: {
+            label: t("reader.viewTasks"),
+            onClick: () => {
+              setSettingsSection("tasks");
+              setPage("settings");
+            },
+          },
+        },
+      );
+      if (checked.length > 0 && ids.length >= checked.length) setChecked([]);
+    } else if (lastError) {
+      toast.error(lastError);
+    } else if (skipped > 0) {
+      toast.info(t("mail.drag.alreadyInFolder", { value0: resolvedLabel }));
+    }
+  }
+  async function applyTagToMails(ids: string[], tag: string) {
+    if (!ids.length || !tag) return;
+    try {
+      let allIds = ids;
+      if (grouped) {
+        const threads = await Promise.all(
+          ids.map((id) => call<Mail[]>("mail_conversation", { id })),
+        );
+        allIds = [...new Set(threads.flat().map((m) => m.id))];
+      }
+      await Promise.all(
+        allIds.map((id) =>
+          call("set_mail_tag", { id, name: tag, enabled: true }),
+        ),
+      );
+      await refresh();
+      toast.success(
+        t("mail.drag.taggedToast", { value0: ids.length, value1: tag }),
+      );
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
+  function executeMailDrop(
+    target: MailDropTarget,
+    mails: Mail[],
+    copyMode: boolean,
+  ) {
+    const evalResult = evaluateMailDrop(
+      target,
+      mails,
+      copyMode,
+      queryRef.current.remoteFolder,
+    );
+    if (!evalResult.valid || !evalResult.eligibleMails.length) return;
+    const ids = evalResult.eligibleMails.map((m) => m.id);
+    switch (target.kind) {
+      case "remote":
+        if (target.accountId && target.folder) {
+          void transferMailsToServerFolder(
+            ids,
+            target.accountId,
+            target.folder,
+            copyMode ? "copy" : "move",
+            target.label,
+          );
+        }
+        break;
+      case "local-folder":
+        if (target.folder) {
+          void mutate(ids, "folder", target.folder, grouped);
+          if (checked.length > 0) setChecked([]);
+        }
+        break;
+      case "archive":
+        void queueArchives(ids, grouped);
+        if (checked.length > 0) setChecked([]);
+        break;
+      case "starred":
+        void mutate(ids, "star", "true", grouped);
+        if (checked.length > 0) setChecked([]);
+        break;
+      case "trash":
+        void mutate(ids, "trash", "true", grouped);
+        if (checked.length > 0) setChecked([]);
+        break;
+      case "tag":
+        if (target.tag) {
+          void applyTagToMails(ids, target.tag);
+          if (checked.length > 0) setChecked([]);
+        }
+        break;
+    }
+  }
+  function beginMailDrag(event: ReactPointerEvent<HTMLElement>, mail: Mail) {
+    if (
+      !event.isPrimary ||
+      event.pointerType === "touch" ||
+      event.button !== 0
+    )
+      return;
+    const el = event.target as Element | null;
+    if (el?.closest('.row-check, [role="checkbox"]')) return;
+    mailDragSessionRef.current?.cleanup?.();
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const pointerId = event.pointerId;
+    let active = false;
+    let draggedMails: Mail[] = [];
+    let draggedIds: string[] = [];
+    let lastX = startX;
+    let lastY = startY;
+    let copyMode = event.altKey;
+    let hoveredEl: HTMLElement | null = null;
+    let hoveredTarget: MailDropTarget | null = null;
+    let lastTargetKey = "";
+    let expandEl: HTMLElement | null = null;
+    let expandTimer: number | null = null;
+
+    const clearExpandTimer = () => {
+      if (expandTimer !== null) {
+        window.clearTimeout(expandTimer);
+        expandTimer = null;
+      }
+      expandEl = null;
+    };
+    const clearHovered = () => {
+      if (hoveredEl) {
+        delete hoveredEl.dataset.mailDropActive;
+        hoveredEl = null;
+      }
+      hoveredTarget = null;
+    };
+    const updateHit = (clientX: number, clientY: number, alt: boolean) => {
+      lastX = clientX;
+      lastY = clientY;
+      copyMode = alt;
+      if (mailDragFloatingRef.current) {
+        mailDragFloatingRef.current.style.transform = `translate3d(${clientX + 14}px, ${clientY + 12}px, 0)`;
+      }
+      const expandCandidate = findDragExpandElement(clientX, clientY);
+      if (expandCandidate !== expandEl) {
+        clearExpandTimer();
+        if (expandCandidate) {
+          expandEl = expandCandidate;
+          expandTimer = window.setTimeout(() => {
+            if (!active || expandEl !== expandCandidate) return;
+            const kind = expandCandidate.dataset.mailDragExpand;
+            if (kind === "account") {
+              const accId = expandCandidate.dataset.mailDragExpandAccount;
+              if (accId) {
+                setCollapsedAccounts((prev) =>
+                  prev.filter((id) => id !== accId),
+                );
+              }
+            } else if (kind === "folder") {
+              const trigger = expandCandidate.querySelector<HTMLElement>(
+                '[data-mail-drag-expand-trigger="true"]',
+              );
+              trigger?.click();
+            }
+            clearExpandTimer();
+          }, 480);
+        }
+      }
+
+      const target = findMailDropTarget(clientX, clientY);
+      if (hoveredEl && hoveredEl !== target?.element) {
+        delete hoveredEl.dataset.mailDropActive;
+      }
+      hoveredTarget = target;
+      hoveredEl = target?.element ?? null;
+
+      let targetLabel = "";
+      let targetMode:
+        | "move"
+        | "copy"
+        | "local-folder"
+        | "archive"
+        | "star"
+        | "trash"
+        | "tag"
+        | null = null;
+      let targetValid = false;
+
+      if (target) {
+        const res = evaluateMailDrop(
+          target,
+          draggedMails,
+          copyMode,
+          queryRef.current.remoteFolder,
+        );
+        targetValid = res.valid;
+        targetMode = res.mode;
+        targetLabel = target.label;
+        target.element.dataset.mailDropActive = res.valid
+          ? res.mode === "copy"
+            ? "copy"
+            : "valid"
+          : "invalid";
+      }
+
+      const nextKey = `${copyMode ? 1 : 0}|${targetValid ? 1 : 0}|${targetMode ?? ""}|${targetLabel}`;
+      if (nextKey !== lastTargetKey) {
+        lastTargetKey = nextKey;
+        setMailDrag({
+          mails: draggedMails,
+          ids: draggedIds,
+          x: clientX + 14,
+          y: clientY + 12,
+          copyMode,
+          targetLabel,
+          targetMode,
+          targetValid,
+        });
+      }
+    };
+
+    const cleanup = () => {
+      clearExpandTimer();
+      clearHovered();
+      delete document.body.dataset.mailDragging;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKey);
+      mailDragSessionRef.current = null;
+    };
+
+    const finish = (cancelled: boolean) => {
+      const wasActive = active;
+      const dropTarget = hoveredTarget;
+      const finalCopy = copyMode;
+      const finalMails = draggedMails;
+      active = false;
+      cleanup();
+      setMailDrag(null);
+      if (wasActive) {
+        suppressedMailClickRef.current = true;
+        window.setTimeout(() => {
+          suppressedMailClickRef.current = false;
+        }, 0);
+        if (!cancelled && dropTarget && finalMails.length) {
+          executeMailDrop(dropTarget, finalMails, finalCopy);
+        }
+      }
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (!active) {
+        if (
+          Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 6
+        )
+          return;
+        active = true;
+        const currentChecked = checked;
+        if (currentChecked.length > 0 && currentChecked.includes(mail.id)) {
+          const checkedLookup = new Set(currentChecked);
+          draggedMails = dataRef.current.messages.filter((item) =>
+            checkedLookup.has(item.id),
+          );
+          if (!draggedMails.length) draggedMails = [mail];
+        } else {
+          draggedMails = [mail];
+        }
+        draggedIds = draggedMails.map((item) => item.id);
+        document.body.dataset.mailDragging = "true";
+        lastTargetKey = "";
+        setMailDrag({
+          mails: draggedMails,
+          ids: draggedIds,
+          x: moveEvent.clientX + 14,
+          y: moveEvent.clientY + 12,
+          copyMode: moveEvent.altKey,
+          targetLabel: "",
+          targetMode: null,
+          targetValid: false,
+        });
+      }
+      moveEvent.preventDefault();
+      updateHit(moveEvent.clientX, moveEvent.clientY, moveEvent.altKey);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      if (active) upEvent.preventDefault();
+      finish(false);
+    };
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      finish(true);
+    };
+    const onKey = (keyEvent: KeyboardEvent) => {
+      if (!active) return;
+      if (keyEvent.key === "Escape") {
+        keyEvent.preventDefault();
+        finish(true);
+        return;
+      }
+      if (keyEvent.key === "Alt") {
+        updateHit(lastX, lastY, keyEvent.altKey);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKey);
+    mailDragSessionRef.current = { cleanup };
+  }
   const remoteFolderByKey = useMemo(() => {
     const map = new Map<string, RemoteFolder>();
     for (const folder of serverFolders) {
@@ -3710,20 +4272,76 @@ export default function App({
   });
   mailListRowActionsRef.current = {
     openMail: (m) => void openMail(m),
-    toggleChecked: (id, v) =>
+    clickMail: (m, event: ReactMouseEvent<HTMLElement>) => {
+      if (suppressedMailClickRef.current) return;
+      if (event.metaKey || event.ctrlKey) {
+        event.preventDefault();
+        setChecked((prev) =>
+          computeCmdClickSelection(prev, selectionRef.current, m.id),
+        );
+        selectionAnchorRef.current = m.id;
+        selectionCursorRef.current = m.id;
+        return;
+      }
+      if (event.shiftKey) {
+        event.preventDefault();
+        const anchor = selectionAnchorRef.current || selectionRef.current || m.id;
+        if (!selectionAnchorRef.current) selectionAnchorRef.current = anchor;
+        selectionCursorRef.current = m.id;
+        setChecked(computeRangeSelection(dataRef.current.messages, anchor, m.id));
+        return;
+      }
+      if (checked.length > 0) setChecked([]);
+      selectionAnchorRef.current = m.id;
+      selectionCursorRef.current = m.id;
+      void openMail(m);
+    },
+    doubleClickMail: (m, event: ReactMouseEvent<HTMLElement>) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      if (selectionRef.current !== m.id) void openMail(m);
+      setReaderExpanded((v) => !v);
+    },
+    beginMailDrag,
+    getSelectedIds: () => (checked.length > 0 ? checked : []),
+    toggleChecked: (id, v) => {
+      selectionAnchorRef.current = id;
+      selectionCursorRef.current = id;
       setChecked((ids) =>
         v ? (ids.includes(id) ? ids : [...ids, id]) : ids.filter((x) => x !== id),
+      );
+    },
+    mutate: (ids, field, value, whole = false) =>
+      void mutate(ids, field, value, whole),
+    openTagManager: (m, useSelection = false) => {
+      if (useSelection && checked.length > 1) {
+        const selectedMails = dataRef.current.messages.filter((item) =>
+          checkedSet.has(item.id),
+        );
+        openTagManager(checked, grouped, selectedMails);
+        return;
+      }
+      openTagManager([m.id], grouped, [m]);
+    },
+    queueArchive: (id, useSelection = false) =>
+      void queueArchives(
+        useSelection && checked.length > 1 ? checked : [id],
+        useSelection && checked.length > 1 ? grouped : false,
       ),
-    mutate: (ids, field, value) => void mutate(ids, field, value),
-    openTagManager: (m) => openTagManager([m.id], grouped, [m]),
-    queueArchive: (id) => void queueArchives([id]),
     exportMail: (m) => void exportMail(m),
     printListed: (m) => void printListed(m),
-    openMoveFolder: (m) => {
+    openMoveFolder: (m, useSelection = false) => {
+      if (useSelection && checked.length > 1) {
+        setMoveIds(checked);
+        setMoveThreads(grouped);
+        setMoveFolder("");
+        return;
+      }
       setMoveIds([m.id]);
       setMoveThreads(false);
       setMoveFolder(m.localFolder);
     },
+    serverTransfer: (ids, accountId, targetFolder, kind) =>
+      void transferMailsToServerFolder(ids, accountId, targetFolder, kind),
     compose: (m, forward, all) => compose(m, forward, all),
   };
   const activeConversationId = grouped ? detail?.mail.conversationId || "" : "";
@@ -4035,6 +4653,10 @@ export default function App({
                           <ContextMenuTrigger asChild>
                             <div
                               className={`account-section-header${accountActive ? " is-active" : ""}`}
+                              data-mail-drag-expand={
+                                !accountOpen ? "account" : undefined
+                              }
+                              data-mail-drag-expand-account={a.id}
                               onPointerDown={(event) =>
                                 beginAccountDrag(event, "sidebar", a.id)
                               }
@@ -4241,6 +4863,9 @@ export default function App({
                           className={`nav-item folder-item ${query.folder === f && page === "mail" ? "active" : ""}`}
                           title={f}
                           onClick={() => navigate("local", "", f)}
+                          data-mail-drop-kind="local-folder"
+                          data-mail-drop-folder={f}
+                          data-mail-drop-label={f}
                         >
                           <Folder size={16} />
                           <span>{f}</span>
@@ -4371,6 +4996,9 @@ export default function App({
                           onClick={() =>
                             navigate("all", "", "", "", false, "", tag)
                           }
+                          data-mail-drop-kind="tag"
+                          data-mail-drop-tag={tag}
+                          data-mail-drop-label={tag}
                         >
                           <span
                             className={`tag-dot ${tagColorClass(tag)}`}
@@ -5706,10 +6334,13 @@ export default function App({
                                 m.conversationId === activeConversationId)
                             }
                             checked={checkedSet.has(m.id)}
+                            checkedCount={checked.length}
+                            dragging={mailDragIdSet.has(m.id)}
                             grouped={grouped}
                             nonUnread={nonUnread}
                             accountColor={accountColorById.get(m.accountId) ?? 0}
                             archiving={archiving}
+                            serverFolders={foldersByAccountId.get(m.accountId)}
                             formatListTime={formatListTime}
                             actionsRef={mailListRowActionsRef}
                           />
@@ -6876,6 +7507,64 @@ export default function App({
           void refresh();
         }}
       />
+      {mailDrag &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={mailDragFloatingRef}
+            className={`mail-drag-floating${mailDrag.targetValid ? " is-valid" : ""}${mailDrag.targetMode === "copy" ? " is-copy" : ""}`}
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${mailDrag.x}px, ${mailDrag.y}px, 0)`,
+            }}
+          >
+            <div className="mail-drag-floating-head">
+              {mailDrag.targetMode === "copy" ? (
+                <Copy size={13} className="shrink-0" />
+              ) : mailDrag.targetMode === "star" ? (
+                <Star size={13} className="shrink-0" />
+              ) : mailDrag.targetMode === "trash" ? (
+                <Trash2 size={13} className="shrink-0" />
+              ) : mailDrag.targetMode === "tag" ? (
+                <Tag size={13} className="shrink-0" />
+              ) : (
+                <FolderInputIcon size={13} className="shrink-0" />
+              )}
+              <span className="mail-drag-floating-title">
+                {mailDrag.mails.length === 1
+                  ? mailDrag.mails[0].subject || t("outbox.noSubject")
+                  : t("mail.drag.countLabel", {
+                      value0: mailDrag.mails.length,
+                    })}
+              </span>
+              {mailDrag.mails.length > 1 && (
+                <span className="mail-drag-floating-count">
+                  {mailDrag.mails.length}
+                </span>
+              )}
+            </div>
+            {mailDrag.targetValid && mailDrag.targetLabel && (
+              <div className="mail-drag-floating-target">
+                {mailDrag.targetMode === "copy"
+                  ? t("mail.drag.hintCopyTo", { value0: mailDrag.targetLabel })
+                  : mailDrag.targetMode === "star"
+                    ? t("mail.drag.hintStar")
+                    : mailDrag.targetMode === "trash"
+                      ? t("mail.drag.hintTrash")
+                      : mailDrag.targetMode === "archive"
+                        ? t("mail.drag.hintArchive")
+                        : mailDrag.targetMode === "tag"
+                          ? t("mail.drag.hintTag", {
+                              value0: mailDrag.targetLabel,
+                            })
+                          : t("mail.drag.hintMoveTo", {
+                              value0: mailDrag.targetLabel,
+                            })}
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
       {accountDrag &&
         typeof document !== "undefined" &&
         (() => {

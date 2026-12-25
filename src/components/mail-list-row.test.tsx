@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { MailListRow, type MailListRowActions } from "./mail-list-row";
-import type { Mail } from "@/lib/types";
+import type { Mail, RemoteFolder } from "@/lib/types";
 
 function makeMail(overrides: Partial<Mail> = {}): Mail {
   return {
@@ -113,6 +113,97 @@ it("renders thread fill, pinned indicator, paperclip/count on subject row, and p
   expect(pinnedRow.classList.contains("is-pinned")).toBe(true);
   expect(pinnedRow.classList.contains("is-thread")).toBe(false);
   expect(host.querySelector(".row-pin-icon")).toBeTruthy();
+
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+it("supports double-click, Cmd/Shift click forwarding, trackpad swipe, and multi-select server move submenu", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const actions: MailListRowActions = {
+    ...makeActions(),
+    clickMail: vi.fn(),
+    doubleClickMail: vi.fn(),
+    getSelectedIds: () => ["m-1", "m-2"],
+    serverTransfer: vi.fn(),
+  };
+  const actionsRef = { current: actions };
+  const serverFolders: RemoteFolder[] = [
+    {
+      accountId: "a-1",
+      name: "INBOX",
+      displayName: "收件箱",
+      delimiter: "/",
+      selectable: true,
+      roles: ["inbox"],
+      syncError: "",
+    },
+    {
+      accountId: "a-1",
+      name: "Archive",
+      displayName: "归档",
+      delimiter: "/",
+      selectable: true,
+      roles: ["archive"],
+      syncError: "",
+    },
+  ];
+
+  await act(async () => {
+    root.render(
+      <MailListRow
+        mail={makeMail({ isRead: true, trashed: false })}
+        selected={false}
+        checked
+        checkedCount={2}
+        grouped
+        nonUnread={false}
+        accountColor={1}
+        archiving={false}
+        serverFolders={serverFolders}
+        formatListTime={() => "09:00"}
+        actionsRef={actionsRef}
+      />,
+    );
+  });
+
+  const row = host.querySelector(".mail-row")!;
+  expect(row.classList.contains("checked")).toBe(true);
+  const mainBtn = host.querySelector<HTMLButtonElement>("button.mail-row-main")!;
+
+  await act(async () => {
+    mainBtn.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, metaKey: true }),
+    );
+  });
+  expect(actions.clickMail).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    mainBtn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  });
+  expect(actions.doubleClickMail).toHaveBeenCalledTimes(1);
+
+  // Trackpad two-finger swipe right (negative deltaX) toggles unread
+  await act(async () => {
+    row.dispatchEvent(
+      new WheelEvent("wheel", { deltaX: -85, deltaY: 0, bubbles: true }),
+    );
+  });
+  expect(actions.mutate).toHaveBeenCalledWith(["m-1"], "read", "false", true);
+
+  // Context menu on multi-selected row applies to all selected IDs
+  await act(async () => {
+    row.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+    );
+  });
+  const menuText = document.body.textContent || "";
+  expect(menuText).toContain("（2 封）");
+  expect(menuText).toContain("移动到服务器文件夹");
+  expect(menuText).toContain("复制到服务器文件夹");
 
   await act(async () => root.unmount());
   host.remove();

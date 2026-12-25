@@ -57,6 +57,12 @@ export function ShortcutsDialog({
       title: t("shortcuts.group.message"),
       items: [
         { label: t("shortcuts.prevNext"), keys: "↑ / ↓" },
+        { label: t("shortcuts.extendSelect"), keys: "⇧↑ / ⇧↓" },
+        { label: t("shortcuts.selectAll"), keys: shortcut("⌘A") },
+        { label: t("shortcuts.multiSelectClick"), keys: shortcut("⌘ / ⇧ + Click") },
+        { label: t("shortcuts.pageReader"), keys: "Space / ⇧Space" },
+        { label: t("shortcuts.dragMoveCopy"), keys: shortcut("Drag / ⌥+Drag") },
+        { label: t("shortcuts.doubleClickFocus"), keys: t("shortcuts.doubleClickKey") },
         { label: t("shortcuts.reply"), keys: mailShortcutKeys.reply },
         { label: t("shortcuts.replyAll"), keys: mailShortcutKeys.replyAll },
         { label: t("shortcuts.forward"), keys: mailShortcutKeys.forward },

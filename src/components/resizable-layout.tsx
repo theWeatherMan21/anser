@@ -94,7 +94,21 @@ function usePreferredPanel(
     preferred.current = panel.current?.getSize().inPixels ?? `${next[first]}%`;
     remember(key, meta.requestedLayout ?? next);
   }
-  return { panel, group, layout, onLayoutChanged };
+  function resetSize() {
+    if (hidden) return;
+    preferred.current = undefined;
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      /* Storage may be unavailable. */
+    }
+    const el = group.current;
+    const size = el?.clientWidth
+      ? Math.max(0, Math.min(initial, el.clientWidth - reserve))
+      : initial;
+    panel.current?.resize(size);
+  }
+  return { panel, group, layout, onLayoutChanged, resetSize };
 }
 
 export function NavigationLayout({
@@ -113,7 +127,7 @@ export function NavigationLayout({
   useEffect(() => {
     if (!isMobile) setOpenMobile(false);
   }, [isMobile, setOpenMobile]);
-  const { panel, group, layout, onLayoutChanged } = usePreferredPanel(
+  const { panel, group, layout, onLayoutChanged, resetSize } = usePreferredPanel(
     "anser-navigation-layout",
     "navigation",
     "workspace",
@@ -189,6 +203,7 @@ export function NavigationLayout({
           aria-label={t("window.layout.resizeNavigationPane")}
           className={`navigation-handle ${hidden ? "handle-hidden" : ""}`}
           disabled={hidden}
+          onDoubleClick={resetSize}
         />
         <ResizablePanel
           id="workspace"
@@ -216,7 +231,7 @@ export function MailLayout({
   expanded: boolean;
 }) {
   const { isMobile } = useSidebar();
-  const { panel, group, layout, onLayoutChanged } = usePreferredPanel(
+  const { panel, group, layout, onLayoutChanged, resetSize } = usePreferredPanel(
     "anser-mail-layout",
     "mail-list",
     "mail-reader",
@@ -269,6 +284,7 @@ export function MailLayout({
         aria-label={t("window.layout.resizeMessageListReading")}
         className={`mail-pane-handle ${expanded ? "handle-hidden" : ""}`}
         disabled={expanded || !!single}
+        onDoubleClick={resetSize}
       />
       <ResizablePanel
         id="mail-reader"

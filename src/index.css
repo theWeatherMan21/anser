@@ -13646,3 +13646,186 @@ body.site-body #root {
   line-height: 1.5;
   color: var(--foreground);
 }
+
+/* ===== Apple Mail Interaction Parity: Drag-and-Drop, Multi-Select & Trackpad Swipe ===== */
+body[data-mail-dragging="true"],
+body[data-mail-dragging="true"] * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+
+.mail-row {
+  overflow: hidden;
+}
+
+.mail-row-surface {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-radius: inherit;
+  will-change: transform;
+}
+
+.mail-row[data-swipe-dir] .mail-row-surface {
+  background: var(--background);
+}
+
+.mail-row[data-swipe-dir].selected .mail-row-surface {
+  background: var(--item-selected-background);
+}
+
+.mail-row-swipe-bg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #fff;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  border-radius: inherit;
+}
+
+.mail-row-swipe-bg.is-left {
+  justify-content: flex-start;
+  background: #007aff;
+}
+
+.mail-row-swipe-bg.is-right {
+  justify-content: flex-end;
+  background: #ff3b30;
+}
+
+.mail-row[data-swipe-dir="right"] .mail-row-swipe-bg.is-left,
+.mail-row[data-swipe-dir="left"] .mail-row-swipe-bg.is-right {
+  opacity: 1;
+}
+
+.mail-row[data-swipe-ready="true"] .mail-row-swipe-bg.is-left {
+  background: #0066d6;
+}
+
+.mail-row[data-swipe-ready="true"] .mail-row-swipe-bg.is-right {
+  background: #d70015;
+}
+
+.mail-row.checked:not(.selected) {
+  background: color-mix(in srgb, var(--primary) 13%, var(--background));
+  border-radius: 8px;
+}
+
+.dark .mail-row.checked:not(.selected) {
+  background: color-mix(in srgb, var(--primary) 22%, var(--background));
+}
+
+.mail-row.is-mail-dragging {
+  opacity: 0.48;
+}
+
+[data-mail-drop-active="valid"] {
+  background: color-mix(in srgb, var(--primary) 18%, transparent) !important;
+  box-shadow: inset 0 0 0 1.5px var(--primary) !important;
+  border-radius: 7px;
+}
+
+[data-mail-drop-active="copy"] {
+  background: color-mix(in srgb, #34c759 18%, transparent) !important;
+  box-shadow: inset 0 0 0 1.5px #34c759 !important;
+  border-radius: 7px;
+}
+
+[data-mail-drop-active="invalid"] {
+  opacity: 0.55;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--destructive) 55%, transparent) !important;
+  border-radius: 7px;
+}
+
+.mail-drag-floating {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  pointer-events: none;
+  max-width: 280px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--popover) 94%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  box-shadow:
+    0 10px 28px rgb(0 0 0 / 18%),
+    0 2px 6px rgb(0 0 0 / 10%);
+  color: var(--foreground);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mail-drag-floating.is-valid {
+  border-color: color-mix(in srgb, var(--primary) 65%, transparent);
+}
+
+.mail-drag-floating.is-copy {
+  border-color: color-mix(in srgb, #34c759 70%, transparent);
+}
+
+.mail-drag-floating-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mail-drag-floating-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-drag-floating-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.mail-drag-floating.is-copy .mail-drag-floating-count {
+  background: #34c759;
+  color: #fff;
+}
+
+.mail-drag-floating-target {
+  font-size: 11px;
+  color: var(--primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-drag-floating.is-copy .mail-drag-floating-target {
+  color: #248a3d;
+}
+
+.dark .mail-drag-floating.is-copy .mail-drag-floating-target {
+  color: #30d158;
+}

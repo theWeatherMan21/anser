@@ -3,6 +3,23 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.2（全面对齐 Apple Mail 交互细节：拖动邮件、直接多选、触控板滑动、右键移动/复制、键盘翻页与分栏复位）
+
+- **邮件拖动到侧边栏（支持单封与多选批量）**（`src/lib/mail-drag.ts`、`src/App.tsx`、`src/components/mail-list-row.tsx`、`src/components/remote-folder-list.tsx`、`src/index.css`）：
+  - 直接从邮件列表拖动单封或已多选邮件到侧边栏任意目标，带 macOS 毛玻璃悬浮预览胶囊与目标高亮框：
+    - 拖到**同账号服务器文件夹**：默认移动（`queue_server_move`），拖动中按住 **`⌥ Option`** 实时切换为**复制**（绿色 `+` 提示、`queue_server_copy`）；跨账号或不可选目录自动拒绝。
+    - 拖到**本地文件夹**（保存在这台设备）：直接本地归类；拖到**全部存档**：加入完整本地保存队列；拖到**星标邮件**：批量标星；拖到**废纸篓**：移入废纸篓；拖到**标签**：批量打标签。
+    - 拖动悬停在已折叠的账号头或父文件夹上约 0.5 秒自动展开；按 `Esc` 可随时取消拖动。
+- **Apple Mail 列表多选、双击与键盘交互**（`src/App.tsx`、`src/components/mail-list-row.tsx`、`src/components/shortcuts-dialog.tsx`）：
+  - 支持 **`⌘+点击`** 点选/取消多选、**`⇧+点击`** 连续范围多选、**`⇧+↑ / ⇧+↓`** 键盘连续扩展多选、**`⌘A`** 全选当前列表（阅读区焦点仍保留正文全选）、**`Esc`** 一键取消多选。
+  - 未选中邮件时按 `↓` 自动选中第一封，方向键切换自动将当前行滚动到视口内；阅读时支持 **`Space` / `⇧+Space`** 正文向下/向上翻页；**双击邮件行**快速切换专注全宽阅读。
+- **macOS 触控板双指左右滑动快捷操作**（`src/components/mail-list-row.tsx`、`src/index.css`）：
+  - 邮件行支持双指右滑切换已读/未读（蓝色提示）、双指左滑移到废纸篓/恢复（红色提示），带防误触与单次手势冷却保护。
+- **右键菜单与分栏细节补齐**（`src/components/mail-list-row.tsx`、`src/components/resizable-layout.tsx`）：
+  - 邮件右键菜单新增 **「移动到服务器文件夹 →」** 与 **「复制到服务器文件夹 →」** 子菜单；在多选行上右键自动对全部已选邮件生效并标注数量。
+  - 双击侧边栏或列表分栏分隔线自动复位默认宽度。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh feature`：`0.2.1-fix4 → 0.2.2`。
+
 ## 2026-12-25 · v0.2.1-fix4（解决同目录重复 UID 误拦规则正文核对、清理陈旧阻塞任务与刷新风暴，并支持执行记录原地重试任务）
 
 - **只读规则正文核对允许同目录多 UID**（`src-tauri/src/archive_jobs.rs`、`src-tauri/src/rule_runs.rs`）：
