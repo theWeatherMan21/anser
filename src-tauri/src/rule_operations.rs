@@ -41,15 +41,26 @@ pub(crate) fn base_rule_id(id: &str) -> String {
     id.split('#').next().unwrap_or(id).to_string()
 }
 
-pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn ensure_history_tables(db: &rusqlite::Connection) -> Result<()> {
+    let has_local_table: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_local_history')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    let has_rule_recent_index: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('rule_executions') WHERE name='rule_execution_rule_recent')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_local_table && has_rule_recent_index {
+        return Ok(());
+    }
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rule_executions(
-        id TEXT PRIMARY KEY,rule_id TEXT NOT NULL,mail_id TEXT NOT NULL,
-        fingerprint TEXT NOT NULL,rule_data TEXT NOT NULL,data TEXT NOT NULL,
-        operation_id TEXT,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL,UNIQUE(rule_id,mail_id,fingerprint));
-        CREATE INDEX IF NOT EXISTS rule_execution_recent ON rule_executions(updated_at);
-        CREATE INDEX IF NOT EXISTS rule_execution_rule_recent ON rule_executions(rule_id, updated_at DESC);
+        "CREATE INDEX IF NOT EXISTS rule_execution_rule_recent ON rule_executions(rule_id, updated_at DESC);
         CREATE TABLE IF NOT EXISTS rule_local_history(
           id TEXT PRIMARY KEY,
           rule_id TEXT NOT NULL,
@@ -69,6 +80,19 @@ pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS rule_local_history_recent ON rule_local_history(updated_at DESC);",
     )
     .map_err(err)
+}
+
+pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rule_executions(
+        id TEXT PRIMARY KEY,rule_id TEXT NOT NULL,mail_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,rule_data TEXT NOT NULL,data TEXT NOT NULL,
+        operation_id TEXT,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,UNIQUE(rule_id,mail_id,fingerprint));
+        CREATE INDEX IF NOT EXISTS rule_execution_recent ON rule_executions(updated_at);",
+    )
+    .map_err(err)?;
+    ensure_history_tables(db)
 }
 fn fingerprint(rule: &Rule) -> Result<String> {
     // Renaming/enabling a rule doesn't create a new remote action.
@@ -346,6 +370,7 @@ impl Store {
         source: &str,
         target: &str,
     ) -> Result<()> {
+        ensure_history_tables(tx)?;
         let now = chrono::Utc::now().to_rfc3339();
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
@@ -433,6 +458,7 @@ impl Store {
     ) -> Result<Vec<RuleExecution>> {
         let cap = limit.unwrap_or(80).clamp(1, 300) as usize;
         let db = self.db()?;
+        ensure_history_tables(&db)?;
         let filter = rule_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -566,6 +592,7 @@ impl Store {
 
     pub fn rule_history_summary(&self) -> Result<Vec<RuleHistorySummary>> {
         let db = self.db()?;
+        ensure_history_tables(&db)?;
         let mut by_rule: std::collections::BTreeMap<String, RuleHistorySummary> =
             std::collections::BTreeMap::new();
         let record = |map: &mut std::collections::BTreeMap<String, RuleHistorySummary>,
@@ -1052,5 +1079,50 @@ mod tests {
                 .any(|e| matches!(e.source.as_str(), "Archive" | "Sent" | "Drafts" | "Trash")),
             "target and system folders must be excluded"
         );
+    }
+
+    #[test]
+    fn store_reopen_recreates_missing_rule_local_history_without_schema_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let a = crate::tests::account();
+        store.save_account(&a).unwrap();
+        store
+            .ingest(&a, "INBOX", "1:1", &crate::tests::raw(), false)
+            .unwrap();
+        // Simulate an existing DB already at SCHEMA_VERSION before rule_local_history existed.
+        store
+            .db()
+            .unwrap()
+            .execute_batch("DROP TABLE rule_local_history;")
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::new(dir.path().into()).unwrap();
+        assert!(reopened.rule_history(None, Some(20)).unwrap().is_empty());
+        assert!(reopened.rule_history_summary().unwrap().is_empty());
+
+        let local_rule = Rule {
+            id: "reopen-local".into(),
+            name: "Reopen Local".into(),
+            account_id: a.id.clone(),
+            enabled: true,
+            mode: "all".into(),
+            conditions: vec![Condition {
+                field: "subject".into(),
+                operator: "contains".into(),
+                value: "invoice".into(),
+            }],
+            actions: Vec::new(),
+            action: "read".into(),
+            destination: String::new(),
+            source_folder: String::new(),
+            stop: false,
+        };
+        reopened.save_rules(&[local_rule]).unwrap();
+        reopened.run_rules().unwrap();
+        let history = reopened.rule_history(Some("reopen-local"), Some(20)).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "completed");
     }
 }

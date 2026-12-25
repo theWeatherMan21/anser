@@ -3,6 +3,13 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.1-fix1（修复老库升级后 `no such table: rule_local_history` 报错）
+
+- **自动补齐规则本地执行记录表与索引**（`src-tauri/src/rule_operations.rs`、`src-tauri/src/store.rs`）：
+  - 根因：`rule_operations::initialize` 仅在 `schema_version < SCHEMA_VERSION` 时运行；未升 `SCHEMA_VERSION` 导致已存在的老库缺少 `rule_local_history` 表与 `rule_execution_rule_recent` 索引。
+  - 修复：新增幂等 `ensure_history_tables(db)`（启动快速校验 `sqlite_schema` 与 `pragma_index_list`，缺失即补齐），在 `Store::new` 启动路径、`rule_operations::initialize` 以及 `record_local_rule_execution_in` / `rule_history` / `rule_history_summary` 中调用，并补充重启自愈单元测试。
+  - 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.1 → 0.2.1-fix1`。
+
 ## 2026-12-25 · v0.2.1（群发组同步至通讯录、规则支持分组条件与「全部文件夹」来源、执行记录操作优化）
 
 - **群发收件组自动同步到通讯录并支持手动管理分组**（`src-tauri/src/models.rs`、`src-tauri/src/productivity.rs`、`src-tauri/src/lib.rs`、`src/components/contacts-panel.tsx`、`src/components/bulk-compose-panel.tsx`、`src/App.tsx`、`src/lib/api.ts`、`src/index.css`）：

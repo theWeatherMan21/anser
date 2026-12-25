@@ -705,6 +705,8 @@ impl Store {
             )
             .map_err(err)?;
         }
+        // 老库已处于当前 SCHEMA_VERSION 时也会补齐 rule_local_history 表与索引。
+        crate::rule_operations::ensure_history_tables(&db)?;
         // 列表投影是否完整是数据不变量，不是 schema 迁移：user_version 已是最新
         // 时上面整段会被跳过，于是「message_listing 被删掉/只写了一半」的库
         // 重新打开也不会自愈。每次打开都做一次 COUNT 对比（走覆盖索引，5.5GB
