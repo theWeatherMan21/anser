@@ -81,7 +81,7 @@ pub(crate) fn proof(db: &rusqlite::Connection, job: &ArchiveJob) -> Result<(Acco
 }
 pub(crate) struct PreparedArchive {
     pub mail: Mail,
-    pub header_hash: String,
+    pub verified_expected_hash: String,
     staged: archive::StagedRaw,
 }
 impl Store {
@@ -312,13 +312,7 @@ impl Store {
         let (mut account, old) = proof(&*self.db()?, job)?;
         account.save_locally = true;
         let mut mail = archive::parse(raw, &account, &job.folder)?.0;
-        let end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
-            .unwrap_or(raw.len());
-        let header_hash = archive::digest(&raw[..end]);
-        if mail.hash != job.expected_hash && header_hash != job.expected_hash {
+        if !archive::raw_matches_expected(raw, &mail, &old, &job.expected_hash) {
             return Err("邮件原始头或内容已变化，未保存错误邮件".into());
         }
         if !old.message_id.is_empty() && mail.message_id != old.message_id {
@@ -331,7 +325,7 @@ impl Store {
         mail.hash = staged.hash().into();
         Ok(PreparedArchive {
             mail,
-            header_hash,
+            verified_expected_hash: job.expected_hash.clone(),
             staged,
         })
     }
@@ -353,7 +347,7 @@ impl Store {
         }
         let (_, old) = proof(&tx, job)?;
         let hash = &prepared.mail.hash;
-        if hash != &job.expected_hash && prepared.header_hash != job.expected_hash {
+        if prepared.verified_expected_hash != job.expected_hash {
             return Err("邮件原始头或内容已变化，未保存错误邮件".into());
         }
         if old.saved_locally && &old.hash != hash {

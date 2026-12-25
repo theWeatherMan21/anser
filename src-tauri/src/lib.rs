@@ -624,6 +624,13 @@ async fn rule_run_action(
         .map_err(err)?
 }
 #[tauri::command]
+async fn rule_run_bulk_action(state: tauri::State<'_, AppState>, action: String) -> Result<u64> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.rule_run_bulk_action(&action))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
 async fn retry_rule_execution(state: tauri::State<'_, AppState>, id: String) -> Result<()> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.retry_rule_execution(&id))
@@ -4063,6 +4070,7 @@ pub fn run() {
             rule_history_summary,
             rule_runs,
             rule_run_action,
+            rule_run_bulk_action,
             retry_rule_execution,
             dismiss_rule_execution,
             dismiss_blocked_rule_executions,

@@ -171,8 +171,14 @@ fn read_plan(db: &rusqlite::Connection, m: &Mail) -> Result<ArchiveJob> {
         updated_at: String::new(),
     })
 }
-fn content_matches(plan: &ArchiveJob, m: &Mail, hash: &str, header_hash: &str) -> Result<()> {
-    if hash != plan.expected_hash && header_hash != plan.expected_hash {
+fn content_matches(
+    plan: &ArchiveJob,
+    m: &Mail,
+    raw: &[u8],
+    parsed: &Mail,
+    hash: &str,
+) -> Result<()> {
+    if !archive::raw_matches_expected(raw, parsed, m, &plan.expected_hash) {
         return Err("规则原件内容已变化，未执行后续动作".into());
     }
     if m.saved_locally && m.hash != hash {
@@ -191,8 +197,9 @@ fn load(db: &rusqlite::Connection, id: &str) -> Result<RuleRun> {
 fn guard(
     db: &rusqlite::Connection,
     expected: &RuleRun,
+    raw: &[u8],
+    parsed: &Mail,
     hash: &str,
-    header_hash: &str,
 ) -> Result<(RuleRun, Account, Mail)> {
     let job = load(db, &expected.id)?;
     if job.status != "running" || job.revision != expected.revision {
@@ -202,7 +209,7 @@ fn guard(
         return Err("规则配置已变化，旧任务不再执行".into());
     }
     let (a, m) = archive_jobs::proof(db, &job.source)?;
-    content_matches(&job.source, &m, hash, header_hash)?;
+    content_matches(&job.source, &m, raw, parsed, hash)?;
     Ok((job, a, m))
 }
 fn write(db: &rusqlite::Connection, job: &mut RuleRun) -> Result<()> {
@@ -440,19 +447,73 @@ impl Store {
         .map_err(err)?;
         tx.commit().map_err(err)
     }
+    pub fn rule_run_bulk_action(&self, action: &str) -> Result<u64> {
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let updated = match action {
+            "retry_blocked" => {
+                let cfg = current_configuration(&tx)?;
+                tx.execute(
+                    "UPDATE rule_runs
+                     SET status='queued',
+                         error='',
+                         revision=revision+1,
+                         updated_at=?2,
+                         data=json_set(
+                             data,
+                             '$.status','queued',
+                             '$.error','',
+                             '$.retryQueues',json('true'),
+                             '$.revision',revision+1,
+                             '$.updatedAt',?2
+                         )
+                     WHERE status='blocked'
+                       AND json_extract(data,'$.configuration')=?1",
+                    params![cfg, now],
+                )
+                .map_err(err)?
+            }
+            "cancel_all" => {
+                tx.execute(
+                    "UPDATE directory_operations
+                     SET status='cancelled', error='规则处理已取消，未提交服务器操作'
+                     WHERE status IN ('queued','preparing','blocked')
+                       AND id IN (
+                           SELECT j.value
+                           FROM rule_runs r
+                           JOIN json_each(r.data,'$.operations') j
+                           WHERE r.status IN ('queued','running','paused','blocked')
+                             AND instr(r.data,'\"operations\":[]')=0
+                       )",
+                    [],
+                )
+                .map_err(err)?;
+                tx.execute(
+                    "UPDATE rule_runs
+                     SET status='cancelled',
+                         revision=revision+1,
+                         error='规则处理已取消',
+                         updated_at=?1
+                     WHERE status IN ('queued','running','paused','blocked')",
+                    params![now],
+                )
+                .map_err(err)?
+            }
+            _ => return Err("不支持的批量操作".into()),
+        };
+        tx.commit().map_err(err)?;
+        Ok(updated as u64)
+    }
     pub(crate) fn process_rule_run(&self, expected: &RuleRun, raw: &[u8]) -> Result<()> {
         let (a, _) = archive_jobs::proof(&*self.db()?, &expected.source)?;
         let parsed = archive::parse(raw, &a, &expected.source.folder)?.0;
         let hash = archive::digest(raw);
-        let end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
-            .unwrap_or(raw.len());
-        let header_hash = archive::digest(&raw[..end]);
         loop {
             let _archive = self.archive_gate.read().map_err(err)?;
-            let (before, a, m) = guard(&*self.db()?, expected, &hash, &header_hash)?;
+            let (before, a, m) = guard(&*self.db()?, expected, raw, &parsed, &hash)?;
             let groups = self.contact_group_map_for_rules(&before.rules)?;
             let prepared = if let Some(rule) = before.rules.get(before.cursor) {
                 let mut evaluation = m.clone();
@@ -508,7 +569,7 @@ impl Store {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(err)?;
-            let (mut job, a, mut m) = guard(&tx, expected, &hash, &header_hash)?;
+            let (mut job, a, mut m) = guard(&tx, expected, raw, &parsed, &hash)?;
             if job.cursor >= job.rules.len() {
                 job.status = "completed".into();
                 write(&tx, &mut job)?;
@@ -1472,5 +1533,52 @@ mod tests {
         let after = store.mail(&id).unwrap();
         assert!(after.tags.contains(&"异步标签".to_string()));
         assert!(after.tags.contains(&"已有标签".to_string()));
+    }
+
+    #[test]
+    fn online_header_fields_subset_and_bulk_actions_work() {
+        let (_dir, store, account, _, _) = fixture();
+        let full_raw = b"Received: from mx.example.com\r\nDKIM-Signature: v=1; s=test\r\nFrom: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: Project invoice\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <subset-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDear Russo, please check.\r\n";
+        let subset_hdr = b"From: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: Project invoice\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <subset-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n";
+        store
+            .ingest(&account, "INBOX", "99:1", subset_hdr, false)
+            .unwrap();
+        let id: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND remote_id='99:1'",
+                [&account.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut r = rule(&account, "read");
+        r.conditions = vec![Condition {
+            field: "body".into(),
+            operator: "contains".into(),
+            value: "Dear Russo".into(),
+        }];
+        store.save_rules(&[r]).unwrap();
+        store.run_rules().unwrap();
+
+        let job = pending(&store);
+        store.claim_rule_run(&job).unwrap();
+        store.process_rule_run(&job, full_raw).unwrap();
+        assert!(store.mail(&id).unwrap().is_read);
+
+        // Bulk retry blocked & cancel all pending
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_runs SET status='blocked', error='old err' WHERE id=?1",
+                [&job.id],
+            )
+            .unwrap();
+        assert_eq!(store.rule_run_bulk_action("retry_blocked").unwrap(), 1);
+        assert_eq!(store.rule_run(&job.id).unwrap().status, "queued");
+        // Cancels both `job` and the other queued run created by `fixture()`.
+        assert_eq!(store.rule_run_bulk_action("cancel_all").unwrap(), 2);
+        assert_eq!(store.rule_run(&job.id).unwrap().status, "cancelled");
     }
 }

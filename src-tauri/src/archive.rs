@@ -1034,3 +1034,164 @@ pub(crate) fn attachment_metadata(raw: &[u8]) -> Result<Vec<AttachmentInfo>> {
     }
     Ok(attachments)
 }
+
+const SYNC_HEADER_FIELDS: &[&str] = &[
+    "from",
+    "to",
+    "cc",
+    "subject",
+    "date",
+    "message-id",
+    "references",
+    "in-reply-to",
+    "content-type",
+];
+
+/// Returns true when `expected_hash` matches:
+/// 1. the full raw message bytes,
+/// 2. the full RFC 822 header block, or
+/// 3. the `HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)`
+///    subset fetched during online header-only sync (with or without trailing blank line).
+pub fn header_fields_matches(raw: &[u8], expected_hash: &str) -> bool {
+    if expected_hash.is_empty() {
+        return false;
+    }
+    if digest(raw) == expected_hash {
+        return true;
+    }
+    let (end, sep): (usize, &[u8]) = if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (p + 4, b"\r\n")
+    } else if let Some(p) = raw.windows(2).position(|w| w == b"\n\n") {
+        (p + 2, b"\n")
+    } else {
+        (raw.len(), b"\r\n")
+    };
+    let header_slice = &raw[..end];
+    if digest(header_slice) == expected_hash {
+        return true;
+    }
+    // Group header lines together with their folded continuation lines (starting with SP/HTAB).
+    let mut blocks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < header_slice.len() {
+        let line_end = header_slice[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(header_slice.len());
+        let line = &header_slice[pos..line_end];
+        pos = line_end;
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if let Some(last) = blocks.last_mut() {
+                last.1.extend_from_slice(line);
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&line[..colon])
+            .trim()
+            .to_ascii_lowercase();
+        blocks.push((name, line.to_vec()));
+    }
+    let mut subset = Vec::new();
+    for (name, bytes) in blocks {
+        if SYNC_HEADER_FIELDS.contains(&name.as_str()) {
+            subset.extend_from_slice(&bytes);
+        }
+    }
+    if subset.is_empty() {
+        return false;
+    }
+    if digest(&subset) == expected_hash {
+        return true;
+    }
+    let mut with_sep = subset.clone();
+    with_sep.extend_from_slice(sep);
+    if digest(&with_sep) == expected_hash {
+        return true;
+    }
+    if sep == b"\r\n" {
+        let mut with_lf = subset;
+        with_lf.push(b'\n');
+        if digest(&with_lf) == expected_hash {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether fetched full raw MIME matches an existing local `Mail` record.
+/// For online header-only records (`!old.saved_locally`), also tolerates IMAP servers
+/// that reorder or reformat `BODY.PEEK[HEADER.FIELDS (...)]` responses when the core
+/// message identity (`message_id`, `subject`, `sender`, `recipients`, `cc`) matches.
+pub fn raw_matches_expected(raw: &[u8], parsed: &Mail, old: &Mail, expected_hash: &str) -> bool {
+    if header_fields_matches(raw, expected_hash) {
+        return true;
+    }
+    if !old.saved_locally {
+        return !old.message_id.is_empty()
+            && parsed.message_id == old.message_id
+            && parsed.subject == old.subject
+            && parsed.sender == old.sender
+            && parsed.recipients == old.recipients
+            && parsed.cc == old.cc;
+    }
+    false
+}
+
+#[cfg(test)]
+mod header_match_tests {
+    use super::*;
+
+    fn sample_raw() -> Vec<u8> {
+        b"Received: from mx.example.com by imap.example.com\r\nDKIM-Signature: v=1; a=rsa-sha256\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nCc: Carol <carol@example.com>\r\nSubject: =?utf-8?B?S2VlcCBpbnZvaWNl?=\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <hf-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\nX-Extra: ignored\r\n\r\nHello body.\r\n".to_vec()
+    }
+
+    #[test]
+    fn header_fields_matches_full_raw_full_header_and_subset() {
+        let raw = sample_raw();
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let subset_no_sep = b"From: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nCc: Carol <carol@example.com>\r\nSubject: =?utf-8?B?S2VlcCBpbnZvaWNl?=\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <hf-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n";
+        let mut subset_with_sep = subset_no_sep.to_vec();
+        subset_with_sep.extend_from_slice(b"\r\n");
+
+        assert!(header_fields_matches(&raw, &digest(&raw)));
+        assert!(header_fields_matches(&raw, &digest(&raw[..end])));
+        assert!(header_fields_matches(&raw, &digest(subset_no_sep)));
+        assert!(header_fields_matches(&raw, &digest(&subset_with_sep)));
+        assert!(!header_fields_matches(&raw, &digest(b"different")));
+    }
+
+    #[test]
+    fn raw_matches_expected_allows_reordered_online_headers_and_rejects_mismatches() {
+        let raw = sample_raw();
+        let account = crate::tests::account();
+        let parsed = parse(&raw, &account, "INBOX").unwrap().0;
+        let mut online = parsed.clone();
+        online.saved_locally = false;
+        let reordered_hash = digest(b"Subject: Keep invoice\r\nFrom: Alice <alice@example.com>\r\n\r\n");
+        online.hash = reordered_hash.clone();
+
+        assert!(raw_matches_expected(&raw, &parsed, &online, &reordered_hash));
+
+        // Different subject must fail even for online header-only mail
+        let mut wrong_subject = online.clone();
+        wrong_subject.subject = "Completely different".into();
+        assert!(!raw_matches_expected(
+            &raw,
+            &parsed,
+            &wrong_subject,
+            &reordered_hash
+        ));
+
+        // Locally saved mail must NEVER bypass hash verification via envelope fallback
+        let mut saved = online.clone();
+        saved.saved_locally = true;
+        assert!(!raw_matches_expected(&raw, &parsed, &saved, &reordered_hash));
+    }
+}

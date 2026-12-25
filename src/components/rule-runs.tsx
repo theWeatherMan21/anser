@@ -1,7 +1,9 @@
 import { formatMailListTime, formatMailTime, t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { call } from "@/lib/api";
+import { useConfirmation } from "@/hooks/use-confirmation";
 import { coalesceRefresh } from "@/lib/refresh-queue";
+import { toast } from "sonner";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
@@ -43,6 +45,7 @@ const states: Record<string, string> = {
   },
 };
 export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
+  const { askConfirmation, confirmationDialog } = useConfirmation();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RuleRun[] | null>(null),
     [error, setError] = useState(""),
@@ -52,6 +55,8 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
   const pendingCount =
     items?.filter((item) => !["completed", "cancelled"].includes(item.status))
       .length ?? 0;
+  const blockedCount =
+    items?.filter((item) => item.status === "blocked").length ?? 0;
   useEffect(() => {
     let live = true;
     const update = coalesceRefresh(async () => {
@@ -92,38 +97,93 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
       setBusy(false);
     }
   }
+  async function bulkAction(kind: "retry_blocked" | "cancel_all") {
+    if (active.current) return;
+    if (kind === "cancel_all") {
+      const ok = await askConfirmation({
+        title: t("rules.run.cancelAllConfirmTitle"),
+        description: t("rules.run.cancelAllConfirmDesc"),
+        action: t("rules.run.cancelAllPending"),
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    active.current = true;
+    setBusy(true);
+    try {
+      const count = await call<number>("rule_run_bulk_action", {
+        action: kind,
+      });
+      toast.success(
+        kind === "retry_blocked"
+          ? t("rules.run.retriedAllToast", { value0: count })
+          : t("rules.run.cancelledAllToast", { value0: count }),
+      );
+      await reload.current();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      active.current = false;
+      setBusy(false);
+    }
+  }
   return (
-    <Collapsible open={open} onOpenChange={setOpen} asChild>
-      <Card className="mt-6">
-        <TaskPanelHeader
-          title={t("rules.run.ruleProcessingTasks")}
-          badge={
-            <Badge
-              variant={
-                items?.some((item) => item.status === "blocked")
-                  ? "destructive"
-                  : "secondary"
-              }
-            >
-              {items?.filter(
-                (item) => !["completed", "cancelled"].includes(item.status),
-              ).length ?? 0}{" "}
-              {t("rules.run.itemsPending")}
-            </Badge>
-          }
-          description={t("rules.run.latestTasksFailuresStop")}
-          onRefresh={() => reload.current()}
-        />
-        {error && !open && (
-          <div className="px-4">
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          </div>
-        )}
-        <CollapsibleContent>
-          <CardContent className="flex flex-col gap-4">
-            {error && (
+    <>
+      <Collapsible open={open} onOpenChange={setOpen} asChild>
+        <Card className="mt-6">
+          <TaskPanelHeader
+            title={t("rules.run.ruleProcessingTasks")}
+            badge={
+              <Badge
+                variant={
+                  items?.some((item) => item.status === "blocked")
+                    ? "destructive"
+                    : "secondary"
+                }
+              >
+                {items?.filter(
+                  (item) => !["completed", "cancelled"].includes(item.status),
+                ).length ?? 0}{" "}
+                {t("rules.run.itemsPending")}
+              </Badge>
+            }
+            description={t("rules.run.latestTasksFailuresStop")}
+            onRefresh={() => reload.current()}
+          />
+          {error && !open && (
+            <div className="px-4">
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            </div>
+          )}
+          <CollapsibleContent>
+            <CardContent className="flex flex-col gap-4">
+              {(blockedCount > 0 || pendingCount > 0) && (
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {blockedCount > 0 && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void bulkAction("retry_blocked")}
+                    >
+                      {t("rules.run.retryAllBlocked")}
+                    </Button>
+                  )}
+                  {pendingCount > 0 && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => void bulkAction("cancel_all")}
+                    >
+                      {t("rules.run.cancelAllPending")}
+                    </Button>
+                  )}
+                </div>
+              )}
+              {error && (
               <Alert variant="destructive">
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
@@ -240,5 +300,7 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
         </CollapsibleContent>
       </Card>
     </Collapsible>
+      {confirmationDialog}
+    </>
   );
 }

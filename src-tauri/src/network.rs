@@ -10563,7 +10563,7 @@ fn apply_flag_session<T: std::io::Read + Write>(
         let body = message
             .body()
             .ok_or_else(|| blocked("服务器未返回可验证的原邮件"))?;
-        let full_matches = archive::digest(body) == expected_hash;
+        let full_matches = archive::header_fields_matches(body, expected_hash);
         drop(raw);
         if !full_matches {
             let headers = session
@@ -10970,9 +10970,10 @@ fn apply_copy_session<T: std::io::Read + Write>(
         .and_then(|m| m.body())
         .ok_or("原服务器邮件已不存在；尚未提交")?;
     let content_hash = archive::digest(raw);
+    let header_ok = hash.is_none_or(|expected| archive::header_fields_matches(raw, expected));
     drop(messages);
     if let Some(expected) = hash {
-        if expected != content_hash {
+        if !header_ok {
             let headers = session
                 .uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])")
                 .map_err(err)?;

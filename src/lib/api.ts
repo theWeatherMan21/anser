@@ -1070,6 +1070,9 @@ export async function call<T = void>(
         break;
       case "rule_run_action":
         throw new Error(t("demo.samplePreviewNotRun"));
+      case "rule_run_bulk_action":
+        result = 0;
+        break;
       case "folder_health":
       case "sync_failures":
       case "directory_operations":

@@ -3,6 +3,15 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.1-fix2（修复在线邮件头哈希误报「规则原件内容已变化」并补充规则任务批量操作）
+
+- **兼容在线 `HEADER.FIELDS` 邮件头的原件校验**（`src-tauri/src/archive.rs`、`src-tauri/src/rule_runs.rs`、`src-tauri/src/archive_jobs.rs`、`src-tauri/src/network.rs`）：
+  - 根因：仅收头在线邮件按 `HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)` 子集计算 `mail.hash`，后续规则检查与补存任务下载完整 RFC822 原件后仅比对完整原文与完整头哈希，导致包含 `Received:` / `DKIM-Signature:` 的邮件必然误报「规则原件内容已变化，未执行后续动作」。
+  - 修复：新增共享校验 `archive::header_fields_matches` 与 `archive::raw_matches_expected`（支持完整原文、完整头、精确 `HEADER.FIELDS` 子集以及未本地保存邮件的核心信封一致性回退），本地已保存邮件仍严格要求完整 SHA-256 一致。
+- **规则处理任务支持批量操作**（`src-tauri/src/rule_runs.rs`、`src-tauri/src/lib.rs`、`src/components/rule-runs.tsx`、`src/lib/api.ts`、`src/locales/{zh-CN,en}.json`）：
+  - 新增 `rule_run_bulk_action`（`retry_blocked` / `cancel_all`），界面提供 **「重试全部阻塞」** 与带确认的 **「取消全部待处理」**。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.1-fix1 → 0.2.1-fix2`。
+
 ## 2026-12-25 · v0.2.1-fix1（修复老库升级后 `no such table: rule_local_history` 报错）
 
 - **自动补齐规则本地执行记录表与索引**（`src-tauri/src/rule_operations.rs`、`src-tauri/src/store.rs`）：
