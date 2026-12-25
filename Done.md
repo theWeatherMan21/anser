@@ -3,6 +3,21 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.0（全局 ONLYOFFICE 版本号规范 + 过滤规则性能百倍提速与规则绑定执行流）
+
+- **版本号规范升级为全局 Universal Rule 并同步 `0.2.0`**（`~/.gemini/config/rules/versioning.md`、`VERSION`、`scripts/bump-version.sh`、`AGENTS.md`、`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）：
+  - 在全局规则目录 `~/.gemini/config/rules/versioning.md` 固化 ONLYOFFICE 十进制进位 + `-fixN` 版本推进规则（`feature`: `+0.0.1` 清空 `-fixN`；`fix`: 累加 `-fixN`）。
+  - 本项目建立单一真源 `VERSION`（`0.2.0`）与 `scripts/bump-version.sh`（8/8 边界用例自测通过），一键同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
+- **根治过滤规则保存/优先级调整/运行与任务查询 4 处全表扫描瓶颈**（`src-tauri/src/store.rs`、`src-tauri/src/rule_runs.rs`、`src-tauri/src/directory_operations.rs`，不升 `SCHEMA_VERSION`）：
+  - `save_rules` 将 `status NOT IN ('completed','cancelled')` 改为 `IN ('queued','running','paused','blocked')` 命中 `rule_runs_pending` 索引（实库 **`9,038ms → 0.44ms`**，20,000× 提速），并跳过空 `cancel_in`。
+  - `rule_runs()` 改为按 6 种状态 `UNION ALL` 分段命中 `rule_runs_pending` 索引（实库 **`11,341ms → 14.39ms`**，788× 提速）。
+  - `rule_blocks_directory` 与 `directory_operations` 子查询补齐 `r.mail_id=?`，走唯一索引单行定位，消除 33.4 万行全扫。
+  - 新增 `scoped_rule_candidates`（远端规则按 `sources_account_folder` 索引收敛，如 INBOX 从 355,633 封缩至 4,203 封；账号规则走 `search_documents`）并支持 `run_single_rule` 单条规则独立运行。
+- **执行记录统一并直接绑定到每条规则卡片，明确每封邮件动向**（`src-tauri/src/rule_operations.rs`、`src-tauri/src/lib.rs`、`src/components/rule-executions.tsx`、`src/components/rules-panel.tsx`、`src/components/rule-runs.tsx`、`src/App.tsx`、`src/index.css`、`src/locales/{zh-CN,en}.json`）：
+  - 新增 `rule_local_history` 表记录本地规则动作，`RuleExecution` 补齐 `ruleId`/`mailId`/`sender`；新增 `rule_history` 与 `rule_history_summary` 命令合并服务器与本地执行轨迹。
+  - 每条规则卡片内直接显示命中统计徽标（如「命中 N 封 · M 完成」「K 需处理」），一键展开该规则专属执行时间线，清晰展示 `动作：来源目录 → 目标目录`、发件人、状态与失败原因，点击邮件主题直达阅读器。
+  - 规则卡片新增「立即执行此规则」「复制规则」「移至顶部」及手柄拖拽排序；编辑弹窗新增实时自然语言摘要、快速模板、三段式分组、切服务器动作默认选中 `INBOX` 与单可用账号，预览上限从 3 条扩至 20 条。
+
 ## 2026-12-25 · Batch 23（群发邮件工作台：Excel 多单元格分组识别、预设持久化与逐组发送）
 
 - **Rust 预设持久化与静默批量发送通知**（`src-tauri/src/models.rs`、`src-tauri/src/productivity.rs`、`src-tauri/src/lib.rs`）：

@@ -211,13 +211,16 @@ fn write(db: &rusqlite::Connection, job: &mut RuleRun) -> Result<()> {
     Ok(())
 }
 pub(crate) fn cancel_in(db: &rusqlite::Connection, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let ids = serde_json::to_string(ids).map_err(err)?;
-    db.execute("UPDATE directory_operations SET status='cancelled',error='规则处理已取消，未提交服务器操作' WHERE status IN ('queued','preparing','blocked') AND id IN (SELECT j.value FROM rule_runs r JOIN json_each(r.data,'$.operations') j WHERE r.status NOT IN ('completed','cancelled') AND r.id IN (SELECT value FROM json_each(?1)))",[&ids]).map_err(err)?;
-    db.execute("UPDATE rule_runs SET status='cancelled',revision=revision+1,error='规则处理已取消' WHERE status NOT IN ('completed','cancelled') AND id IN (SELECT value FROM json_each(?1))",[ids]).map_err(err)?;
+    db.execute("UPDATE directory_operations SET status='cancelled',error='规则处理已取消，未提交服务器操作' WHERE status IN ('queued','preparing','blocked') AND id IN (SELECT j.value FROM rule_runs r JOIN json_each(r.data,'$.operations') j WHERE r.status IN ('queued','running','paused','blocked') AND r.id IN (SELECT value FROM json_each(?1)))",[&ids]).map_err(err)?;
+    db.execute("UPDATE rule_runs SET status='cancelled',revision=revision+1,error='规则处理已取消' WHERE status IN ('queued','running','paused','blocked') AND id IN (SELECT value FROM json_each(?1))",[ids]).map_err(err)?;
     Ok(())
 }
 pub(crate) fn cancel_account_in(db: &rusqlite::Connection, account: &str) -> Result<()> {
-    let mut q=db.prepare("SELECT id FROM rule_runs WHERE status NOT IN ('completed','cancelled') AND (?1='' OR json_extract(data,'$.source.accountId')=?1)").map_err(err)?;
+    let mut q=db.prepare("SELECT id FROM rule_runs WHERE status IN ('queued','running','paused','blocked') AND (?1='' OR json_extract(data,'$.source.accountId')=?1)").map_err(err)?;
     let ids = q
         .query_map([account], |r| r.get::<_, String>(0))
         .map_err(err)?
@@ -320,11 +323,24 @@ impl Store {
     }
     pub fn rule_runs(&self) -> Result<Vec<RuleRunView>> {
         let db = self.db()?;
-        let mut q = db
-            .prepare(&format!(
-                "SELECT {COLUMNS} FROM rule_runs ORDER BY updated_at DESC LIMIT 100"
-            ))
-            .map_err(err)?;
+        // Use rule_runs_pending(status, updated_at) index per status instead of
+        // scanning all 300k+ historical cancelled/completed rows.
+        let sql = format!(
+            "SELECT {COLUMNS} FROM (
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='queued' ORDER BY updated_at DESC LIMIT 100)
+                UNION ALL
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='running' ORDER BY updated_at DESC LIMIT 100)
+                UNION ALL
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='paused' ORDER BY updated_at DESC LIMIT 100)
+                UNION ALL
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='blocked' ORDER BY updated_at DESC LIMIT 100)
+                UNION ALL
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='completed' ORDER BY updated_at DESC LIMIT 100)
+                UNION ALL
+                SELECT {COLUMNS} FROM (SELECT {COLUMNS} FROM rule_runs WHERE status='cancelled' ORDER BY updated_at DESC LIMIT 100)
+            ) ORDER BY updated_at DESC LIMIT 100"
+        );
+        let mut q = db.prepare(&sql).map_err(err)?;
         let result = q
             .query_map([], decode)
             .map_err(err)?
@@ -364,8 +380,9 @@ impl Store {
     pub(crate) fn rule_blocks_directory(
         db: &rusqlite::Connection,
         operation_id: &str,
+        mail_id: &str,
     ) -> Result<bool> {
-        db.query_row("SELECT EXISTS(SELECT 1 FROM rule_runs r JOIN json_each(r.data,'$.operations') j WHERE j.value=?1 AND r.status!='completed')",[operation_id],|row|row.get(0)).map_err(err)
+        db.query_row("SELECT EXISTS(SELECT 1 FROM rule_runs r JOIN json_each(r.data,'$.operations') j WHERE r.mail_id=?2 AND j.value=?1 AND r.status!='completed')",[operation_id, mail_id],|row|row.get(0)).map_err(err)
     }
     pub(crate) fn rule_blocks_move(db: &rusqlite::Connection, mail_id: &str) -> Result<bool> {
         db.query_row("SELECT EXISTS(SELECT 1 FROM rule_runs WHERE mail_id=?1 AND status NOT IN ('completed','cancelled'))",[mail_id],|r|r.get(0)).map_err(err)

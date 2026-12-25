@@ -1610,14 +1610,16 @@ impl Store {
         }
         let hash = crate::rule_runs::configuration(rs)?;
         let ids = {
-            let mut q = tx.prepare("SELECT id FROM rule_runs WHERE status NOT IN ('completed','cancelled') AND json_extract(data,'$.configuration')!=?1").map_err(err)?;
+            let mut q = tx.prepare("SELECT id FROM rule_runs WHERE status IN ('queued','running','paused','blocked') AND json_extract(data,'$.configuration')!=?1").map_err(err)?;
             let rows = q
                 .query_map([hash], |row| row.get::<_, String>(0))
                 .map_err(err)?;
             rows.collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(err)?
         };
-        crate::rule_runs::cancel_in(&tx, &ids)?;
+        if !ids.is_empty() {
+            crate::rule_runs::cancel_in(&tx, &ids)?;
+        }
         tx.commit().map_err(err)
     }
     pub fn mail(&self, id: &str) -> Result<Mail> {
@@ -2462,6 +2464,11 @@ impl Store {
                 // the original observed flags, but writes preserve concurrent edits.
                 let mut current = Self::mail_in(&tx, &m.id)?;
                 let mut applied = true;
+                let source_label = current.local_folder.clone();
+                let target_label = match r.action.as_str() {
+                    "localCopy" | "folder" | "saveFolder" | "tag" => r.destination.clone(),
+                    _ => String::new(),
+                };
                 match r.action.as_str() {
                     "localCopy" => {
                         applied = crate::local_folders::copy_mail_in(
@@ -2502,6 +2509,13 @@ impl Store {
                 };
                 if applied {
                     Self::update_mail_in(&tx, &current)?;
+                    Self::record_local_rule_execution_in(
+                        &tx,
+                        r,
+                        &current,
+                        &source_label,
+                        &target_label,
+                    )?;
                 }
                 tx.commit().map_err(err)?;
                 m = current;
@@ -2642,7 +2656,7 @@ impl Store {
         let tx = db.transaction().map_err(err)?;
         let steps = rules::expand(std::slice::from_ref(&rule));
         let mut matches = Vec::new();
-        for m in Self::rule_candidates(&tx)? {
+        for m in Self::scoped_rule_candidates(&tx, std::slice::from_ref(&rule))? {
             let mut state = rules::match_state(&rule, &m, false);
             if state == rules::MatchState::NeedsBody && m.saved_locally {
                 let full = Self::mail_in(&tx, &m.id)?;
@@ -2676,23 +2690,145 @@ impl Store {
         rows.map(|row| serde_json::from_str(&row.map_err(err)?).map_err(err))
             .collect()
     }
+    fn scoped_rule_candidates(db: &Connection, configured: &[Rule]) -> Result<Vec<Mail>> {
+        let active: Vec<Rule> = rules::expand(configured)
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all_remote_scoped = active.iter().all(|r| {
+            rules::remote(r)
+                && !r.account_id.trim().is_empty()
+                && !r.source_folder.trim().is_empty()
+        });
+        if all_remote_scoped {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for r in &active {
+                let pair = (r.account_id.clone(), r.source_folder.clone());
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            let mut clauses = Vec::with_capacity(pairs.len());
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(pairs.len() * 2);
+            for (i, (acc, folder)) in pairs.iter().enumerate() {
+                clauses.push(format!(
+                    "(account_id=?{} AND folder=?{} AND active=1)",
+                    i * 2 + 1,
+                    i * 2 + 2
+                ));
+                values.push(acc.clone().into());
+                values.push(folder.clone().into());
+            }
+            let sql = format!(
+                "SELECT ml.data FROM message_listing ml
+                 WHERE ml.id IN (SELECT DISTINCT mail_id FROM sources WHERE {})
+                 ORDER BY ml.rowid",
+                clauses.join(" OR ")
+            );
+            let mut query = db.prepare(&sql).map_err(err)?;
+            let rows = query
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(err)?;
+            return rows
+                .map(|row| serde_json::from_str(&row.map_err(err)?).map_err(err))
+                .collect();
+        }
+        let all_account_scoped = active.iter().all(|r| !r.account_id.trim().is_empty());
+        if all_account_scoped {
+            let mut accounts: Vec<String> = Vec::new();
+            for r in &active {
+                if !accounts.contains(&r.account_id) {
+                    accounts.push(r.account_id.clone());
+                }
+            }
+            let placeholders = (1..=accounts.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT ml.data FROM message_listing ml
+                 JOIN search_documents sd ON sd.mail_id = ml.id
+                 WHERE sd.account_id IN ({placeholders})
+                 ORDER BY ml.rowid"
+            );
+            let mut query = db.prepare(&sql).map_err(err)?;
+            let rows = query
+                .query_map(rusqlite::params_from_iter(accounts), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(err)?;
+            return rows
+                .map(|row| serde_json::from_str(&row.map_err(err)?).map_err(err))
+                .collect();
+        }
+        Self::rule_candidates(db)
+    }
     pub fn run_rules(&self) -> Result<u32> {
-        // Freeze the ordered configuration once per historical scan. Use the
-        // body-free projection unless a condition actually needs stored text;
-        // unrelated archives must not be opened or hashed by a scoped rule.
         let configured = self.rules()?;
         if !configured.iter().any(|r| r.enabled) {
             return Ok(0);
         }
+        let expanded = rules::expand(&configured);
+        let candidates = Self::scoped_rule_candidates(&*self.db()?, &configured)?;
         let mut n = 0;
-        for mail in Self::rule_candidates(&*self.db()?)? {
-            if configured
-                .iter()
-                .any(|rule| rules::match_state(rule, &mail, false) != rules::MatchState::NoMatch)
-            {
+        for mail in candidates {
+            let candidate = {
+                let db = self.db()?;
+                let mut matched = false;
+                for step in &expanded {
+                    if rules::match_state(step, &mail, false) == rules::MatchState::NoMatch {
+                        continue;
+                    }
+                    if rules::remote(step) && !Self::rule_has_source_in(&db, step, &mail)? {
+                        continue;
+                    }
+                    matched = true;
+                    break;
+                }
+                matched
+            };
+            if candidate {
                 // Load the current full record only for candidates. Conditions
                 // and stop ordering are evaluated again before any mutation.
                 n += self.apply_configured_rules(self.mail(&mail.id)?, &configured, false)?;
+            }
+        }
+        Ok(n)
+    }
+    pub fn run_single_rule(&self, rule_id: &str) -> Result<u32> {
+        let configured = self.rules()?;
+        let mut target = configured
+            .into_iter()
+            .find(|r| r.id == rule_id)
+            .ok_or_else(|| "未找到指定规则".to_string())?;
+        target.enabled = true;
+        let single = vec![target];
+        let expanded = rules::expand(&single);
+        let candidates = Self::scoped_rule_candidates(&*self.db()?, &single)?;
+        let mut n = 0;
+        for mail in candidates {
+            let candidate = {
+                let db = self.db()?;
+                let mut matched = false;
+                for step in &expanded {
+                    if rules::match_state(step, &mail, false) == rules::MatchState::NoMatch {
+                        continue;
+                    }
+                    if rules::remote(step) && !Self::rule_has_source_in(&db, step, &mail)? {
+                        continue;
+                    }
+                    matched = true;
+                    break;
+                }
+                matched
+            };
+            if candidate {
+                n += self.apply_configured_rules(self.mail(&mail.id)?, &single, false)?;
             }
         }
         Ok(n)

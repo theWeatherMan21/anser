@@ -32,6 +32,9 @@
    - 开发预览（`pnpm desktop`）与本地/云端打包沿用免费项目固定自签身份，不回退临时签名；Rust 重编译期间待 Tauri 输出 `Running` 后再操作原生 UI。
 5. **真实收发测试授权边界**：
    - 仅允许使用当前已登录的**腾讯企业邮箱 ↔ QQ 邮箱**互发“雁信联调”无敏感数据测试邮件；收件人/抄送/密送严禁包含其他地址（Gmail 已登录不扩大发信授权）；测试修改及时恢复，不顺手迁移、移动或删除真实存档。
+6. **版本号推进规范（遵循全局 ONLYOFFICE 规则）**：
+   - 单一真源为根目录 [VERSION](VERSION)（格式 `X.Y.Z` 或 `X.Y.Z-fixN`，`Y/Z` 为 `0..9` 单位数字）；新功能 `+0.0.1` 十进制进位并清空 `-fixN`，Bug 修复累加 `-fixN`。
+   - 统一通过 `scripts/bump-version.sh`（`show` / `feature` / `fix` / `sync` / `--self-test`）推进并同步 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
 
 ## 按需加载规范索引
 

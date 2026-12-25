@@ -215,8 +215,11 @@ it("clears destinations when switching back to local actions", async () => {
 it("shows task uncertainty without offering replay and retries only a failed enqueue", async () => {
   hits = ["uncertain", "blocked", "completed"].map((status) => ({
     id: status,
+    ruleId: "r-inv",
     ruleName: "发票归类",
+    mailId: `mail-${status}`,
     accountEmail: account.email,
+    sender: "finance@example.com",
     subject: status,
     action: "serverMove",
     source: "收件箱",
@@ -228,38 +231,18 @@ it("shows task uncertainty without offering replay and retries only a failed enq
   }));
   await render();
   const historyTrigger = document.querySelector<HTMLButtonElement>(
-    'button[aria-label="展开或收起服务器规则执行记录"]',
+    'button[aria-label="展开或收起规则执行记录"]',
   );
   if (historyTrigger?.getAttribute("aria-expanded") === "false")
     await act(async () => historyTrigger.click());
   expect(document.body.textContent).toContain("结果未确认");
   expect(document.body.textContent).toContain("连接中断，结果未确认");
-  const table = document.querySelector<HTMLTableElement>(
-    'table[aria-label="服务器规则命中记录"]',
-  )!;
-  expect(
-    [...table.querySelectorAll("th")].map((cell) => cell.textContent),
-  ).toEqual([
-    "规则名称",
-    "主题",
-    "邮箱地址",
-    "操作类型",
-    "文件夹名称",
-    "目标文件夹",
-    "状态",
-    "时间",
-    "详情",
-    "操作",
-  ]);
-  const uncertain = [...table.querySelectorAll("tbody tr")].find((row) =>
-    row.textContent?.includes("uncertain"),
-  )!;
-  expect(uncertain.querySelector('td[data-column="folder"]')?.textContent).toBe(
-    "收件箱",
-  );
-  expect(uncertain.querySelector('td[data-column="target"]')?.textContent).toBe(
-    "归档",
-  );
+  const rows = [...document.querySelectorAll(".rule-history-row")];
+  expect(rows).toHaveLength(3);
+  const uncertain = rows.find((row) => row.textContent?.includes("uncertain"))!;
+  expect(uncertain.textContent).toContain("收件箱");
+  expect(uncertain.textContent).toContain("归档");
+  expect(uncertain.textContent).toContain("移动");
   await click("查看服务器任务");
   expect(showTasks).toHaveBeenCalledOnce();
   await click("重新检查并入队");
@@ -270,6 +253,84 @@ it("shows task uncertainty without offering replay and retries only a failed enq
     "directory_operation_action",
     expect.anything(),
   );
+});
+
+it("binds execution summaries and expandable history directly to each rule card", async () => {
+  const openMail = vi.fn();
+  const rule: Rule = {
+    id: "rule-bound-1",
+    name: "波兰代理分拣",
+    accountId: account.id,
+    enabled: true,
+    mode: "all",
+    conditions: [{ field: "subject", operator: "contains", value: "Poland" }],
+    action: "serverMove",
+    sourceFolder: "INBOX",
+    destination: "The Great Baltic",
+    actions: [
+      {
+        action: "serverMove",
+        sourceFolder: "INBOX",
+        destination: "The Great Baltic",
+      },
+    ],
+    stop: false,
+  };
+  vi.spyOn(api, "call").mockImplementation(async <T,>(command: string) => {
+    if (command === "folder_settings") return settings as T;
+    if (command === "rule_history_summary")
+      return [
+        {
+          ruleId: rule.id,
+          total: 2,
+          completed: 1,
+          pending: 0,
+          attention: 1,
+          lastAt: "2026-12-25T10:00:00+08:00",
+        },
+      ] as T;
+    if (command === "rule_history")
+      return [
+        {
+          id: "exec-1",
+          ruleId: rule.id,
+          ruleName: rule.name,
+          mailId: "mail-poland-1",
+          accountEmail: account.email,
+          sender: "agent@terramar.pl",
+          subject: "Booking Poland #123",
+          action: "serverMove",
+          source: "收件箱",
+          target: "The Great Baltic",
+          status: "completed",
+          error: "",
+          operationId: "op-1",
+          updatedAt: "2026-12-25T10:00:00+08:00",
+        },
+      ] as T;
+    if (command === "rule_runs") return [] as T;
+    return undefined as T;
+  });
+
+  await act(async () =>
+    root.render(
+      <SidebarProvider>
+        <RulesPanel
+          data={{ ...data, rules: [rule] }}
+          onChange={vi.fn()}
+          onShowTasks={showTasks}
+          onOpenMail={openMail}
+        />
+      </SidebarProvider>,
+    ),
+  );
+  expect(document.body.textContent).toContain("命中 2 封 · 1 完成");
+  expect(document.body.textContent).toContain("1 需处理");
+  await click("命中 2 封 · 1 完成");
+  expect(document.body.textContent).toContain("Booking Poland #123");
+  expect(document.body.textContent).toContain("The Great Baltic");
+  await click("Booking Poland #123");
+  expect(openMail).toHaveBeenCalledWith("mail-poland-1");
 });
 it("does not expose a full-address Gmail account as a supported remote rule account", async () => {
   await render([legacyServerRule("serverCopy")]);

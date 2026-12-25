@@ -8,8 +8,14 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct RuleExecution {
     pub id: String,
+    #[serde(default)]
+    pub rule_id: String,
     pub rule_name: String,
+    #[serde(default)]
+    pub mail_id: String,
     pub account_email: String,
+    #[serde(default)]
+    pub sender: String,
     pub subject: String,
     pub action: String,
     pub source: String,
@@ -20,6 +26,21 @@ pub struct RuleExecution {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleHistorySummary {
+    pub rule_id: String,
+    pub total: u64,
+    pub completed: u64,
+    pub pending: u64,
+    pub attention: u64,
+    pub last_at: String,
+}
+
+pub(crate) fn base_rule_id(id: &str) -> String {
+    id.split('#').next().unwrap_or(id).to_string()
+}
+
 pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS rule_executions(
@@ -27,7 +48,25 @@ pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
         fingerprint TEXT NOT NULL,rule_data TEXT NOT NULL,data TEXT NOT NULL,
         operation_id TEXT,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL,UNIQUE(rule_id,mail_id,fingerprint));
-        CREATE INDEX IF NOT EXISTS rule_execution_recent ON rule_executions(updated_at);",
+        CREATE INDEX IF NOT EXISTS rule_execution_recent ON rule_executions(updated_at);
+        CREATE INDEX IF NOT EXISTS rule_execution_rule_recent ON rule_executions(rule_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS rule_local_history(
+          id TEXT PRIMARY KEY,
+          rule_id TEXT NOT NULL,
+          rule_name TEXT NOT NULL,
+          mail_id TEXT NOT NULL,
+          account_email TEXT NOT NULL DEFAULT '',
+          sender TEXT NOT NULL DEFAULT '',
+          subject TEXT NOT NULL DEFAULT '',
+          action TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT '',
+          target TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'completed',
+          error TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS rule_local_history_rule ON rule_local_history(rule_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS rule_local_history_recent ON rule_local_history(updated_at DESC);",
     )
     .map_err(err)
 }
@@ -132,8 +171,11 @@ impl Store {
             id: existing
                 .map(|v| v.0)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            rule_id: base_rule_id(&rule.id),
             rule_name: rule.name.clone(),
+            mail_id: mail.id.clone(),
             account_email: account.email,
+            sender: mail.sender.clone(),
             subject: mail.subject.clone(),
             action: rule.action.clone(),
             source: rule.source_folder.clone(),
@@ -175,9 +217,61 @@ impl Store {
         self.apply_remote_rule(&rule, &mail, true)?;
         Ok(())
     }
+    pub(crate) fn record_local_rule_execution_in(
+        tx: &rusqlite::Connection,
+        rule: &Rule,
+        mail: &Mail,
+        source: &str,
+        target: &str,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO rule_local_history(id,rule_id,rule_name,mail_id,account_email,sender,subject,action,source,target,status,error,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'completed','',?11)",
+            params![
+                id,
+                base_rule_id(&rule.id),
+                rule.name,
+                mail.id,
+                mail.account_email,
+                mail.sender,
+                mail.subject,
+                rule.action,
+                source,
+                target,
+                now,
+            ],
+        )
+        .map_err(err)?;
+        // Cap local rule audit rows to keep database compact.
+        tx.execute(
+            "DELETE FROM rule_local_history WHERE id IN (
+                SELECT id FROM rule_local_history ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET 5000
+            )",
+            [],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     pub fn rule_executions(&self) -> Result<Vec<RuleExecution>> {
         let db = self.db()?;
-        let mut st = db.prepare("SELECT e.data,CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN '关联服务器任务已移除，请核对目录状态；不会自动重发' ELSE COALESCE(d.error,e.error) END,e.operation_id,e.updated_at FROM rule_executions e LEFT JOIN directory_operations d ON d.id=e.operation_id ORDER BY e.updated_at DESC,e.rowid DESC LIMIT 50").map_err(err)?;
+        let mut st = db.prepare(
+            "SELECT e.data,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN '关联服务器任务已移除，请核对目录状态；不会自动重发' ELSE COALESCE(d.error,e.error) END,
+                    e.operation_id,
+                    e.updated_at,
+                    e.rule_id,
+                    e.mail_id,
+                    COALESCE(NULLIF(json_extract(e.data,'$.sender'),''), json_extract(ml.data,'$.sender'), '')
+             FROM rule_executions e
+             LEFT JOIN directory_operations d ON d.id=e.operation_id
+             LEFT JOIN message_listing ml ON ml.id=e.mail_id
+             ORDER BY e.updated_at DESC, e.rowid DESC
+             LIMIT 50",
+        ).map_err(err)?;
         let rows = st
             .query_map([], |r| {
                 Ok((
@@ -186,22 +280,240 @@ impl Store {
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })
             .map_err(err)?;
         rows.map(|row| {
-            let (data, status, error, task, time) = row.map_err(err)?;
+            let (data, status, error, task, time, rule_id, mail_id, sender) = row.map_err(err)?;
             let mut execution: RuleExecution = serde_json::from_str(&data).map_err(err)?;
             execution.status = status;
             execution.error = error;
             execution.operation_id = task;
             execution.updated_at = time;
+            execution.rule_id = base_rule_id(&rule_id);
+            execution.mail_id = mail_id;
+            execution.sender = sender;
             for name in [&mut execution.source, &mut execution.target] {
                 *name = crate::remote::display_name(name);
             }
             Ok(execution)
         })
         .collect()
+    }
+
+    pub fn rule_history(
+        &self,
+        rule_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<RuleExecution>> {
+        let cap = limit.unwrap_or(80).clamp(1, 300) as usize;
+        let db = self.db()?;
+        let filter = rule_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(base_rule_id);
+        let mut combined = Vec::new();
+
+        // 1. Server rule executions joined with live directory_operations status + sender lookup
+        let server_sql = if filter.is_some() {
+            "SELECT e.data,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN '关联服务器任务已移除，请核对目录状态；不会自动重发' ELSE COALESCE(d.error,e.error) END,
+                    e.operation_id,
+                    e.updated_at,
+                    e.rule_id,
+                    e.mail_id,
+                    COALESCE(NULLIF(json_extract(e.data,'$.sender'),''), json_extract(ml.data,'$.sender'), '')
+             FROM rule_executions e
+             LEFT JOIN directory_operations d ON d.id=e.operation_id
+             LEFT JOIN message_listing ml ON ml.id=e.mail_id
+             WHERE e.rule_id=?1 OR e.rule_id LIKE ?2
+             ORDER BY e.updated_at DESC, e.rowid DESC
+             LIMIT ?3"
+        } else {
+            "SELECT e.data,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,
+                    CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN '关联服务器任务已移除，请核对目录状态；不会自动重发' ELSE COALESCE(d.error,e.error) END,
+                    e.operation_id,
+                    e.updated_at,
+                    e.rule_id,
+                    e.mail_id,
+                    COALESCE(NULLIF(json_extract(e.data,'$.sender'),''), json_extract(ml.data,'$.sender'), '')
+             FROM rule_executions e
+             LEFT JOIN directory_operations d ON d.id=e.operation_id
+             LEFT JOIN message_listing ml ON ml.id=e.mail_id
+             ORDER BY e.updated_at DESC, e.rowid DESC
+             LIMIT ?1"
+        };
+        {
+            let mut st = db.prepare(server_sql).map_err(err)?;
+            let map_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            };
+            let rows: Vec<_> = if let Some(ref rid) = filter {
+                let prefix = format!("{rid}#%");
+                st.query_map(params![rid, prefix, cap as i64], map_row)
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            } else {
+                st.query_map(params![cap as i64], map_row)
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            };
+            for (data, status, error, task, time, rid, mail_id, sender) in rows {
+                let mut execution: RuleExecution = serde_json::from_str(&data).map_err(err)?;
+                execution.status = status;
+                execution.error = error;
+                execution.operation_id = task;
+                execution.updated_at = time;
+                execution.rule_id = base_rule_id(&rid);
+                execution.mail_id = mail_id;
+                execution.sender = sender;
+                for name in [&mut execution.source, &mut execution.target] {
+                    *name = crate::remote::display_name(name);
+                }
+                combined.push(execution);
+            }
+        }
+
+        // 2. Local rule executions
+        let local_sql = if filter.is_some() {
+            "SELECT id,rule_id,rule_name,mail_id,account_email,sender,subject,action,source,target,status,error,updated_at
+             FROM rule_local_history
+             WHERE rule_id=?1
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?2"
+        } else {
+            "SELECT id,rule_id,rule_name,mail_id,account_email,sender,subject,action,source,target,status,error,updated_at
+             FROM rule_local_history
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?1"
+        };
+        {
+            let mut st = db.prepare(local_sql).map_err(err)?;
+            let map_local = |r: &rusqlite::Row<'_>| {
+                Ok(RuleExecution {
+                    id: r.get(0)?,
+                    rule_id: r.get(1)?,
+                    rule_name: r.get(2)?,
+                    mail_id: r.get(3)?,
+                    account_email: r.get(4)?,
+                    sender: r.get(5)?,
+                    subject: r.get(6)?,
+                    action: r.get(7)?,
+                    source: r.get(8)?,
+                    target: r.get(9)?,
+                    status: r.get(10)?,
+                    error: r.get(11)?,
+                    operation_id: None,
+                    updated_at: r.get(12)?,
+                })
+            };
+            let rows = if let Some(ref rid) = filter {
+                st.query_map(params![rid, cap as i64], map_local)
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            } else {
+                st.query_map(params![cap as i64], map_local)
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            };
+            combined.extend(rows);
+        }
+
+        combined.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        combined.truncate(cap);
+        Ok(combined)
+    }
+
+    pub fn rule_history_summary(&self) -> Result<Vec<RuleHistorySummary>> {
+        let db = self.db()?;
+        let mut by_rule: std::collections::BTreeMap<String, RuleHistorySummary> =
+            std::collections::BTreeMap::new();
+        let record = |map: &mut std::collections::BTreeMap<String, RuleHistorySummary>,
+                      rule_id: String,
+                      status: &str,
+                      updated_at: String| {
+            let key = base_rule_id(&rule_id);
+            let entry = map.entry(key.clone()).or_insert_with(|| RuleHistorySummary {
+                rule_id: key,
+                ..Default::default()
+            });
+            entry.total += 1;
+            match status {
+                "completed" => entry.completed += 1,
+                "blocked" | "uncertain" | "cleanup_uncertain" | "cleanup_blocked" => {
+                    entry.attention += 1
+                }
+                "cancelled" => {}
+                _ => entry.pending += 1,
+            }
+            if updated_at > entry.last_at {
+                entry.last_at = updated_at;
+            }
+        };
+
+        {
+            let mut st = db
+                .prepare(
+                    "SELECT e.rule_id,
+                            CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,
+                            e.updated_at
+                     FROM rule_executions e
+                     LEFT JOIN directory_operations d ON d.id=e.operation_id",
+                )
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (rid, status, updated_at) = row.map_err(err)?;
+                record(&mut by_rule, rid, &status, updated_at);
+            }
+        }
+
+        {
+            let mut st = db
+                .prepare("SELECT rule_id, status, updated_at FROM rule_local_history")
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (rid, status, updated_at) = row.map_err(err)?;
+                record(&mut by_rule, rid, &status, updated_at);
+            }
+        }
+
+        Ok(by_rule.into_values().collect())
     }
 }
 
@@ -438,5 +750,59 @@ mod tests {
             0
         );
         assert_eq!(store.rule_executions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rule_history_and_summary_bind_server_and_local_actions_and_support_single_rule_run() {
+        let (_temp, store, a, _id) = crate::directory_operations::tests::fixture();
+        let local_rule = Rule {
+            id: "local-rule".into(),
+            name: "本地标星".into(),
+            account_id: a.id.clone(),
+            enabled: true,
+            mode: "all".into(),
+            conditions: vec![Condition {
+                field: "subject".into(),
+                operator: "contains".into(),
+                value: "invoice".into(),
+            }],
+            actions: Vec::new(),
+            action: "star".into(),
+            destination: String::new(),
+            source_folder: String::new(),
+            stop: false,
+        };
+        let remote = remote_rule(&a, "serverCopy");
+        store.save_rules(&[local_rule.clone(), remote.clone()]).unwrap();
+
+        let applied = store.run_single_rule(&local_rule.id).unwrap();
+        assert_eq!(applied, 1);
+        // Server rule was not triggered by run_single_rule on local rule
+        assert!(store.rule_executions().unwrap().is_empty());
+
+        let local_hist = store.rule_history(Some(&local_rule.id), Some(20)).unwrap();
+        assert_eq!(local_hist.len(), 1);
+        assert_eq!(local_hist[0].rule_id, "local-rule");
+        assert_eq!(local_hist[0].status, "completed");
+        assert_eq!(local_hist[0].action, "star");
+        assert!(!local_hist[0].mail_id.is_empty());
+
+        store.run_single_rule(&remote.id).unwrap();
+        let server_hist = store.rule_history(Some(&remote.id), Some(20)).unwrap();
+        assert_eq!(server_hist.len(), 1);
+        assert_eq!(server_hist[0].rule_id, "remote-rule");
+        assert_eq!(server_hist[0].status, "queued");
+        assert!(!server_hist[0].mail_id.is_empty());
+
+        let summaries = store.rule_history_summary().unwrap();
+        let local_sum = summaries.iter().find(|s| s.rule_id == "local-rule").unwrap();
+        assert_eq!(local_sum.total, 1);
+        assert_eq!(local_sum.completed, 1);
+        let remote_sum = summaries.iter().find(|s| s.rule_id == "remote-rule").unwrap();
+        assert_eq!(remote_sum.total, 1);
+        assert_eq!(remote_sum.pending, 1);
+
+        let all_hist = store.rule_history(None, Some(20)).unwrap();
+        assert_eq!(all_hist.len(), 2);
     }
 }

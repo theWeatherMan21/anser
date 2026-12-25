@@ -516,3 +516,12 @@ export interface BulkSendPreset {
   isDefault: boolean;
   updatedAt: string;
 }
+
+export interface RuleHistorySummary {
+  ruleId: string;
+  total: number;
+  completed: number;
+  pending: number;
+  attention: number;
+  lastAt: string;
+}

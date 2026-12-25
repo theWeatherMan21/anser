@@ -13428,3 +13428,174 @@ body.site-body #root {
     overflow: visible;
   }
 }
+
+/* === Rule Bound History & Intuitive Movement Timeline === */
+.rule-card-wrapper {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.rule-card-wrapper.is-dragging {
+  opacity: 0.55;
+}
+.rule-card-wrapper.is-drop-target {
+  box-shadow: 0 -2px 0 0 var(--primary);
+}
+.rule-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-foreground);
+  cursor: grab;
+  padding: 2px;
+  border-radius: 4px;
+  touch-action: none;
+}
+.rule-drag-handle:active {
+  cursor: grabbing;
+}
+.rule-card-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.rule-history-drawer {
+  margin-top: -1px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: 0 0 10px 10px;
+  background: color-mix(in srgb, var(--muted-surface, var(--background)) 70%, transparent);
+}
+.rule-history-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rule-history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rule-history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.rule-history-search {
+  position: relative;
+  min-width: 180px;
+  max-width: 260px;
+  flex: 1 1 180px;
+}
+.rule-history-search-icon {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted-foreground);
+  pointer-events: none;
+}
+.rule-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.rule-history-empty {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  padding: 10px 4px;
+}
+.rule-history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  background: var(--card);
+}
+.rule-history-row.is-attention {
+  border-color: color-mix(in srgb, var(--destructive) 45%, var(--border));
+}
+.rule-history-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.rule-history-row-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+.rule-movement-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+}
+.rule-movement-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.rule-movement-folder {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  color: var(--muted-foreground);
+}
+.rule-movement-folder.is-target {
+  color: var(--foreground);
+  font-weight: 500;
+}
+.rule-history-row-error {
+  font-size: 11.5px;
+  color: var(--destructive);
+  word-break: break-word;
+  margin: 0;
+}
+.rule-editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card) 85%, transparent);
+}
+.rule-editor-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.02em;
+}
+.rule-editor-summary {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--foreground);
+}

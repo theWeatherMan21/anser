@@ -42,13 +42,16 @@ const states: Record<string, string> = {
     return t("common.canceled");
   },
 };
-export function RuleRunsPanel() {
+export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RuleRun[] | null>(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const active = useRef(false),
     reload = useRef<() => Promise<void>>(async () => {});
+  const pendingCount =
+    items?.filter((item) => !["completed", "cancelled"].includes(item.status))
+      .length ?? 0;
   useEffect(() => {
     let live = true;
     const update = coalesceRefresh(async () => {
@@ -64,12 +67,17 @@ export function RuleRunsPanel() {
     });
     reload.current = update;
     void update();
-    const timer = setInterval(() => void update(), 5000);
+    if (!open && pendingCount === 0) {
+      return () => {
+        live = false;
+      };
+    }
+    const timer = setInterval(() => void update(), 8000);
     return () => {
       live = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [open, pendingCount, refreshKey]);
   async function action(id: string, kind: string) {
     if (active.current) return;
     active.current = true;

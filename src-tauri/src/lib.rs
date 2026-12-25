@@ -586,6 +586,26 @@ async fn rule_executions(
         .map_err(err)?
 }
 #[tauri::command]
+async fn rule_history(
+    state: tauri::State<'_, AppState>,
+    rule_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<rule_operations::RuleExecution>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.rule_history(rule_id.as_deref(), limit))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn rule_history_summary(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<rule_operations::RuleHistorySummary>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.rule_history_summary())
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
 async fn rule_runs(state: tauri::State<'_, AppState>) -> Result<Vec<rule_runs::RuleRunView>> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.rule_runs())
@@ -631,6 +651,17 @@ async fn run_rules(state: tauri::State<'_, AppState>) -> Result<u32> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = gate.try_lock().map_err(|_| "正在处理邮件，请稍后重试")?;
         store.run_rules()
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+async fn run_single_rule(state: tauri::State<'_, AppState>, rule_id: String) -> Result<u32> {
+    let store = state.store.clone();
+    let gate = state.gate.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = gate.try_lock().map_err(|_| "正在处理邮件，请稍后重试")?;
+        store.run_single_rule(&rule_id)
     })
     .await
     .map_err(err)?
@@ -3972,11 +4003,14 @@ pub fn run() {
             dismiss_retired_server_operation,
             save_rules,
             rule_executions,
+            rule_history,
+            rule_history_summary,
             rule_runs,
             rule_run_action,
             retry_rule_execution,
             preview_rule,
             run_rules,
+            run_single_rule,
             connect_account,
             cancel_authorization,
             edit_account,

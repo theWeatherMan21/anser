@@ -1037,7 +1037,12 @@ export async function call<T = void>(
       case "sync_failures":
       case "directory_operations":
       case "rule_executions":
+      case "rule_history":
+      case "rule_history_summary":
         result = [];
+        break;
+      case "run_single_rule":
+        result = 0;
         break;
       case "sync_failure_action":
       case "record_frontend_error":
@@ -1802,6 +1807,8 @@ export async function call<T = void>(
         "diagnostic_log_status",
         "directory_operations",
         "rule_executions",
+        "rule_history",
+        "rule_history_summary",
         "folder_settings",
         "retention_settings",
         "archive_jobs",

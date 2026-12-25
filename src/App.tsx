@@ -2416,7 +2416,8 @@ export default function App({
       const mail = await call<Mail>("mail_metadata", { id });
       if (
         generation !== notificationGeneration.current ||
-        notificationContext.current.page !== "workbench"
+        (notificationContext.current.page !== "workbench" &&
+          notificationContext.current.page !== "rules")
       )
         return;
       setPage("mail");
@@ -4612,6 +4613,7 @@ export default function App({
                 setSettingsSection("tasks");
                 setPage("settings");
               }}
+              onOpenMail={(id) => void openWorkMail(id)}
             />
           ) : page === "settings" || page === "storage" ? (
             <section className="workspace-panel settings-workspace">

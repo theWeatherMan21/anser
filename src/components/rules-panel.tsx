@@ -16,9 +16,13 @@ import {
   Plus,
   ArrowDown,
   ArrowUp,
+  ArrowUpToLine,
   ArrowRight,
   CalendarDays,
+  Copy,
   Download,
+  GripVertical,
+  History,
   LoaderCircle,
   SlidersHorizontal,
   Trash2,
@@ -52,6 +56,7 @@ import type {
   Condition,
   Rule,
   RuleAction,
+  RuleHistorySummary,
   Snapshot,
   FolderSettings,
 } from "@/lib/types";
@@ -66,7 +71,12 @@ import {
   SelectValue,
 } from "./ui/select";
 import { RuleServerFolders } from "./rule-server-folders";
-import { RuleExecutions } from "./rule-executions";
+import {
+  RuleExecutionList,
+  RuleExecutions,
+  ruleExecutionCategory,
+  type RuleExecution,
+} from "./rule-executions";
 import { RuleRunsPanel } from "./rule-runs";
 import {
   Tooltip,
@@ -329,11 +339,13 @@ export function RulesPanel({
   onChange,
   onRulesSaved,
   onShowTasks,
+  onOpenMail,
 }: {
   data: Snapshot;
   onChange: () => void;
   onRulesSaved?: (rules: Rule[]) => void;
   onShowTasks: () => void;
+  onOpenMail?: (mailId: string) => void;
 }) {
   const [rulesList, setRulesList] = useState<Rule[]>(data.rules);
   const rulesRef = useRef<Rule[]>(data.rules);
@@ -344,9 +356,25 @@ export function RulesPanel({
   }, [data.rules]);
   const [editing, setEditing] = useState<Rule | null>(null),
     [busy, setBusy] = useState(false),
+    [runningRuleId, setRunningRuleId] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
     [previewing, setPreviewing] = useState(false),
     [preview, setPreview] = useState<string[] | null>(null);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  const [historySummaries, setHistorySummaries] = useState<
+    Record<string, RuleHistorySummary>
+  >({});
+  const [expandedRuleHistoryId, setExpandedRuleHistoryId] = useState<
+    string | null
+  >(null);
+  const [ruleHistoryCache, setRuleHistoryCache] = useState<
+    Record<string, RuleExecution[]>
+  >({});
+  const [ruleHistoryLoading, setRuleHistoryLoading] = useState<string | null>(
+    null,
+  );
+  const [draggedRuleId, setDraggedRuleId] = useState<string | null>(null);
+  const [dropTargetRuleId, setDropTargetRuleId] = useState<string | null>(null);
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const hasEnabledRule = rulesList.some((rule) => rule.enabled);
   const remote = (r: Rule) => ruleActions(r).some(remoteAction);
@@ -381,6 +409,99 @@ export function RulesPanel({
       live = false;
     };
   }, [remoteAccounts]);
+  useEffect(() => {
+    let live = true;
+    async function loadSummaries() {
+      let summaryRows: RuleHistorySummary[] | undefined;
+      try {
+        summaryRows = await call<RuleHistorySummary[]>("rule_history_summary");
+      } catch {
+        summaryRows = undefined;
+      }
+      if (!Array.isArray(summaryRows)) {
+        try {
+          const fallback = await call<RuleExecution[]>("rule_executions");
+          if (Array.isArray(fallback)) {
+            const derived: Record<string, RuleHistorySummary> = {};
+            for (const item of fallback) {
+              const rid = item.ruleId || "";
+              if (!rid) continue;
+              const entry = (derived[rid] ??= {
+                ruleId: rid,
+                total: 0,
+                completed: 0,
+                pending: 0,
+                attention: 0,
+                lastAt: "",
+              });
+              entry.total += 1;
+              const cat = ruleExecutionCategory(item.status);
+              if (cat === "completed") entry.completed += 1;
+              else if (cat === "attention") entry.attention += 1;
+              else if (item.status !== "cancelled") entry.pending += 1;
+              if (item.updatedAt > entry.lastAt) entry.lastAt = item.updatedAt;
+            }
+            if (live) setHistorySummaries(derived);
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (!live) return;
+      const map: Record<string, RuleHistorySummary> = {};
+      for (const row of summaryRows) {
+        map[row.ruleId] = row;
+      }
+      setHistorySummaries(map);
+    }
+    void loadSummaries();
+    return () => {
+      live = false;
+    };
+  }, [historyRefreshKey, rulesList.length]);
+  async function loadRuleHistory(ruleId: string) {
+    setRuleHistoryLoading(ruleId);
+    try {
+      let rows: RuleExecution[] | undefined;
+      try {
+        rows = await call<RuleExecution[]>("rule_history", {
+          ruleId,
+          limit: 80,
+        });
+      } catch {
+        rows = undefined;
+      }
+      if (!Array.isArray(rows)) {
+        const fallback = await call<RuleExecution[]>("rule_executions");
+        rows = Array.isArray(fallback)
+          ? fallback.filter((item) => item.ruleId === ruleId)
+          : [];
+      }
+      setRuleHistoryCache((prev) => ({ ...prev, [ruleId]: rows ?? [] }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setRuleHistoryLoading((cur) => (cur === ruleId ? null : cur));
+    }
+  }
+  function toggleRuleHistory(ruleId: string) {
+    if (expandedRuleHistoryId === ruleId) {
+      setExpandedRuleHistoryId(null);
+      return;
+    }
+    setExpandedRuleHistoryId(ruleId);
+    void loadRuleHistory(ruleId);
+  }
+  async function retryRuleHistoryItem(ruleId: string, executionId: string) {
+    try {
+      await call("retry_rule_execution", { id: executionId });
+      await loadRuleHistory(ruleId);
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
   const folderLabel = (r: Rule, path: string, fallback: string) =>
     folderNames[r.accountId]?.[path] ||
     (path === "INBOX" ? t("mail.folder.inbox") : fallback);
@@ -412,11 +533,31 @@ export function RulesPanel({
     try {
       const n = await call<number>("run_rules");
       toast.success(t("rules.editor.executedQueuedRuleActions", { value0: n }));
+      setHistoryRefreshKey((k) => k + 1);
+      if (expandedRuleHistoryId) void loadRuleHistory(expandedRuleHistoryId);
       onChange();
     } catch (e) {
       toast.error(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+  async function runSingle(rule: Rule) {
+    if (busy || runningRuleId) return;
+    setRunningRuleId(rule.id);
+    try {
+      const n = await call<number>("run_single_rule", { ruleId: rule.id });
+      toast.success(
+        t("rules.card.singleRunDone", { value0: rule.name, value1: n }),
+      );
+      setHistoryRefreshKey((k) => k + 1);
+      setExpandedRuleHistoryId(rule.id);
+      void loadRuleHistory(rule.id);
+      onChange();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setRunningRuleId(null);
     }
   }
   function move(i: number, d: number) {
@@ -425,6 +566,33 @@ export function RulesPanel({
     [rs[i], rs[i + d]] = [rs[i + d], rs[i]];
     void save(rs);
   }
+  function moveToTop(i: number) {
+    if (i <= 0) return;
+    const rs = [...rulesRef.current];
+    const [target] = rs.splice(i, 1);
+    rs.unshift(target);
+    void save(rs);
+  }
+  function duplicateRule(rule: Rule) {
+    setPreview(null);
+    const cloned = structuredClone(rule);
+    cloned.id = crypto.randomUUID();
+    cloned.name = `${rule.name} (${t("bulk.copySuffix")})`;
+    setEditing(withActions(cloned, ruleActions(cloned)));
+  }
+  function reorderByDrag(sourceId: string, targetId: string) {
+    if (sourceId === targetId) return;
+    const rs = [...rulesRef.current];
+    const fromIdx = rs.findIndex((x) => x.id === sourceId);
+    const toIdx = rs.findIndex((x) => x.id === targetId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = rs.splice(fromIdx, 1);
+    rs.splice(toIdx, 0, moved);
+    void save(rs);
+  }
+  const eligibleRemoteAccounts = data.accounts.filter(
+    (a) => a.enabled && a.protocol === "imap" && a.provider !== "gmail",
+  );
   const [appleImportOpen, setAppleImportOpen] = useState(false);
   const [appleImportLoading, setAppleImportLoading] = useState(false);
   const [appleImportSaving, setAppleImportSaving] = useState(false);
@@ -576,13 +744,60 @@ export function RulesPanel({
                 step.sourceFolder.toLowerCase() ===
                   step.destination.toLowerCase()),
           );
+          const summary = historySummaries[r.id];
+          const isHistoryOpen = expandedRuleHistoryId === r.id;
+          const isDragging = draggedRuleId === r.id;
+          const isDropTarget =
+            dropTargetRuleId === r.id && draggedRuleId !== r.id;
           return (
+            <div
+              key={r.id}
+              data-rule-card-id={r.id}
+              className={`rule-card-wrapper${isDragging ? " is-dragging" : ""}${isDropTarget ? " is-drop-target" : ""}`}
+            >
             <article
               className={`rule-card ${r.enabled ? "" : "disabled-rule"}`}
-              key={r.id}
             >
-              <div className="rule-number">
-                {String(i + 1).padStart(2, "0")}
+              <div className="flex flex-col items-center gap-1">
+                <div className="rule-number">
+                  {String(i + 1).padStart(2, "0")}
+                </div>
+                {rulesList.length > 1 && (
+                  <span
+                    className="rule-drag-handle"
+                    title={t("rules.card.dragPriority")}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return;
+                      event.preventDefault();
+                      setDraggedRuleId(r.id);
+                      const handleMove = (e: PointerEvent) => {
+                        const hit = document
+                          .elementFromPoint(e.clientX, e.clientY)
+                          ?.closest<HTMLElement>("[data-rule-card-id]");
+                        setDropTargetRuleId(
+                          hit?.getAttribute("data-rule-card-id") || null,
+                        );
+                      };
+                      const handleUp = (e: PointerEvent) => {
+                        window.removeEventListener("pointermove", handleMove);
+                        window.removeEventListener("pointerup", handleUp);
+                        const hit = document
+                          .elementFromPoint(e.clientX, e.clientY)
+                          ?.closest<HTMLElement>("[data-rule-card-id]");
+                        const targetId = hit?.getAttribute("data-rule-card-id");
+                        if (targetId && targetId !== r.id) {
+                          reorderByDrag(r.id, targetId);
+                        }
+                        setDraggedRuleId(null);
+                        setDropTargetRuleId(null);
+                      };
+                      window.addEventListener("pointermove", handleMove);
+                      window.addEventListener("pointerup", handleUp);
+                    }}
+                  >
+                    <GripVertical size={13} aria-hidden="true" />
+                  </span>
+                )}
               </div>
               <div className="rule-body">
                 <div className="rule-title">
@@ -658,7 +873,14 @@ export function RulesPanel({
                             {step.destination
                               ? t("rules.editor.quotedCondition", {
                                   value0: actions[step.action],
-                                  value1: step.destination,
+                                  value1:
+                                    remoteAction(step)
+                                      ? folderLabel(
+                                          r,
+                                          step.destination,
+                                          step.destination,
+                                        )
+                                      : step.destination,
                                 })
                               : actions[step.action]}
                           </span>
@@ -666,6 +888,39 @@ export function RulesPanel({
                       </span>
                     ))}
                   </div>
+                </div>
+                <div className="rule-card-meta-row">
+                  <Button
+                    type="button"
+                    variant={isHistoryOpen ? "secondary" : "ghost"}
+                    size="xs"
+                    className="h-6 gap-1.5 px-2 text-[11.5px] font-normal"
+                    onClick={() => toggleRuleHistory(r.id)}
+                  >
+                    <History size={12} aria-hidden="true" />
+                    <span>
+                      {summary && summary.total > 0
+                        ? t("rules.history.summaryLine", {
+                            value0: summary.total,
+                            value1: summary.completed,
+                          })
+                        : t("rules.history.toggleRuleHistory")}
+                    </span>
+                  </Button>
+                  {summary && summary.pending > 0 && (
+                    <Badge variant="outline" className="text-[11px]">
+                      {t("rules.history.summaryPending", {
+                        value0: summary.pending,
+                      })}
+                    </Badge>
+                  )}
+                  {summary && summary.attention > 0 && (
+                    <Badge variant="destructive" className="text-[11px]">
+                      {t("rules.history.summaryAttention", {
+                        value0: summary.attention,
+                      })}
+                    </Badge>
+                  )}
                 </div>
               </div>
               <div className="rule-controls">
@@ -682,6 +937,29 @@ export function RulesPanel({
                 />
                 <span className="rule-controls-divider" aria-hidden="true" />
                 <div className="rule-control-buttons">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title={t("rules.card.runSingle")}
+                    disabled={busy || !!runningRuleId}
+                    onClick={() => void runSingle(r)}
+                  >
+                    {runningRuleId === r.id ? (
+                      <LoaderCircle size={14} className="animate-spin" />
+                    ) : (
+                      <RoundedPlayIcon size={13} />
+                    )}
+                  </Button>
+                  {i > 1 && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      title={t("rules.card.moveTop")}
+                      onClick={() => moveToTop(i)}
+                    >
+                      <ArrowUpToLine size={14} />
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -703,6 +981,14 @@ export function RulesPanel({
                   <Button
                     variant="ghost"
                     size="icon-sm"
+                    title={t("rules.card.duplicate")}
+                    onClick={() => duplicateRule(r)}
+                  >
+                    <Copy size={13} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
                     title={t("rules.editor.editRule")}
                     onClick={() => {
                       setPreview(null);
@@ -716,6 +1002,25 @@ export function RulesPanel({
                 </div>
               </div>
             </article>
+            {isHistoryOpen && (
+              <div className="rule-history-drawer">
+                {ruleHistoryLoading === r.id && !ruleHistoryCache[r.id] ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("rules.execution.loadingRuleHistory")}
+                  </p>
+                ) : (
+                  <RuleExecutionList
+                    items={ruleHistoryCache[r.id] ?? []}
+                    showRuleName={false}
+                    emptyText={t("rules.history.emptyForRule")}
+                    onRetry={(execId) => void retryRuleHistoryItem(r.id, execId)}
+                    onShowTasks={onShowTasks}
+                    onOpenMail={onOpenMail}
+                  />
+                )}
+              </div>
+            )}
+            </div>
           );
         })}
         {!rulesList.length && (
@@ -739,10 +1044,13 @@ export function RulesPanel({
         )}
       </div>
       <RuleExecutions
+        rules={rulesList}
+        refreshKey={historyRefreshKey}
         onShowTasks={onShowTasks}
-        defaultCollapsed={!rulesList.length}
+        onOpenMail={onOpenMail}
+        defaultCollapsed={true}
       />
-      <RuleRunsPanel />
+      <RuleRunsPanel refreshKey={historyRefreshKey} />
       <Dialog
         open={!!editing}
         onOpenChange={(v) => {
@@ -782,7 +1090,163 @@ export function RulesPanel({
               }}
             >
               <ScrollArea fade="vertical" className="min-h-0 flex-1">
-                <div className="flex flex-col gap-4 px-6 py-4">
+                <div className="flex flex-col gap-3 px-6 py-4">
+                  <div className="rule-editor-summary">
+                    <strong>{t("rules.editor.summaryPrefix")}</strong>{" "}
+                    {editing.conditions.every((c) => !c.value.trim()) ? (
+                      <span className="text-muted-foreground">
+                        {t("rules.editor.summaryEmpty")}
+                      </span>
+                    ) : (
+                      <>
+                        {editing.mode === "all"
+                          ? t("rules.editor.summaryAll")
+                          : t("rules.editor.summaryAny")}{" "}
+                        (
+                        {editing.conditions
+                          .map((c) =>
+                            t("rules.editor.value", {
+                              value0: fields[c.field],
+                              value1:
+                                conditionOperators[c.operator] || c.operator,
+                              value2: conditionValueLabel(c),
+                            }),
+                          )
+                          .join(
+                            editing.mode === "all"
+                              ? ` ${t("rules.editor.and").trim()} `
+                              : ` ${t("rules.editor.or").trim()} `,
+                          )}
+                        ) →{" "}
+                        {ruleActions(editing)
+                          .map((s) =>
+                            s.destination
+                              ? `${actions[s.action]}「${s.destination}」`
+                              : actions[s.action],
+                          )
+                          .join(" → ")}
+                      </>
+                    )}
+                  </div>
+                  {!rulesList.some((r) => r.id === editing.id) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-muted-foreground">
+                        {t("rules.editor.quickTemplates")}：
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          setEditing(
+                            withActions(
+                              {
+                                ...editing,
+                                name:
+                                  editing.name ||
+                                  t("rules.editor.tplSenderMoveName"),
+                                conditions: [
+                                  {
+                                    field: "sender",
+                                    operator: "contains",
+                                    value: "",
+                                  },
+                                ],
+                                accountId:
+                                  editing.accountId ||
+                                  (eligibleRemoteAccounts.length === 1
+                                    ? eligibleRemoteAccounts[0].id
+                                    : ""),
+                              },
+                              [
+                                {
+                                  action:
+                                    eligibleRemoteAccounts.length > 0
+                                      ? "serverMove"
+                                      : "folder",
+                                  destination: "",
+                                  sourceFolder:
+                                    eligibleRemoteAccounts.length > 0
+                                      ? "INBOX"
+                                      : "",
+                                },
+                              ],
+                            ),
+                          )
+                        }
+                      >
+                        {t("rules.editor.tplSenderMove")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          setEditing(
+                            withActions(
+                              {
+                                ...editing,
+                                name:
+                                  editing.name ||
+                                  t("rules.editor.tplSubjectTagName"),
+                                conditions: [
+                                  {
+                                    field: "subject",
+                                    operator: "contains",
+                                    value: "",
+                                  },
+                                ],
+                              },
+                              [
+                                {
+                                  action: tags.length > 0 ? "tag" : "folder",
+                                  destination: tags[0] ?? "",
+                                  sourceFolder: "",
+                                },
+                              ],
+                            ),
+                          )
+                        }
+                      >
+                        {t("rules.editor.tplSubjectTag")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          setEditing(
+                            withActions(
+                              {
+                                ...editing,
+                                name:
+                                  editing.name ||
+                                  t("rules.editor.tplAutoReadStarName"),
+                              },
+                              [
+                                {
+                                  action: "read",
+                                  destination: "",
+                                  sourceFolder: "",
+                                },
+                                {
+                                  action: "star",
+                                  destination: "",
+                                  sourceFolder: "",
+                                },
+                              ],
+                            ),
+                          )
+                        }
+                      >
+                        {t("rules.editor.tplAutoReadStar")}
+                      </Button>
+                    </div>
+                  )}
+                  <div className="rule-editor-section">
+                  <div className="rule-editor-section-title">
+                    {t("rules.editor.sectionBasic")}
+                  </div>
                   <div className="field">
                     <Label>{t("rules.editor.ruleName")}</Label>
                     <Input
@@ -859,6 +1323,11 @@ export function RulesPanel({
                         </SelectGroup>
                       </SelectField>
                     </div>
+                  </div>
+                  </div>
+                  <div className="rule-editor-section">
+                  <div className="rule-editor-section-title">
+                    {t("rules.editor.sectionConditions")}
                   </div>
                   <div className="conditions">
                     {editing.conditions.map((c, i) => (
@@ -1078,6 +1547,11 @@ export function RulesPanel({
                     <Plus size={14} />
                     {t("rules.editor.addCondition")}
                   </Button>
+                  </div>
+                  <div className="rule-editor-section">
+                  <div className="rule-editor-section-title">
+                    {t("rules.editor.sectionActions")}
+                  </div>
                   <div className="field">
                     <Label>{t("rules.editor.runActionsOrder")}</Label>
                     {ruleActions(editing).map((step, index) => (
@@ -1099,22 +1573,30 @@ export function RulesPanel({
                                   })
                             }
                             value={step.action}
-                            onValueChange={(value) =>
+                            onValueChange={(value) => {
+                              const isRemote =
+                                value === "serverCopy" || value === "serverMove";
+                              const nextAccountId =
+                                isRemote &&
+                                !editing.accountId &&
+                                eligibleRemoteAccounts.length === 1
+                                  ? eligibleRemoteAccounts[0].id
+                                  : editing.accountId;
                               setEditing(
                                 withActions(
-                                  editing,
+                                  { ...editing, accountId: nextAccountId },
                                   ruleActions(editing).map((item, position) =>
                                     position === index
                                       ? {
                                           action: value,
                                           destination: "",
-                                          sourceFolder: "",
+                                          sourceFolder: isRemote ? "INBOX" : "",
                                         }
                                       : item,
                                   ),
                                 ),
-                              )
-                            }
+                              );
+                            }}
                           >
                             <SelectGroup>
                               {Object.entries(actions).map(([key, label]) => (
@@ -1337,6 +1819,7 @@ export function RulesPanel({
                     />
                     {t("rules.editor.stopProcessingLaterRules")}
                   </Label>
+                  </div>
                   <Button
                     type="button"
                     variant="outline"
@@ -1393,7 +1876,7 @@ export function RulesPanel({
                               })}
                         </p>
                       )}
-                      {preview.slice(0, 3).map((subject, i) => (
+                      {preview.slice(0, 20).map((subject, i) => (
                         <p key={i}>
                           {subject.endsWith(waitingPreviewSuffix)
                             ? t("rules.preview.waitingForOriginal", {
@@ -1405,6 +1888,14 @@ export function RulesPanel({
                             : subject}
                         </p>
                       ))}
+                      {preview.length > 20 && (
+                        <p className="text-xs text-muted-foreground">
+                          {t("rules.editor.previewMore", {
+                            value0: 20,
+                            value1: preview.length,
+                          })}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
