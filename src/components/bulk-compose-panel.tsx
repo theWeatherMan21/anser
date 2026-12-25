@@ -18,6 +18,7 @@ import {
   Star,
   Text,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -57,6 +58,7 @@ import type {
   BulkSendPreset,
   Compose,
   ComposeSignature,
+  ContactGroup,
   MailSignature,
 } from "@/lib/types";
 import { Badge } from "./ui/badge";
@@ -166,6 +168,7 @@ export function BulkComposePanel({
   const [presetsLoaded, setPresetsLoaded] = useState(false);
   const [activePresetId, setActivePresetId] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const [syncingToContacts, setSyncingToContacts] = useState(false);
   const [presetDialogOpen, setPresetDialogOpen] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState("");
   const [presetDefaultInput, setPresetDefaultInput] = useState(false);
@@ -1297,7 +1300,42 @@ export function BulkComposePanel({
                   value1: totalAddresses,
                 })}
               </span>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {groups.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={sending || syncingToContacts}
+                    onClick={async () => {
+                      setSyncingToContacts(true);
+                      try {
+                        const activePreset = presets.find(
+                          (p) => p.id === activePresetId,
+                        );
+                        const synced = await call<ContactGroup[]>(
+                          "sync_bulk_groups_to_contacts",
+                          {
+                            extraGroups: groups,
+                            extraLabel: activePreset?.name || "",
+                          },
+                        );
+                        toast.success(
+                          t("bulk.syncedToContactsToast", {
+                            value0: Array.isArray(synced) ? synced.length : 0,
+                          }),
+                        );
+                      } catch (e) {
+                        toast.error(String(e));
+                      } finally {
+                        setSyncingToContacts(false);
+                      }
+                    }}
+                  >
+                    <Users size={13} />
+                    {t("bulk.syncToContacts")}
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"

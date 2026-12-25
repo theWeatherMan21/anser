@@ -641,6 +641,25 @@ pub struct BulkSendPreset {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_preset_id: String,
+    #[serde(default)]
+    pub source_preset_name: String,
+    #[serde(default)]
+    pub source_group_id: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

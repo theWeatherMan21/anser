@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { call } from "@/lib/api";
 import { coalesceRefresh } from "@/lib/refresh-queue";
+import { useConfirmation } from "@/hooks/use-confirmation";
+import { toast } from "sonner";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { Input } from "./ui/input";
@@ -23,6 +25,12 @@ import { Card, CardContent } from "./ui/card";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { SelectField, SelectOption } from "./ui/select-field";
 import { SelectGroup } from "./ui/select";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "./ui/tooltip";
 import { TaskPanelHeader } from "./task-panel-header";
 import type { Rule } from "@/lib/types";
 
@@ -153,6 +161,9 @@ export function RuleExecutionList({
   busy = false,
   emptyText,
   onRetry,
+  onDismiss,
+  onDismissAllBlocked,
+  onCancelTask,
   onShowTasks,
   onOpenMail,
 }: {
@@ -161,6 +172,9 @@ export function RuleExecutionList({
   busy?: boolean;
   emptyText?: string;
   onRetry?: (id: string) => void;
+  onDismiss?: (id: string) => void;
+  onDismissAllBlocked?: () => void;
+  onCancelTask?: (operationId: string) => void;
   onShowTasks: () => void;
   onOpenMail?: (mailId: string) => void;
 }) {
@@ -171,14 +185,16 @@ export function RuleExecutionList({
     let attention = 0;
     let pending = 0;
     let completed = 0;
+    let dismissible = 0;
     for (const item of items) {
       if (item.status === "cancelled") continue;
+      if (!item.operationId && item.status === "blocked") dismissible++;
       const cat = ruleExecutionCategory(item.status);
       if (cat === "attention") attention++;
       else if (cat === "completed") completed++;
       else pending++;
     }
-    return { total: items.length, attention, pending, completed };
+    return { total: items.length, attention, pending, completed, dismissible };
   }, [items]);
 
   const filtered = useMemo(() => {
@@ -207,6 +223,7 @@ export function RuleExecutionList({
   }
 
   return (
+    <TooltipProvider delayDuration={300}>
     <div className="rule-history-container">
       <div className="rule-history-toolbar">
         <div className="rule-history-filters">
@@ -229,6 +246,19 @@ export function RuleExecutionList({
               <span className="tabular-nums text-muted-foreground">{count}</span>
             </Button>
           ))}
+          {counts.dismissible > 0 && onDismissAllBlocked && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={onDismissAllBlocked}
+            >
+              {t("rules.execution.dismissAllBlocked", {
+                value0: counts.dismissible,
+              })}
+            </Button>
+          )}
         </div>
         {items.length > 6 && (
           <div className="rule-history-search">
@@ -249,11 +279,19 @@ export function RuleExecutionList({
         <div className="rule-history-list" role="list">
           {filtered.map((item) => {
             const cat = ruleExecutionCategory(item.status);
-            const retryable =
-              !item.operationId && item.status === "blocked" && !!onRetry;
-            const viewTasks =
+            const isUnqueuedBlocked =
+              !item.operationId && item.status === "blocked";
+            const retryable = isUnqueuedBlocked && !!onRetry;
+            const dismissible = isUnqueuedBlocked && !!onDismiss;
+            const cancellableTask =
               !!item.operationId &&
-              !["completed", "cancelled"].includes(item.status);
+              ["queued", "blocked"].includes(item.status) &&
+              !!onCancelTask;
+            const viewTasks =
+              isUnqueuedBlocked ||
+              (!!item.operationId &&
+                !["completed", "cancelled"].includes(item.status));
+            const canOpenMail = !!item.mailId && !!onOpenMail;
             const hasRoute = Boolean(item.source && item.target);
             const hasTargetOnly = !hasRoute && Boolean(item.target);
 
@@ -374,25 +412,86 @@ export function RuleExecutionList({
                       </span>
                     )}
                   </div>
-                  {(retryable || viewTasks) && (
-                    <div className="flex shrink-0 items-center gap-1">
+                  {(retryable ||
+                    dismissible ||
+                    cancellableTask ||
+                    viewTasks ||
+                    canOpenMail) && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1">
                       {retryable && (
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => onRetry?.(item.id)}
-                        >
-                          {t("rules.execution.recheckQueue")}
-                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() => onRetry?.(item.id)}
+                            >
+                              {t("rules.execution.recheckQueue")}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t("rules.execution.retryTooltip")}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                      {dismissible && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() => onDismiss?.(item.id)}
+                            >
+                              {t("rules.execution.dismiss")}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t("rules.execution.dismissTooltip")}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                      {cancellableTask && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() => onCancelTask?.(item.operationId!)}
+                            >
+                              {t("rules.execution.cancelTask")}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t("rules.execution.cancelTaskTooltip")}
+                          </TooltipContent>
+                        </Tooltip>
                       )}
                       {viewTasks && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={onShowTasks}
+                            >
+                              {t("rules.execution.viewTasksShort")}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t("rules.execution.viewTasksTooltip")}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                      {canOpenMail && (
                         <Button
-                          variant="outline"
+                          variant="ghost"
                           size="xs"
-                          onClick={onShowTasks}
+                          onClick={() => onOpenMail!(item.mailId!)}
                         >
-                          {t("rules.execution.viewServerTasks")}
+                          {t("rules.execution.openMail")}
                         </Button>
                       )}
                     </div>
@@ -407,22 +506,26 @@ export function RuleExecutionList({
         </div>
       )}
     </div>
+    </TooltipProvider>
   );
 }
 
 export function RuleExecutions({
   rules = [],
   refreshKey = 0,
+  onMutated,
   onShowTasks,
   onOpenMail,
   defaultCollapsed,
 }: {
   rules?: Rule[];
   refreshKey?: number;
+  onMutated?: () => void;
   onShowTasks: () => void;
   onOpenMail?: (mailId: string) => void;
   defaultCollapsed?: boolean;
 }) {
+  const { askConfirmation, confirmationDialog } = useConfirmation();
   const [open, setOpen] = useState(!defaultCollapsed);
   const [selectedRuleId, setSelectedRuleId] = useState("__all__");
   const [items, setItems] = useState<RuleExecution[] | null>(null);
@@ -485,6 +588,65 @@ export function RuleExecutions({
     try {
       await call("retry_rule_execution", { id });
       await reload();
+      onMutated?.();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function dismiss(id: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await call("dismiss_rule_execution", { id });
+      await reload();
+      onMutated?.();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function dismissAllBlocked() {
+    if (busy || !items) return;
+    const count = items.filter(
+      (item) => !item.operationId && item.status === "blocked",
+    ).length;
+    if (count === 0) return;
+    const ok = await askConfirmation({
+      title: t("rules.execution.dismissAllConfirmTitle"),
+      description: t("rules.execution.dismissAllConfirmDesc", { value0: count }),
+      action: t("rules.execution.dismiss"),
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const ruleFilter =
+        selectedRuleId && selectedRuleId !== "__all__" ? selectedRuleId : null;
+      const n = await call<number>("dismiss_blocked_rule_executions", {
+        ruleId: ruleFilter,
+      });
+      toast.success(t("rules.execution.dismissedToast", { value0: n }));
+      await reload();
+      onMutated?.();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function cancelTask(operationId: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await call("directory_operation_action", {
+        id: operationId,
+        action: "cancel",
+      });
+      toast.success(t("rules.execution.taskCancelledToast"));
+      await reload();
+      onMutated?.();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -498,72 +660,82 @@ export function RuleExecutions({
     ).length ?? 0;
 
   return (
-    <Collapsible open={open} onOpenChange={setOpen} asChild>
-      <Card className="mt-6">
-        <TaskPanelHeader
-          title={t("rules.history.globalTitle")}
-          badge={
-            items && (
-              <Badge variant={attentionCount > 0 ? "destructive" : "secondary"}>
-                {attentionCount > 0
-                  ? t("rules.history.attentionCount", { value0: attentionCount })
-                  : t("rules.history.recentCount", { value0: items.length })}
-              </Badge>
-            )
-          }
-          description={t("rules.history.globalDesc")}
-          onRefresh={reload}
-        />
-        <CollapsibleContent asChild>
-          <CardContent className="flex flex-col gap-3">
-            {rules.length > 0 && (
-              <div className="flex items-center gap-2">
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {t("rules.history.filterByRule")}
-                </span>
-                <SelectField
-                  value={selectedRuleId}
-                  onValueChange={setSelectedRuleId}
-                  className="h-8 w-[240px] max-w-full text-xs"
-                  aria-label={t("rules.history.filterByRule")}
+    <>
+      <Collapsible open={open} onOpenChange={setOpen} asChild>
+        <Card className="mt-6">
+          <TaskPanelHeader
+            title={t("rules.history.globalTitle")}
+            badge={
+              items && (
+                <Badge
+                  variant={attentionCount > 0 ? "destructive" : "secondary"}
                 >
-                  <SelectGroup>
-                    <SelectOption value="__all__">
-                      {t("rules.history.allRules")}
-                    </SelectOption>
-                    {rules.map((r) => (
-                      <SelectOption key={r.id} value={r.id}>
-                        {r.name}
+                  {attentionCount > 0
+                    ? t("rules.history.attentionCount", {
+                        value0: attentionCount,
+                      })
+                    : t("rules.history.recentCount", { value0: items.length })}
+                </Badge>
+              )
+            }
+            description={t("rules.history.globalDesc")}
+            onRefresh={reload}
+          />
+          <CollapsibleContent asChild>
+            <CardContent className="flex flex-col gap-3">
+              {rules.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {t("rules.history.filterByRule")}
+                  </span>
+                  <SelectField
+                    value={selectedRuleId}
+                    onValueChange={setSelectedRuleId}
+                    className="h-8 w-[240px] max-w-full text-xs"
+                    aria-label={t("rules.history.filterByRule")}
+                  >
+                    <SelectGroup>
+                      <SelectOption value="__all__">
+                        {t("rules.history.allRules")}
                       </SelectOption>
-                    ))}
-                  </SelectGroup>
-                </SelectField>
-              </div>
-            )}
-            {error && (
-              <Alert variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
-            {!items && !error && (
-              <Skeleton
-                className="h-16"
-                aria-label={t("rules.execution.loadingRuleHistory")}
-              />
-            )}
-            {items && (
-              <RuleExecutionList
-                items={items}
-                showRuleName={selectedRuleId === "__all__"}
-                busy={busy}
-                onRetry={(id) => void retry(id)}
-                onShowTasks={onShowTasks}
-                onOpenMail={onOpenMail}
-              />
-            )}
-          </CardContent>
-        </CollapsibleContent>
-      </Card>
-    </Collapsible>
+                      {rules.map((r) => (
+                        <SelectOption key={r.id} value={r.id}>
+                          {r.name}
+                        </SelectOption>
+                      ))}
+                    </SelectGroup>
+                  </SelectField>
+                </div>
+              )}
+              {error && (
+                <Alert variant="destructive">
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
+              )}
+              {!items && !error && (
+                <Skeleton
+                  className="h-16"
+                  aria-label={t("rules.execution.loadingRuleHistory")}
+                />
+              )}
+              {items && (
+                <RuleExecutionList
+                  items={items}
+                  showRuleName={selectedRuleId === "__all__"}
+                  busy={busy}
+                  onRetry={(id) => void retry(id)}
+                  onDismiss={(id) => void dismiss(id)}
+                  onDismissAllBlocked={() => void dismissAllBlocked()}
+                  onCancelTask={(opId) => void cancelTask(opId)}
+                  onShowTasks={onShowTasks}
+                  onOpenMail={onOpenMail}
+                />
+              )}
+            </CardContent>
+          </CollapsibleContent>
+        </Card>
+      </Collapsible>
+      {confirmationDialog}
+    </>
   );
 }

@@ -3,6 +3,22 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.1（群发组同步至通讯录、规则支持分组条件与「全部文件夹」来源、执行记录操作优化）
+
+- **群发收件组自动同步到通讯录并支持手动管理分组**（`src-tauri/src/models.rs`、`src-tauri/src/productivity.rs`、`src-tauri/src/lib.rs`、`src/components/contacts-panel.tsx`、`src/components/bulk-compose-panel.tsx`、`src/App.tsx`、`src/lib/api.ts`、`src/index.css`）：
+  - 新增 `ContactGroup`（存储于现有 `preferences['contact-groups']`，不升 `SCHEMA_VERSION`），保存群发预设时自动将各收件组同步至通讯录（独立于全局抄送，按 `bulk:<presetId>:<groupId>` 去重；手动新建或编辑过的分组自动转为 `manual` 受保护不被覆盖）。
+  - 群发邮件工具栏新增 **「同步到通讯录」**（可即时同步当前未保存的收件组）。
+  - 通讯录新增 **「分组」** 标签页：支持同步群发组、新建/编辑/删除分组、搜索成员、以及一键 **「写信给该组」**。
+- **过滤规则支持通讯录分组匹配与「全部文件夹」来源**（`src-tauri/src/rules.rs`、`src-tauri/src/rule_operations.rs`、`src-tauri/src/store.rs`、`src-tauri/src/rule_runs.rs`、`src/lib/rule-match.ts`、`src/components/rule-server-folders.tsx`、`src/components/rules-panel.tsx`）：
+  - 发件人 / 收件人 / 抄送 / 收件人或抄送条件新增 **「属于通讯录分组」**（`inGroup`）与 **「不属于通讯录分组」**（`notInGroup`）；下拉框显示组名与人数，规则卡片与实时摘要直接展示分组名，缺失或空分组安全返回不匹配（避免误伤全部邮件）。
+  - 服务器移动/复制规则的来源文件夹新增 **「全部文件夹」**（`*`）：自动匹配账号内所有非系统文件夹，排除目标文件夹及已发送/草稿/废纸篓/垃圾邮件；若同一封邮件同时存在于多个来源文件夹则安全阻塞等待核对。执行记录准确显示解析后的真实来源文件夹。
+- **重构规则执行记录操作语义并补齐忽略/取消/打开邮件选项**（`src-tauri/src/rule_operations.rs`、`src-tauri/src/lib.rs`、`src/components/rule-executions.tsx`、`src/components/rules-panel.tsx`、`src/lib/api.ts`、`src/locales/{zh-CN,en}.json`）：
+  - 原「重新检查并入队」改为直观的 **「重试执行」** 并补充悬停说明 Tooltip。
+  - 新增 `dismiss_rule_execution` 与 `dismiss_blocked_rule_executions(rule_id?)` 后端命令：未入队的阻塞记录支持 **「忽略」** 与工具栏 **「忽略全部阻塞（N）」**（安全标记为 `cancelled` /「已手动忽略」，清除红色待处理徽标且后续扫描不再重复报错）。
+  - 待提交的服务器任务新增 **「取消任务」**（调用 `directory_operation_action(..., "cancel")`）；阻塞记录也提供 **「查看任务」** 与 **「打开邮件」** 快捷入口。
+  - 修复 `RuleExecutions` 中 `<Collapsible asChild>` 包裹多个子节点导致的 Slot 异常。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh feature`：`0.2.0-fix2 → 0.2.1`。
+
 ## 2026-12-25 · v0.2.0-fix1（修复过滤规则编辑弹窗底部按钮被滚动区遮盖）
 
 - **修复「编辑过滤规则」弹窗遮盖**（`src/components/rules-panel.tsx`、`src/index.css`）：

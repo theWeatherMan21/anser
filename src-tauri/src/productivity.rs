@@ -705,7 +705,327 @@ impl Store {
                 [encoded],
             )
             .map_err(err)?;
+        self.sync_bulk_groups_to_contacts(None, None)?;
         Ok(())
+    }
+
+    pub(crate) fn parse_group_member_emails(raw: &str) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for piece in raw.split([',', ';', '，', '；', '\n', '\r', '\t']) {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = archive::addresses(trimmed).unwrap_or_default();
+            if !parsed.is_empty() {
+                for addr in parsed {
+                    let email = addr.email.trim();
+                    if email.is_empty() || email.parse::<lettre::Address>().is_err() {
+                        continue;
+                    }
+                    let key = email.to_lowercase();
+                    if seen.insert(key) {
+                        out.push(email.to_string());
+                    }
+                }
+            } else {
+                for token in trimmed.split_whitespace() {
+                    let candidate = token
+                        .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';'));
+                    if candidate.contains('@') && candidate.parse::<lettre::Address>().is_ok() {
+                        let key = candidate.to_lowercase();
+                        if seen.insert(key) {
+                            out.push(candidate.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn normalize_group_members(members: &[String]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in members {
+            for email in Self::parse_group_member_emails(item) {
+                let key = email.to_lowercase();
+                if seen.insert(key) {
+                    out.push(email);
+                }
+            }
+        }
+        out
+    }
+
+    fn read_contact_groups_raw(&self) -> Result<Option<Vec<ContactGroup>>> {
+        let raw: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT data FROM preferences WHERE key='contact-groups'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        match raw {
+            None => Ok(None),
+            Some(data) => Ok(Some(serde_json::from_str(&data).map_err(err)?)),
+        }
+    }
+
+    fn write_contact_groups_raw(&self, groups: &[ContactGroup]) -> Result<()> {
+        let encoded = serde_json::to_string(groups).map_err(err)?;
+        self.db()?
+            .execute(
+                "INSERT INTO preferences(key,data) VALUES('contact-groups',?1) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+                [encoded],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    fn record_group_members_in_auto_contacts(&self, groups: &[ContactGroup]) {
+        let mut headers = Vec::new();
+        for group in groups {
+            if !group.members.is_empty() {
+                headers.push(group.members.join(", "));
+            }
+        }
+        if headers.is_empty() {
+            return;
+        }
+        let own_lower: std::collections::HashSet<String> = self
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.email.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let Ok(mut db) = self.db() else {
+            return;
+        };
+        if Self::ensure_auto_contacts_table(&db).is_err() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp() as f64;
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let Ok(mut stmt) = tx.prepare_cached(
+            "INSERT INTO auto_contacts(email,name,last_seen,message_count,deleted)
+             VALUES(?1,'',?2,1,0)
+             ON CONFLICT(email) DO NOTHING",
+        ) else {
+            return;
+        };
+        for group in groups {
+            for email in &group.members {
+                let key = email.to_lowercase();
+                if own_lower.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                let _ = stmt.execute(params![email, now]);
+            }
+        }
+        drop(stmt);
+        let _ = tx.commit();
+    }
+
+    pub fn list_contact_groups(&self) -> Result<Vec<ContactGroup>> {
+        match self.read_contact_groups_raw()? {
+            Some(groups) => Ok(groups),
+            None => self.sync_bulk_groups_to_contacts(None, None),
+        }
+    }
+
+    pub fn contact_group_map(&self) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        let mut map = std::collections::HashMap::new();
+        for group in self.list_contact_groups()? {
+            let mut seen = std::collections::HashSet::new();
+            let emails: Vec<String> = group
+                .members
+                .iter()
+                .map(|m| m.trim().to_lowercase())
+                .filter(|m| !m.is_empty() && seen.insert(m.clone()))
+                .collect();
+            map.insert(group.id, emails);
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn contact_group_map_for_rules(
+        &self,
+        configured: &[Rule],
+    ) -> Result<crate::rules::ContactGroupMap> {
+        if !crate::rules::uses_contact_groups(configured) {
+            return Ok(crate::rules::ContactGroupMap::new());
+        }
+        self.contact_group_map()
+    }
+
+    pub fn save_contact_group(&self, group: &ContactGroup) -> Result<ContactGroup> {
+        let name = group.name.trim();
+        if name.is_empty() {
+            return Err("分组名称不能为空".into());
+        }
+        let members = Self::normalize_group_members(&group.members);
+        if members.is_empty() {
+            return Err("请至少填写一个有效邮箱地址".into());
+        }
+        let id = if group.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            group.id.trim().to_string()
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let saved = ContactGroup {
+            id: id.clone(),
+            name: name.to_string(),
+            members,
+            source: "manual".into(),
+            source_preset_id: group.source_preset_id.trim().into(),
+            source_preset_name: group.source_preset_name.trim().into(),
+            source_group_id: group.source_group_id.trim().into(),
+            updated_at: now,
+        };
+        let mut groups = self.read_contact_groups_raw()?.unwrap_or_default();
+        if let Some(pos) = groups.iter().position(|g| g.id == id) {
+            groups[pos] = saved.clone();
+        } else {
+            groups.push(saved.clone());
+        }
+        self.write_contact_groups_raw(&groups)?;
+        self.record_group_members_in_auto_contacts(std::slice::from_ref(&saved));
+        Ok(saved)
+    }
+
+    pub fn delete_contact_group(&self, id: &str) -> Result<()> {
+        let mut groups = self.read_contact_groups_raw()?.unwrap_or_default();
+        groups.retain(|g| g.id != id);
+        self.write_contact_groups_raw(&groups)?;
+        Ok(())
+    }
+
+    pub fn sync_bulk_groups_to_contacts(
+        &self,
+        extra_groups: Option<&[BulkRecipientGroup]>,
+        extra_label: Option<&str>,
+    ) -> Result<Vec<ContactGroup>> {
+        let presets = self.bulk_send_presets()?;
+        let existing = self.read_contact_groups_raw()?.unwrap_or_default();
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let mut manual_groups: Vec<ContactGroup> = Vec::new();
+        let mut manual_ids = std::collections::HashSet::new();
+        let mut existing_draft_groups: Vec<ContactGroup> = Vec::new();
+        for g in existing {
+            if g.source == "manual" {
+                manual_ids.insert(g.id.clone());
+                manual_groups.push(g);
+            } else if g.id.starts_with("bulk:draft:") {
+                existing_draft_groups.push(g);
+            }
+        }
+
+        let mut synced_bulk: Vec<ContactGroup> = Vec::new();
+        let mut preset_coverage: Vec<(String, String, Vec<String>)> = Vec::new();
+        for preset in &presets {
+            let preset_id = preset.id.trim();
+            let preset_name = preset.name.trim();
+            for (idx, grp) in preset.groups.iter().enumerate() {
+                let combined = format!("{}\n{}", grp.to, grp.cc);
+                let members = Self::parse_group_member_emails(&combined);
+                if members.is_empty() {
+                    continue;
+                }
+                let mut sorted_lower: Vec<String> =
+                    members.iter().map(|m| m.to_lowercase()).collect();
+                sorted_lower.sort();
+                let grp_id = grp.id.trim();
+                preset_coverage.push((
+                    grp_id.to_string(),
+                    preset_name.to_string(),
+                    sorted_lower,
+                ));
+                let id = format!("bulk:{preset_id}:{grp_id}");
+                if manual_ids.contains(&id) {
+                    continue;
+                }
+                let name = if !grp.name.trim().is_empty() {
+                    grp.name.trim().to_string()
+                } else {
+                    format!("{preset_name} - 第 {} 组", idx + 1)
+                };
+                synced_bulk.push(ContactGroup {
+                    id,
+                    name,
+                    members,
+                    source: "bulk".into(),
+                    source_preset_id: preset_id.to_string(),
+                    source_preset_name: preset_name.to_string(),
+                    source_group_id: grp_id.to_string(),
+                    updated_at: now.clone(),
+                });
+            }
+        }
+
+        if let Some(list) = extra_groups {
+            let label = extra_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("群发草稿");
+            for (idx, grp) in list.iter().enumerate() {
+                let combined = format!("{}\n{}", grp.to, grp.cc);
+                let members = Self::parse_group_member_emails(&combined);
+                if members.is_empty() {
+                    continue;
+                }
+                let mut sorted_lower: Vec<String> =
+                    members.iter().map(|m| m.to_lowercase()).collect();
+                sorted_lower.sort();
+                let grp_id = grp.id.trim();
+                let covered_by_preset = preset_coverage.iter().any(|(pid, pname, pmems)| {
+                    pid == grp_id && (pname == label || pmems == &sorted_lower)
+                });
+                if covered_by_preset {
+                    continue;
+                }
+                let id = format!("bulk:draft:{grp_id}");
+                if manual_ids.contains(&id) {
+                    continue;
+                }
+                let name = if !grp.name.trim().is_empty() {
+                    grp.name.trim().to_string()
+                } else {
+                    format!("{label} - 第 {} 组", idx + 1)
+                };
+                synced_bulk.push(ContactGroup {
+                    id,
+                    name,
+                    members,
+                    source: "bulk".into(),
+                    source_preset_id: String::new(),
+                    source_preset_name: label.to_string(),
+                    source_group_id: grp_id.to_string(),
+                    updated_at: now.clone(),
+                });
+            }
+        } else {
+            for draft in existing_draft_groups {
+                if !manual_ids.contains(&draft.id) {
+                    synced_bulk.push(draft);
+                }
+            }
+        }
+
+        let mut merged = manual_groups;
+        merged.extend(synced_bulk);
+        self.write_contact_groups_raw(&merged)?;
+        self.record_group_members_in_auto_contacts(&merged);
+        Ok(merged)
     }
 }
 
@@ -833,5 +1153,108 @@ mod bulk_preset_tests {
             ..Default::default()
         }]);
         assert!(err_empty_id.is_err());
+    }
+
+    #[test]
+    fn bulk_presets_auto_sync_to_contact_groups_and_preserve_manual_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+
+        let manual = store
+            .save_contact_group(&ContactGroup {
+                id: String::new(),
+                name: "VIP Clients".into(),
+                members: vec!["vip1@example.com, \"VIP Two\" <vip2@example.com>".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(manual.source, "manual");
+        assert_eq!(
+            manual.members,
+            vec!["vip1@example.com", "vip2@example.com"]
+        );
+
+        let presets = vec![BulkSendPreset {
+            id: "p-eu".into(),
+            name: "Europe Agents".into(),
+            account_id: "acc1".into(),
+            global_cc: "boss@mycompany.com".into(),
+            groups: vec![
+                BulkRecipientGroup {
+                    id: "g-pl".into(),
+                    name: "Poland".into(),
+                    to: "a@pl.example, b@pl.example".into(),
+                    cc: "c@pl.example".into(),
+                },
+                BulkRecipientGroup {
+                    id: "g-de".into(),
+                    name: String::new(),
+                    to: "de@example.com".into(),
+                    cc: String::new(),
+                },
+            ],
+            is_default: true,
+            updated_at: String::new(),
+        }];
+        store.save_bulk_send_presets(&presets).unwrap();
+
+        let groups = store.list_contact_groups().unwrap();
+        assert_eq!(groups.len(), 3);
+        let poland = groups
+            .iter()
+            .find(|g| g.id == "bulk:p-eu:g-pl")
+            .expect("Poland group should sync automatically");
+        assert_eq!(poland.name, "Poland");
+        assert_eq!(poland.source, "bulk");
+        assert_eq!(poland.source_preset_name, "Europe Agents");
+        assert_eq!(
+            poland.members,
+            vec!["a@pl.example", "b@pl.example", "c@pl.example"]
+        );
+        // Global CC must NOT be leaked into per-group members
+        assert!(!poland.members.iter().any(|m| m == "boss@mycompany.com"));
+
+        let unnamed = groups
+            .iter()
+            .find(|g| g.id == "bulk:p-eu:g-de")
+            .expect("Unnamed group gets default label");
+        assert_eq!(unnamed.name, "Europe Agents - 第 2 组");
+
+        // Editing a synced group converts it to manual and protects it from overwrite
+        let mut edited = poland.clone();
+        edited.name = "Poland VIP".into();
+        edited.members.push("extra@pl.example".into());
+        store.save_contact_group(&edited).unwrap();
+
+        // Syncing again with extra draft group shouldn't duplicate preset group or overwrite manual
+        let extra = vec![
+            BulkRecipientGroup {
+                id: "g-pl".into(),
+                name: "Poland".into(),
+                to: "a@pl.example, b@pl.example".into(),
+                cc: "c@pl.example".into(),
+            },
+            BulkRecipientGroup {
+                id: "g-draft".into(),
+                name: "Ad-hoc Turkey".into(),
+                to: "tr@example.com".into(),
+                cc: String::new(),
+            },
+        ];
+        let synced = store
+            .sync_bulk_groups_to_contacts(Some(&extra), Some("Europe Agents"))
+            .unwrap();
+        let poland_after = synced.iter().find(|g| g.id == "bulk:p-eu:g-pl").unwrap();
+        assert_eq!(poland_after.name, "Poland VIP");
+        assert_eq!(poland_after.source, "manual");
+        assert!(synced.iter().any(|g| g.id == "bulk:draft:g-draft"));
+        assert!(!synced.iter().any(|g| g.id == "bulk:draft:g-pl"));
+
+        // Removing a preset cleans up non-manual preset groups while keeping manual + draft
+        store.save_bulk_send_presets(&[]).unwrap();
+        let after_clear = store.list_contact_groups().unwrap();
+        assert!(after_clear.iter().any(|g| g.id == manual.id));
+        assert!(after_clear.iter().any(|g| g.id == "bulk:p-eu:g-pl"));
+        assert!(!after_clear.iter().any(|g| g.id == "bulk:p-eu:g-de"));
     }
 }

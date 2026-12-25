@@ -631,6 +631,25 @@ async fn retry_rule_execution(state: tauri::State<'_, AppState>, id: String) -> 
         .map_err(err)?
 }
 #[tauri::command]
+async fn dismiss_rule_execution(state: tauri::State<'_, AppState>, id: String) -> Result<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.dismiss_rule_execution(&id))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn dismiss_blocked_rule_executions(
+    state: tauri::State<'_, AppState>,
+    rule_id: Option<String>,
+) -> Result<u64> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.dismiss_blocked_rule_executions(rule_id.as_deref())
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
 async fn save_rules(state: tauri::State<'_, AppState>, rules: Vec<Rule>) -> Result<()> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.save_rules(&rules))
@@ -1044,6 +1063,43 @@ async fn contact_suggestions(state: tauri::State<'_, AppState>) -> Result<Vec<Ad
     tauri::async_runtime::spawn_blocking(move || store.contact_suggestions())
         .await
         .map_err(err)?
+}
+#[tauri::command]
+async fn list_contact_groups(state: tauri::State<'_, AppState>) -> Result<Vec<ContactGroup>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.list_contact_groups())
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn save_contact_group(
+    state: tauri::State<'_, AppState>,
+    group: ContactGroup,
+) -> Result<ContactGroup> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.save_contact_group(&group))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn delete_contact_group(state: tauri::State<'_, AppState>, id: String) -> Result<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.delete_contact_group(&id))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn sync_bulk_groups_to_contacts(
+    state: tauri::State<'_, AppState>,
+    extra_groups: Option<Vec<BulkRecipientGroup>>,
+    extra_label: Option<String>,
+) -> Result<Vec<ContactGroup>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.sync_bulk_groups_to_contacts(extra_groups.as_deref(), extra_label.as_deref())
+    })
+    .await
+    .map_err(err)?
 }
 #[tauri::command]
 async fn list_outbox(state: tauri::State<'_, AppState>) -> Result<Vec<OutboxRecord>> {
@@ -4008,6 +4064,8 @@ pub fn run() {
             rule_runs,
             rule_run_action,
             retry_rule_execution,
+            dismiss_rule_execution,
+            dismiss_blocked_rule_executions,
             preview_rule,
             run_rules,
             run_single_rule,
@@ -4019,6 +4077,10 @@ pub fn run() {
             save_contact,
             delete_contact,
             contact_suggestions,
+            list_contact_groups,
+            save_contact_group,
+            delete_contact_group,
+            sync_bulk_groups_to_contacts,
             list_outbox,
             sent_upload_action,
             retry_outbox,

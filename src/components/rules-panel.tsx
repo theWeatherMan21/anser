@@ -54,6 +54,7 @@ import {
 import type {
   AppleMailRuleCandidate,
   Condition,
+  ContactGroup,
   Rule,
   RuleAction,
   RuleHistorySummary,
@@ -70,7 +71,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "./ui/select";
-import { RuleServerFolders } from "./rule-server-folders";
+import { ALL_SOURCE_FOLDERS, RuleServerFolders } from "./rule-server-folders";
 import {
   RuleExecutionList,
   RuleExecutions,
@@ -145,7 +146,26 @@ const choiceConditions: Record<string, [string, TranslationKey][]> = {
     ["low", "rules.editor.low"],
   ],
 };
-const conditionValueLabel = (c: Condition) => {
+const addressFields = new Set([
+  "sender",
+  "recipients",
+  "cc",
+  "recipientsOrCc",
+]);
+const groupOperators = new Set(["inGroup", "notInGroup"]);
+const contactGroupLabel = (g: ContactGroup) =>
+  g.sourcePresetName
+    ? `${g.name} · ${g.sourcePresetName} (${g.members.length})`
+    : `${g.name} (${g.members.length})`;
+const conditionValueLabel = (c: Condition, contactGroups: ContactGroup[]) => {
+  if (groupOperators.has(c.operator)) {
+    const group = contactGroups.find((g) => g.id === c.value);
+    return t("common.format.quoted", {
+      value0: group
+        ? group.name
+        : c.value || t("rules.editor.groupNotFound"),
+    });
+  }
   const choice = choiceConditions[c.field]?.find(
     ([value]) => value === c.value,
   );
@@ -168,6 +188,12 @@ const conditionOperators: Record<string, string> = {
   },
   get endsWith() {
     return t("rules.editor.ends");
+  },
+  get inGroup() {
+    return t("rules.editor.inGroup");
+  },
+  get notInGroup() {
+    return t("rules.editor.notInGroup");
   },
   get before() {
     return t("rules.editor.before");
@@ -234,10 +260,14 @@ function canSaveRule(
   rule: Rule,
   accounts: Snapshot["accounts"],
   tags: string[],
+  contactGroups: ContactGroup[],
 ) {
   if (
     rule.conditions.some(
-      ({ field, value }) => field === "date" && !value.trim(),
+      ({ field, operator, value }) =>
+        (field === "date" && !value.trim()) ||
+        (groupOperators.has(operator) &&
+          !contactGroups.some((g) => g.id === value)),
     )
   )
     return false;
@@ -255,6 +285,7 @@ function canSaveRule(
       ({ sourceFolder, destination }) =>
         sourceFolder &&
         destination &&
+        destination !== ALL_SOURCE_FOLDERS &&
         sourceFolder.toLowerCase() !== destination.toLowerCase(),
     ) &&
       accounts.some(
@@ -375,11 +406,25 @@ export function RulesPanel({
   );
   const [draggedRuleId, setDraggedRuleId] = useState<string | null>(null);
   const [dropTargetRuleId, setDropTargetRuleId] = useState<string | null>(null);
+  const [contactGroups, setContactGroups] = useState<ContactGroup[]>([]);
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const hasEnabledRule = rulesList.some((rule) => rule.enabled);
   const remote = (r: Rule) => ruleActions(r).some(remoteAction);
   const tags = data.tags ?? [];
-  const valid = editing !== null && canSaveRule(editing, data.accounts, tags);
+  const valid =
+    editing !== null &&
+    canSaveRule(editing, data.accounts, tags, contactGroups);
+  useEffect(() => {
+    let live = true;
+    void call<ContactGroup[]>("list_contact_groups")
+      .then((list) => {
+        if (live && Array.isArray(list)) setContactGroups(list);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [editing !== null]);
   const [folderNames, setFolderNames] = useState<
     Record<string, Record<string, string>>
   >({});
@@ -502,9 +547,56 @@ export function RulesPanel({
       toast.error(String(e));
     }
   }
+  async function dismissRuleHistoryItem(ruleId: string, executionId: string) {
+    try {
+      await call("dismiss_rule_execution", { id: executionId });
+      await loadRuleHistory(ruleId);
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
+  async function dismissAllBlockedForRule(ruleId: string) {
+    const items = ruleHistoryCache[ruleId] ?? [];
+    const count = items.filter(
+      (item) => !item.operationId && item.status === "blocked",
+    ).length;
+    if (count === 0) return;
+    const ok = await askConfirmation({
+      title: t("rules.execution.dismissAllConfirmTitle"),
+      description: t("rules.execution.dismissAllConfirmDesc", { value0: count }),
+      action: t("rules.execution.dismiss"),
+    });
+    if (!ok) return;
+    try {
+      const n = await call<number>("dismiss_blocked_rule_executions", {
+        ruleId,
+      });
+      toast.success(t("rules.execution.dismissedToast", { value0: n }));
+      await loadRuleHistory(ruleId);
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
+  async function cancelRuleHistoryTask(ruleId: string, operationId: string) {
+    try {
+      await call("directory_operation_action", {
+        id: operationId,
+        action: "cancel",
+      });
+      toast.success(t("rules.execution.taskCancelledToast"));
+      await loadRuleHistory(ruleId);
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
   const folderLabel = (r: Rule, path: string, fallback: string) =>
-    folderNames[r.accountId]?.[path] ||
-    (path === "INBOX" ? t("mail.folder.inbox") : fallback);
+    path === ALL_SOURCE_FOLDERS
+      ? t("rules.folder.allFolders")
+      : folderNames[r.accountId]?.[path] ||
+        (path === "INBOX" ? t("mail.folder.inbox") : fallback);
   async function save(rs: Rule[]) {
     const previous = rulesRef.current;
     rulesRef.current = rs;
@@ -741,6 +833,7 @@ export function RulesPanel({
               remoteAction(step) &&
               (!step.sourceFolder ||
                 !step.destination ||
+                step.destination === ALL_SOURCE_FOLDERS ||
                 step.sourceFolder.toLowerCase() ===
                   step.destination.toLowerCase()),
           );
@@ -835,7 +928,7 @@ export function RulesPanel({
                             value0: fields[c.field],
                             value1:
                               conditionOperators[c.operator] || c.operator,
-                            value2: conditionValueLabel(c),
+                            value2: conditionValueLabel(c, contactGroups),
                           })}
                         </span>
                       </span>
@@ -1014,6 +1107,15 @@ export function RulesPanel({
                     showRuleName={false}
                     emptyText={t("rules.history.emptyForRule")}
                     onRetry={(execId) => void retryRuleHistoryItem(r.id, execId)}
+                    onDismiss={(execId) =>
+                      void dismissRuleHistoryItem(r.id, execId)
+                    }
+                    onDismissAllBlocked={() =>
+                      void dismissAllBlockedForRule(r.id)
+                    }
+                    onCancelTask={(opId) =>
+                      void cancelRuleHistoryTask(r.id, opId)
+                    }
                     onShowTasks={onShowTasks}
                     onOpenMail={onOpenMail}
                   />
@@ -1046,6 +1148,7 @@ export function RulesPanel({
       <RuleExecutions
         rules={rulesList}
         refreshKey={historyRefreshKey}
+        onMutated={() => setHistoryRefreshKey((k) => k + 1)}
         onShowTasks={onShowTasks}
         onOpenMail={onOpenMail}
         defaultCollapsed={true}
@@ -1112,7 +1215,7 @@ export function RulesPanel({
                               value0: fields[c.field],
                               value1:
                                 conditionOperators[c.operator] || c.operator,
-                              value2: conditionValueLabel(c),
+                              value2: conditionValueLabel(c, contactGroups),
                             }),
                           )
                           .join(
@@ -1382,9 +1485,18 @@ export function RulesPanel({
                           onValueChange={(value) =>
                             setEditing({
                               ...editing,
-                              conditions: editing.conditions.map((x, j) =>
-                                j === i ? { ...x, operator: value } : x,
-                              ),
+                              conditions: editing.conditions.map((x, j) => {
+                                if (j !== i) return x;
+                                const wasGroup = groupOperators.has(x.operator);
+                                const isGroup = groupOperators.has(value);
+                                const nextValue =
+                                  !wasGroup && isGroup
+                                    ? (contactGroups[0]?.id ?? "")
+                                    : wasGroup && !isGroup
+                                      ? ""
+                                      : x.value;
+                                return { ...x, operator: value, value: nextValue };
+                              }),
                             })
                           }
                         >
@@ -1429,6 +1541,18 @@ export function RulesPanel({
                                           t("rules.editor.starts"),
                                         ],
                                         ["endsWith", t("rules.editor.ends")],
+                                        ...(addressFields.has(c.field)
+                                          ? ([
+                                              [
+                                                "inGroup",
+                                                t("rules.editor.inGroup"),
+                                              ],
+                                              [
+                                                "notInGroup",
+                                                t("rules.editor.notInGroup"),
+                                              ],
+                                            ] as const)
+                                          : []),
                                       ]
                             ).map(([k, v]) => (
                               <SelectOption key={k} value={k}>
@@ -1437,7 +1561,45 @@ export function RulesPanel({
                             ))}
                           </SelectGroup>
                         </SelectField>
-                        {choiceConditions[c.field] ? (
+                        {groupOperators.has(c.operator) ? (
+                          <SelectField
+                            className="condition-value"
+                            aria-label={t("rules.editor.conditionValue")}
+                            value={c.value}
+                            onValueChange={(value) =>
+                              setEditing({
+                                ...editing,
+                                conditions: editing.conditions.map((x, j) =>
+                                  j === i ? { ...x, value } : x,
+                                ),
+                              })
+                            }
+                          >
+                            <SelectGroup>
+                              {contactGroups.length === 0 ? (
+                                <SelectOption value="" disabled>
+                                  {t("rules.editor.noContactGroups")}
+                                </SelectOption>
+                              ) : (
+                                <>
+                                  {c.value &&
+                                    !contactGroups.some(
+                                      (g) => g.id === c.value,
+                                    ) && (
+                                      <SelectOption value={c.value} disabled>
+                                        {t("rules.editor.groupNotFound")}
+                                      </SelectOption>
+                                    )}
+                                  {contactGroups.map((g) => (
+                                    <SelectOption key={g.id} value={g.id}>
+                                      {contactGroupLabel(g)}
+                                    </SelectOption>
+                                  ))}
+                                </>
+                              )}
+                            </SelectGroup>
+                          </SelectField>
+                        ) : choiceConditions[c.field] ? (
                           <SelectField
                             className="condition-value"
                             aria-label={t("rules.editor.conditionValue")}

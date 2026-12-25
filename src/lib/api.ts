@@ -26,7 +26,14 @@ import type {
 import { makeDemo, makeProbeDemo } from "./demo";
 import { demoMailActivity, type MailActivity } from "./mail-activity";
 import { parseAddresses } from "./addresses";
-import type { Address, Contact, OutboxRecord } from "./types";
+import type {
+  Address,
+  BulkRecipientGroup,
+  BulkSendPreset,
+  Contact,
+  ContactGroup,
+  OutboxRecord,
+} from "./types";
 export const publicPreview = import.meta.env.MODE === "preview";
 export const native = !publicPreview && isTauri();
 const demoStorage = publicPreview ? memoryStorage() : localStorage;
@@ -795,15 +802,39 @@ export async function call<T = void>(
       }
       case "preview_rule": {
         const rule = { ...(args.rule as Rule), enabled: true };
+        const rawGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        const groupMap = Object.fromEntries(
+          rawGroups.map((g) => [g.id, g.members]),
+        );
+        const systemFolders = new Set([
+          "sent",
+          "sent messages",
+          "sent items",
+          "drafts",
+          "trash",
+          "bin",
+          "deleted messages",
+          "junk",
+          "spam",
+        ]);
         result = demo.messages.flatMap((mail) => {
-          const state = ruleMatchState(rule, mail);
+          const state = ruleMatchState(rule, mail, undefined, groupMap);
           if (
             state === "noMatch" ||
-            (rule.actions?.length ? rule.actions : [rule]).some(
-              (step) =>
-                ["serverCopy", "serverMove"].includes(step.action) &&
-                mail.sourceFolder !== step.sourceFolder,
-            )
+            (rule.actions?.length ? rule.actions : [rule]).some((step) => {
+              if (!["serverCopy", "serverMove"].includes(step.action))
+                return false;
+              if (step.sourceFolder === "*") {
+                const sf = (mail.sourceFolder || "").toLowerCase();
+                return (
+                  sf === (step.destination || "").toLowerCase() ||
+                  systemFolders.has(sf)
+                );
+              }
+              return mail.sourceFolder !== step.sourceFolder;
+            })
           )
             return [];
           return [
@@ -828,9 +859,15 @@ export async function call<T = void>(
         let count = 0;
         const planned = demo.messages.map((mail) => ({ ...mail }));
         const tags = demo.tags ?? [];
+        const rawGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        const groupMap = Object.fromEntries(
+          rawGroups.map((g) => [g.id, g.members]),
+        );
         for (const mail of planned) {
           for (const rule of demo.rules) {
-            const state = ruleMatchState(rule, mail);
+            const state = ruleMatchState(rule, mail, undefined, groupMap);
             if (state === "needsBody")
               throw new Error(t("demo.samplePreviewNotDownload"));
             if (state !== "match") continue;
@@ -1091,6 +1128,8 @@ export async function call<T = void>(
       case "queue_server_move":
       case "directory_operation_action":
       case "retry_rule_execution":
+      case "dismiss_rule_execution":
+      case "dismiss_blocked_rule_executions":
         throw new Error(t("demo.modeNotPerformServer"));
       case "server_operations":
         result = { pending: 0, blocked: 0, completed: 0, items: [] };
@@ -1589,12 +1628,158 @@ export async function call<T = void>(
       case "get_bulk_send_presets":
         result = JSON.parse(demoStorage.getItem(key + "-bulk-presets") || "[]");
         break;
-      case "save_bulk_send_presets":
+      case "save_bulk_send_presets": {
+        const nextPresets = (args.presets || []) as BulkSendPreset[];
+        demoStorage.setItem(key + "-bulk-presets", JSON.stringify(nextPresets));
+        const existingGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        const manual = existingGroups.filter((g) => g.source === "manual");
+        const manualIds = new Set(manual.map((g) => g.id));
+        const drafts = existingGroups.filter(
+          (g) => g.source !== "manual" && g.id.startsWith("bulk:draft:"),
+        );
+        const now = new Date().toISOString();
+        const synced: ContactGroup[] = [];
+        for (const p of nextPresets) {
+          p.groups.forEach((grp, idx) => {
+            const members = parseAddresses(`${grp.to}\n${grp.cc}`).map(
+              (a) => a.email,
+            );
+            const unique = [...new Set(members.map((e) => e.trim()))].filter(
+              Boolean,
+            );
+            if (!unique.length) return;
+            const id = `bulk:${p.id}:${grp.id}`;
+            if (manualIds.has(id)) return;
+            synced.push({
+              id,
+              name: grp.name.trim() || `${p.name} - 第 ${idx + 1} 组`,
+              members: unique,
+              source: "bulk",
+              sourcePresetId: p.id,
+              sourcePresetName: p.name,
+              sourceGroupId: grp.id,
+              updatedAt: now,
+            });
+          });
+        }
         demoStorage.setItem(
-          key + "-bulk-presets",
-          JSON.stringify(args.presets || []),
+          key + "-contact-groups",
+          JSON.stringify([...manual, ...synced, ...drafts]),
         );
         break;
+      }
+      case "list_contact_groups":
+        result = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        );
+        break;
+      case "save_contact_group": {
+        const input = args.group as ContactGroup;
+        const name = (input.name || "").trim();
+        if (!name) throw new Error(t("contacts.groupNameRequired"));
+        const members = [
+          ...new Set(
+            parseAddresses((input.members || []).join("\n")).map((a) =>
+              a.email.trim(),
+            ),
+          ),
+        ].filter(Boolean);
+        if (!members.length) throw new Error(t("contacts.groupMembersRequired"));
+        const existingGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        const saved: ContactGroup = {
+          ...input,
+          id: input.id?.trim() || crypto.randomUUID(),
+          name,
+          members,
+          source: "manual",
+          updatedAt: new Date().toISOString(),
+        };
+        const idx = existingGroups.findIndex((g) => g.id === saved.id);
+        if (idx >= 0) existingGroups[idx] = saved;
+        else existingGroups.push(saved);
+        demoStorage.setItem(
+          key + "-contact-groups",
+          JSON.stringify(existingGroups),
+        );
+        result = saved;
+        break;
+      }
+      case "delete_contact_group": {
+        const existingGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        demoStorage.setItem(
+          key + "-contact-groups",
+          JSON.stringify(existingGroups.filter((g) => g.id !== args.id)),
+        );
+        break;
+      }
+      case "sync_bulk_groups_to_contacts": {
+        const presets = JSON.parse(
+          demoStorage.getItem(key + "-bulk-presets") || "[]",
+        ) as BulkSendPreset[];
+        const existingGroups = JSON.parse(
+          demoStorage.getItem(key + "-contact-groups") || "[]",
+        ) as ContactGroup[];
+        const manual = existingGroups.filter((g) => g.source === "manual");
+        const manualIds = new Set(manual.map((g) => g.id));
+        const now = new Date().toISOString();
+        const synced: ContactGroup[] = [];
+        for (const p of presets) {
+          p.groups.forEach((grp, idx) => {
+            const members = [
+              ...new Set(
+                parseAddresses(`${grp.to}\n${grp.cc}`).map((a) =>
+                  a.email.trim(),
+                ),
+              ),
+            ].filter(Boolean);
+            if (!members.length) return;
+            const id = `bulk:${p.id}:${grp.id}`;
+            if (manualIds.has(id)) return;
+            synced.push({
+              id,
+              name: grp.name.trim() || `${p.name} - 第 ${idx + 1} 组`,
+              members,
+              source: "bulk",
+              sourcePresetId: p.id,
+              sourcePresetName: p.name,
+              sourceGroupId: grp.id,
+              updatedAt: now,
+            });
+          });
+        }
+        const extraGroups = (args.extraGroups || []) as BulkRecipientGroup[];
+        const extraLabel = String(args.extraLabel || "").trim() || "群发草稿";
+        extraGroups.forEach((grp, idx) => {
+          const members = [
+            ...new Set(
+              parseAddresses(`${grp.to}\n${grp.cc}`).map((a) => a.email.trim()),
+            ),
+          ].filter(Boolean);
+          if (!members.length) return;
+          if (synced.some((s) => s.sourceGroupId === grp.id)) return;
+          const id = `bulk:draft:${grp.id}`;
+          if (manualIds.has(id)) return;
+          synced.push({
+            id,
+            name: grp.name.trim() || `${extraLabel} - 第 ${idx + 1} 组`,
+            members,
+            source: "bulk",
+            sourcePresetName: extraLabel,
+            sourceGroupId: grp.id,
+            updatedAt: now,
+          });
+        });
+        const merged = [...manual, ...synced];
+        demoStorage.setItem(key + "-contact-groups", JSON.stringify(merged));
+        result = merged;
+        break;
+      }
       case "set_ai_enabled":
       case "set_mail_tabs_enabled":
         demoStorage.setItem(
@@ -1797,6 +1982,7 @@ export async function call<T = void>(
         "list_drafts",
         "list_contacts",
         "sync_auto_contacts",
+        "list_contact_groups",
         "get_preferences",
         "get_bulk_send_presets",
         "get_interface_language",

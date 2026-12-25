@@ -1,5 +1,15 @@
 import type { Mail, Rule } from "./types";
 export type RuleMatchState = "match" | "noMatch" | "needsBody";
+function extractHeaderEmailsLower(header: string): Set<string> {
+  const out = new Set<string>();
+  if (!header.trim()) return out;
+  for (const match of header.matchAll(
+    /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
+  )) {
+    out.add(match[0].toLowerCase());
+  }
+  return out;
+}
 export function ruleBodyAvailable(mail: Mail): boolean {
   return (
     mail.savedLocally !== false &&
@@ -14,6 +24,7 @@ export function ruleMatchState(
   rule: Rule,
   mail: Mail,
   bodyAvailable = ruleBodyAvailable(mail),
+  contactGroups?: Record<string, string[]>,
 ): RuleMatchState {
   if (
     !rule.enabled ||
@@ -37,7 +48,32 @@ export function ruleMatchState(
       continue;
     }
     let matched: boolean;
-    if (condition.field === "attachment")
+    if (
+      condition.operator === "inGroup" ||
+      condition.operator === "notInGroup"
+    ) {
+      const members = contactGroups?.[condition.value.trim()];
+      if (!members || !members.length) {
+        matched = false;
+      } else {
+        const lowerSet = new Set(members.map((m) => m.trim().toLowerCase()));
+        const headerHit = (header: string) => {
+          for (const email of extractHeaderEmailsLower(header)) {
+            if (lowerSet.has(email)) return true;
+          }
+          return false;
+        };
+        let hit = false;
+        if (condition.field === "sender") hit = headerHit(mail.sender ?? "");
+        else if (condition.field === "recipients")
+          hit = headerHit(mail.recipients ?? "");
+        else if (condition.field === "cc") hit = headerHit(mail.cc ?? "");
+        else if (condition.field === "recipientsOrCc")
+          hit =
+            headerHit(mail.recipients ?? "") || headerHit(mail.cc ?? "");
+        matched = condition.operator === "inGroup" ? hit : !hit;
+      }
+    } else if (condition.field === "attachment")
       matched = mail.hasAttachments === (condition.value !== "false");
     else if (condition.field === "read" || condition.field === "starred")
       matched =
@@ -139,6 +175,13 @@ export function ruleMatchState(
   }
   return unknown ? "needsBody" : rule.mode === "all" ? "match" : "noMatch";
 }
-export function ruleMatches(rule: Rule, mail: Mail): boolean {
-  return ruleMatchState(rule, mail) === "match";
+export function ruleMatches(
+  rule: Rule,
+  mail: Mail,
+  contactGroups?: Record<string, string[]>,
+): boolean {
+  return (
+    ruleMatchState(rule, mail, ruleBodyAvailable(mail), contactGroups) ===
+    "match"
+  );
 }

@@ -453,6 +453,7 @@ impl Store {
         loop {
             let _archive = self.archive_gate.read().map_err(err)?;
             let (before, a, m) = guard(&*self.db()?, expected, &hash, &header_hash)?;
+            let groups = self.contact_group_map_for_rules(&before.rules)?;
             let prepared = if let Some(rule) = before.rules.get(before.cursor) {
                 let mut evaluation = m.clone();
                 evaluation.body = parsed.body.clone();
@@ -462,26 +463,38 @@ impl Store {
                 evaluation.priority = parsed.priority.clone();
                 evaluation.header_metadata_known = parsed.header_metadata_known;
                 if rules::body_decode_failed(&parsed)
-                    && rules::match_state_observed(rule, &m, before.observed, false)
-                        == rules::MatchState::NeedsBody
+                    && rules::match_state_observed_with_groups(
+                        rule,
+                        &m,
+                        before.observed,
+                        false,
+                        &groups,
+                    ) == rules::MatchState::NeedsBody
                 {
                     return Err("原件含解码异常，未按不完整正文执行规则，请核对邮件内容".into());
                 }
                 let applicable = !before.remote_only || rules::remote(rule) || rules::saves(rule);
+                let concrete_save_folder = if rule.action == "serverMove" {
+                    Self::resolve_rule_source_folder_in(&*self.db()?, rule, &m)?
+                } else {
+                    None
+                };
                 let needs_save = rules::saves(rule)
-                    || (rule.action == "serverMove"
-                        && self.should_save_folder(&a, &rule.source_folder)?);
+                    || concrete_save_folder
+                        .as_deref()
+                        .map_or(Ok(false), |folder| self.should_save_folder(&a, folder))?;
                 if applicable && needs_save && m.saved_locally {
                     archive::read_raw(&self.root, &m.hash)?;
                 }
                 if applicable
                     && needs_save
                     && !m.saved_locally
-                    && rules::match_state_observed(
+                    && rules::match_state_observed_with_groups(
                         rule,
                         &evaluation,
                         before.observed,
                         !rules::body_decode_failed(&parsed),
+                        &groups,
                     ) == rules::MatchState::Match
                 {
                     Some(self.prepare_archive(&before.source, raw)?)
@@ -511,18 +524,34 @@ impl Store {
             evaluation.priority = parsed.priority.clone();
             evaluation.header_metadata_known = parsed.header_metadata_known;
             if r.conditions.iter().any(|c| c.field == "body")
-                && rules::match_state_observed(&r, &m, job.observed, false)
+                && rules::match_state_observed_with_groups(&r, &m, job.observed, false, &groups)
                     == rules::MatchState::NeedsBody
                 && rules::body_decode_failed(&parsed)
             {
                 return Err("原件含解码异常，未按不完整正文执行规则，请核对邮件内容".into());
             }
-            let matched=rules::match_state_observed(&r,&evaluation,job.observed,!rules::body_decode_failed(&parsed)) == rules::MatchState::Match && !(r.action == "unread" && crate::search::is_non_unread_mail(&tx, &m.id)?) && (!rules::remote(&r)||tx.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE mail_id=?1 AND account_id=?2 AND folder=?3 AND active=1)",params![m.id,m.account_id,r.source_folder],|row|row.get::<_,bool>(0)).map_err(err)?);
+            let matched = rules::match_state_observed_with_groups(
+                &r,
+                &evaluation,
+                job.observed,
+                !rules::body_decode_failed(&parsed),
+                &groups,
+            ) == rules::MatchState::Match
+                && !(r.action == "unread" && crate::search::is_non_unread_mail(&tx, &m.id)?)
+                && (!rules::remote(&r) || Self::rule_has_source_in(&tx, &r, &m)?);
             let applicable = !job.remote_only || rules::remote(&r) || rules::saves(&r);
             if matched && applicable {
+                let concrete_save_folder = if r.action == "serverMove" {
+                    Self::resolve_rule_source_folder_in(&tx, &r, &m)?
+                } else {
+                    None
+                };
                 let needs_save = rules::saves(&r)
-                    || (r.action == "serverMove"
-                        && crate::retention::effective_save(&tx, &a, &r.source_folder)?);
+                    || concrete_save_folder
+                        .as_deref()
+                        .map_or(Ok(false), |folder| {
+                            crate::retention::effective_save(&tx, &a, folder)
+                        })?;
                 if needs_save {
                     if !m.saved_locally {
                         Self::queue_archive_in(&tx, &m.id)?;

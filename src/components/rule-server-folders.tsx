@@ -6,6 +6,8 @@ import type { Account, FolderSettings, Rule } from "@/lib/types";
 import { SelectGroup } from "./ui/select";
 import { SelectField, SelectOption } from "./ui/select-field";
 
+export const ALL_SOURCE_FOLDERS = "*";
+
 export function RuleServerFolders({
   rule,
   account,
@@ -93,6 +95,9 @@ export function RuleServerFolders({
               <SelectOption value="">
                 {t("rules.folder.selectSourceFolder")}
               </SelectOption>
+              <SelectOption value={ALL_SOURCE_FOLDERS}>
+                {t("rules.folder.allFolders")}
+              </SelectOption>
               {folders.map((f) => (
                 <SelectOption key={f.name} value={f.name}>
                   {f.displayName}
@@ -117,7 +122,11 @@ export function RuleServerFolders({
                 {t("rules.folder.selectDestinationFolder")}
               </SelectOption>
               {folders
-                .filter((f) => f.name !== rule.sourceFolder)
+                .filter(
+                  (f) =>
+                    rule.sourceFolder === ALL_SOURCE_FOLDERS ||
+                    f.name !== rule.sourceFolder,
+                )
                 .map((f) => (
                   <SelectOption key={f.name} value={f.name}>
                     {f.displayName}
@@ -128,9 +137,13 @@ export function RuleServerFolders({
         </div>
         {supported && settings && !!folders.length && (
           <p className="text-xs leading-5 text-muted-foreground">
-            {rule.action === "serverMove"
-              ? t("rules.folder.remoteMoveSummary")
-              : t("rules.folder.remoteCopySummary")}
+            {rule.sourceFolder === ALL_SOURCE_FOLDERS
+              ? rule.action === "serverMove"
+                ? t("rules.folder.remoteMoveAllSummary")
+                : t("rules.folder.remoteCopyAllSummary")
+              : rule.action === "serverMove"
+                ? t("rules.folder.remoteMoveSummary")
+                : t("rules.folder.remoteCopySummary")}
           </p>
         )}
       </>

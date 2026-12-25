@@ -4553,6 +4553,17 @@ export default function App({
                   to: formatAddress(address),
                 });
               }}
+              onComposeGroup={(to) => {
+                const account = data.accounts.find((a) => a.enabled);
+                if (!account) {
+                  setAccountDialog(true);
+                  return;
+                }
+                setDraft({
+                  ...newDraft(account.id),
+                  to,
+                });
+              }}
             />
           ) : page === "workbench" ? (
             <section className="workspace-panel workbench-workspace">

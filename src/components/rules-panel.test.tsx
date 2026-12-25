@@ -243,16 +243,52 @@ it("shows task uncertainty without offering replay and retries only a failed enq
   expect(uncertain.textContent).toContain("收件箱");
   expect(uncertain.textContent).toContain("归档");
   expect(uncertain.textContent).toContain("移动");
-  await click("查看服务器任务");
+  await click("查看任务");
   expect(showTasks).toHaveBeenCalledOnce();
-  await click("重新检查并入队");
+  await click("重试执行");
   expect(api.call).toHaveBeenCalledWith("retry_rule_execution", {
+    id: "blocked",
+  });
+  await click("忽略");
+  expect(api.call).toHaveBeenCalledWith("dismiss_rule_execution", {
     id: "blocked",
   });
   expect(api.call).not.toHaveBeenCalledWith(
     "directory_operation_action",
     expect.anything(),
   );
+});
+
+it("offers cancel task on queued server operations inside rule history", async () => {
+  hits = [
+    {
+      id: "queued-hit",
+      ruleId: "r-inv",
+      ruleName: "发票归类",
+      mailId: "mail-q1",
+      accountEmail: account.email,
+      sender: "finance@example.com",
+      subject: "Queued Invoice",
+      action: "serverMove",
+      source: "收件箱",
+      target: "归档",
+      status: "queued",
+      error: "",
+      operationId: "op-queued-1",
+      updatedAt: "2026-12-25T10:00:00+08:00",
+    },
+  ];
+  await render();
+  const historyTrigger = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="展开或收起规则执行记录"]',
+  );
+  if (historyTrigger?.getAttribute("aria-expanded") === "false")
+    await act(async () => historyTrigger.click());
+  await click("取消任务");
+  expect(api.call).toHaveBeenCalledWith("directory_operation_action", {
+    id: "op-queued-1",
+    action: "cancel",
+  });
 });
 
 it("binds execution summaries and expandable history directly to each rule card", async () => {
@@ -691,6 +727,102 @@ it("selects an existing tag when editing a rule whose tag was removed", async ()
         action: "tag",
         destination: "跟进",
         actions: [{ action: "tag", destination: "跟进", sourceFolder: "" }],
+      }),
+    ],
+  });
+});
+
+it("supports selecting a synced contact group in sender conditions", async () => {
+  vi.mocked(api.call).mockImplementation(async <T,>(command: string) => {
+    if (command === "list_contact_groups") {
+      return [
+        {
+          id: "bulk:p-eu:g-pl",
+          name: "波兰代理",
+          members: ["a@pl.example", "b@pl.example"],
+          source: "bulk",
+          sourcePresetName: "欧洲代理",
+          updatedAt: "2026-12-25T00:00:00Z",
+        },
+      ] as T;
+    }
+    return [] as T;
+  });
+  await render([
+    {
+      id: "group-rule",
+      name: "波兰归类",
+      accountId: "",
+      enabled: true,
+      mode: "all",
+      conditions: [
+        { field: "sender", operator: "contains", value: "old@pl.example" },
+      ],
+      action: "read",
+      destination: "",
+      sourceFolder: "",
+      actions: [{ action: "read", destination: "", sourceFolder: "" }],
+      stop: false,
+    },
+  ]);
+  await openExistingRule();
+  await select("条件比较", "属于通讯录分组");
+  expect(document.querySelector(".rule-editor-summary")?.textContent).toContain(
+    "「波兰代理」",
+  );
+  const save = document.querySelector<HTMLButtonElement>(
+    'button[type="submit"]',
+  )!;
+  expect(save.disabled).toBe(false);
+  await act(async () => save.click());
+  expect(api.call).toHaveBeenCalledWith("save_rules", {
+    rules: [
+      expect.objectContaining({
+        conditions: [
+          {
+            field: "sender",
+            operator: "inGroup",
+            value: "bulk:p-eu:g-pl",
+          },
+        ],
+      }),
+    ],
+  });
+});
+
+it("allows selecting all folders as the source for remote move rules", async () => {
+  vi.mocked(api.call).mockImplementation(async <T,>(command: string) => {
+    if (command === "folder_settings") return settings as T;
+    return [] as T;
+  });
+  await render([
+    {
+      ...legacyServerRule("serverMove"),
+      accountId: account.id,
+      conditions: [{ field: "subject", operator: "contains", value: "invoice" }],
+      destination: "Archive",
+      sourceFolder: "INBOX",
+      actions: [
+        { action: "serverMove", sourceFolder: "INBOX", destination: "Archive" },
+      ],
+    },
+  ]);
+  await openExistingRule();
+  await select("规则来源文件夹", "全部文件夹");
+  const save = document.querySelector<HTMLButtonElement>(
+    'button[type="submit"]',
+  )!;
+  expect(save.disabled).toBe(false);
+  await act(async () => save.click());
+  expect(api.call).toHaveBeenCalledWith("save_rules", {
+    rules: [
+      expect.objectContaining({
+        action: "serverMove",
+        sourceFolder: "*",
+        destination: "Archive",
+        actions: [
+          { action: "serverMove", sourceFolder: "*", destination: "Archive" },
+        ],
       }),
     ],
   });

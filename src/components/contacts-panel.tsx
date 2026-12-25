@@ -5,6 +5,7 @@ import {
   Plus,
   Search,
   UserRound,
+  Users,
   Pencil,
   Trash2,
   Mail,
@@ -14,10 +15,11 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { call } from "@/lib/api";
-import { hasAddressName } from "@/lib/addresses";
+import { hasAddressName, parseAddresses } from "@/lib/addresses";
 import type {
   Address,
   Contact,
+  ContactGroup,
   PgpImportResult,
   PgpKeyInfo,
 } from "@/lib/types";
@@ -56,33 +58,51 @@ import { toast } from "sonner";
 export function ContactsPanel({
   initial,
   onCompose,
+  onComposeGroup,
 }: {
   initial: Address | null;
   onCompose: (address: Address) => void;
+  onComposeGroup?: (to: string) => void;
 }) {
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const [contacts, setContacts] = useState<Contact[]>([]),
+    [contactGroups, setContactGroups] = useState<ContactGroup[]>([]),
     [pgpKeys, setPgpKeys] = useState<PgpKeyInfo[]>([]),
     [keyPaste, setKeyPaste] = useState(""),
     [importingKey, setImportingKey] = useState(false),
     [search, setSearch] = useState(""),
-    [sourceFilter, setSourceFilter] = useState<"all" | "manual" | "auto">("all"),
-    [syncingAuto, setSyncingAuto] = useState(false);
+    [sourceFilter, setSourceFilter] = useState<
+      "all" | "manual" | "auto" | "groups"
+    >("all"),
+    [syncingAuto, setSyncingAuto] = useState(false),
+    [syncingGroups, setSyncingGroups] = useState(false);
   const [editing, setEditing] = useState<Contact | null>(
     initial ? { ...initial, id: crypto.randomUUID() } : null,
   );
+  const [editingGroup, setEditingGroup] = useState<{
+    id: string;
+    name: string;
+    membersText: string;
+    sourcePresetId?: string;
+    sourcePresetName?: string;
+    sourceGroupId?: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
     [loadFailed, setLoadFailed] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   async function refresh() {
     try {
-      const [list, keys] = await Promise.all([
+      const [list, keys, groups] = await Promise.all([
         call<Contact[]>("list_contacts"),
         call<PgpKeyInfo[]>("list_pgp_keys").catch(() => [] as PgpKeyInfo[]),
+        call<ContactGroup[]>("list_contact_groups").catch(
+          () => [] as ContactGroup[],
+        ),
       ]);
       setContacts(list);
       setPgpKeys(keys);
+      setContactGroups(Array.isArray(groups) ? groups : []);
       setLoadFailed(false);
     } catch (e) {
       setLoadFailed(true);
@@ -127,6 +147,50 @@ export function ContactsPanel({
       setSyncingAuto(false);
     }
   }
+  async function syncBulkGroups() {
+    setSyncingGroups(true);
+    try {
+      const list = await call<ContactGroup[]>("sync_bulk_groups_to_contacts", {
+        extraGroups: null,
+        extraLabel: null,
+      });
+      const safe = Array.isArray(list) ? list : [];
+      setContactGroups(safe);
+      toast.success(t("contacts.groupsSyncedToast", { value0: safe.length }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setSyncingGroups(false);
+    }
+  }
+  async function saveGroup() {
+    if (!editingGroup) return;
+    setBusy(true);
+    try {
+      await call<ContactGroup>("save_contact_group", {
+        group: {
+          id: editingGroup.id,
+          name: editingGroup.name.trim(),
+          members: editingGroup.membersText
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean),
+          source: "manual",
+          sourcePresetId: editingGroup.sourcePresetId ?? "",
+          sourcePresetName: editingGroup.sourcePresetName ?? "",
+          sourceGroupId: editingGroup.sourceGroupId ?? "",
+          updatedAt: "",
+        },
+      });
+      setEditingGroup(null);
+      await refresh();
+      toast.success(t("contacts.groupSavedToast"));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   const filteredBySource = contacts.filter((c) => {
     if (sourceFilter === "manual") return c.source !== "auto";
     if (sourceFilter === "auto") return c.source === "auto";
@@ -135,12 +199,28 @@ export function ContactsPanel({
   const matching = filteredBySource.filter((c) =>
     `${c.name} ${c.email}`.toLowerCase().includes(search.toLowerCase()),
   );
+  const matchingGroups = contactGroups.filter((g) => {
+    if (!search.trim()) return true;
+    const needle = search.toLowerCase();
+    return `${g.name} ${g.sourcePresetName ?? ""} ${g.members.join(" ")}`
+      .toLowerCase()
+      .includes(needle);
+  });
+  const parsedEditingGroupCount = editingGroup
+    ? new Set(
+        parseAddresses(editingGroup.membersText).map((a) =>
+          a.email.trim().toLowerCase(),
+        ),
+      ).size
+    : 0;
   const RENDER_CAP = 200;
   const visible = matching.slice(0, RENDER_CAP);
   const manualCount = contacts.filter((c) => c.source !== "auto").length;
   const autoCount = contacts.length - manualCount;
   const addContact = () =>
     setEditing({ id: crypto.randomUUID(), name: "", email: "" });
+  const addGroup = () =>
+    setEditingGroup({ id: "", name: "", membersText: "" });
   const clearSearch = () => {
     setSearch("");
     searchInput.current?.focus();
@@ -155,92 +235,264 @@ export function ContactsPanel({
           />
           <span className="page-title-text">
             <h1>{t("app.contacts")}</h1>
-            {contacts.length > 0 && (
+            {sourceFilter === "groups" ? (
               <span className="page-title-count tabular-nums">
-                {contacts.length === 1
-                  ? t("contacts.localContact")
-                  : t("contacts.localContacts", { value0: contacts.length })}
+                {t("contacts.groupsCount", { value0: contactGroups.length })}
               </span>
+            ) : (
+              contacts.length > 0 && (
+                <span className="page-title-count tabular-nums">
+                  {contacts.length === 1
+                    ? t("contacts.localContact")
+                    : t("contacts.localContacts", { value0: contacts.length })}
+                </span>
+              )
             )}
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            disabled={syncingAuto}
-            onClick={() => void syncAuto()}
-          >
-            <RefreshCw className={syncingAuto ? "animate-spin" : ""} />
-            {t("contacts.refreshAuto")}
-          </Button>
-          {(loading || contacts.length > 0) && (
-            <Button onClick={addContact}>
-              <Plus />
-              {t("contacts.addContact")}
-            </Button>
+          {sourceFilter === "groups" ? (
+            <>
+              <Button
+                variant="outline"
+                disabled={syncingGroups}
+                onClick={() => void syncBulkGroups()}
+              >
+                <RefreshCw className={syncingGroups ? "animate-spin" : ""} />
+                {t("contacts.syncBulkGroups")}
+              </Button>
+              <Button onClick={addGroup}>
+                <Plus />
+                {t("contacts.newGroup")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                variant="outline"
+                disabled={syncingAuto}
+                onClick={() => void syncAuto()}
+              >
+                <RefreshCw className={syncingAuto ? "animate-spin" : ""} />
+                {t("contacts.refreshAuto")}
+              </Button>
+              {(loading || contacts.length > 0) && (
+                <Button onClick={addContact}>
+                  <Plus />
+                  {t("contacts.addContact")}
+                </Button>
+              )}
+            </>
           )}
         </div>
       </div>
-      {(loading || contacts.length > 0 || search) && (
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <InputGroup className="contact-search !mb-0">
-            <InputGroupAddon>
-              <Search />
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <InputGroup className="contact-search !mb-0">
+          <InputGroupAddon>
+            <Search />
+          </InputGroupAddon>
+          <InputGroupInput
+            ref={searchInput}
+            aria-label={t("contacts.searchContacts")}
+            placeholder={
+              sourceFilter === "groups"
+                ? t("contacts.searchGroups")
+                : t("contacts.searchNameEmail")
+            }
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {search && (
+            <InputGroupAddon align="inline-end">
+              <InputGroupButton
+                size="icon-sm"
+                aria-label={t("common.clearSearch")}
+                onClick={clearSearch}
+              >
+                <X />
+              </InputGroupButton>
             </InputGroupAddon>
-            <InputGroupInput
-              ref={searchInput}
-              aria-label={t("contacts.searchContacts")}
-              placeholder={t("contacts.searchNameEmail")}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            {search && visible.length > 0 && (
-              <InputGroupAddon align="inline-end">
-                <InputGroupButton
-                  size="icon-sm"
-                  aria-label={t("common.clearSearch")}
-                  onClick={clearSearch}
-                >
-                  <X />
-                </InputGroupButton>
-              </InputGroupAddon>
-            )}
-          </InputGroup>
-          {autoCount > 0 && (
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  ["all", t("contacts.filter.all"), contacts.length],
-                  ["manual", t("contacts.filter.saved"), manualCount],
-                  ["auto", t("contacts.filter.auto"), autoCount],
-                ] as const
-              ).map(([key, label, count]) => (
-                <Button
-                  key={key}
-                  type="button"
-                  size="sm"
-                  variant={sourceFilter === key ? "secondary" : "ghost"}
-                  onClick={() => setSourceFilter(key)}
-                >
-                  {label}
-                  <span className="ml-1 text-xs text-muted-foreground tabular-nums">
-                    {count}
-                  </span>
-                </Button>
-              ))}
-            </div>
+          )}
+        </InputGroup>
+        <div className="flex flex-wrap items-center gap-1">
+          {(
+            [
+              ["all", t("contacts.filter.all"), contacts.length],
+              ["manual", t("contacts.filter.saved"), manualCount],
+              ...(autoCount > 0
+                ? ([["auto", t("contacts.filter.auto"), autoCount]] as const)
+                : []),
+              ["groups", t("contacts.filter.groups"), contactGroups.length],
+            ] as const
+          ).map(([key, label, count]) => (
+            <Button
+              key={key}
+              type="button"
+              size="sm"
+              variant={sourceFilter === key ? "secondary" : "ghost"}
+              onClick={() => setSourceFilter(key)}
+            >
+              {label}
+              <span className="ml-1 text-xs text-muted-foreground tabular-nums">
+                {count}
+              </span>
+            </Button>
+          ))}
+        </div>
+      </div>
+      {sourceFilter === "groups" ? (
+        <div className="contact-list">
+          {matchingGroups.map((g) => (
+            <article className="contact-group-card" key={g.id}>
+              <div className="flex items-start gap-2.5">
+                <span className="contact-avatar">
+                  <Users size={18} />
+                </span>
+                <div className="contact-identity">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <strong title={g.name}>{g.name}</strong>
+                    <Badge
+                      variant="secondary"
+                      className="h-4 shrink-0 px-1.5 text-[10px] tabular-nums"
+                    >
+                      {t("contacts.groupMemberCount", {
+                        value0: g.members.length,
+                      })}
+                    </Badge>
+                    <Badge
+                      variant="outline"
+                      className="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+                    >
+                      {g.source === "bulk"
+                        ? g.sourcePresetName
+                          ? t("contacts.groupSourceBulkPreset", {
+                              value0: g.sourcePresetName,
+                            })
+                          : t("contacts.groupSourceBulk")
+                        : t("contacts.groupSourceManual")}
+                    </Badge>
+                  </div>
+                  <p className="contact-group-members" title={g.members.join(", ")}>
+                    {g.members.slice(0, 5).join(", ")}
+                    {g.members.length > 5
+                      ? ` ${t("contacts.groupMoreMembers", {
+                          value0: g.members.length - 5,
+                        })}`
+                      : ""}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title={t("contacts.composeToGroup")}
+                    onClick={() => {
+                      const to = g.members.join(", ");
+                      if (onComposeGroup) onComposeGroup(to);
+                      else onCompose({ name: g.name, email: to });
+                    }}
+                  >
+                    <Mail size={16} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title={t("contacts.editGroup")}
+                    onClick={() =>
+                      setEditingGroup({
+                        id: g.id,
+                        name: g.name,
+                        membersText: g.members.join("\n"),
+                        sourcePresetId: g.sourcePresetId,
+                        sourcePresetName: g.sourcePresetName,
+                        sourceGroupId: g.sourceGroupId,
+                      })
+                    }
+                  >
+                    <Pencil size={15} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title={t("contacts.deleteGroup")}
+                    className="contact-delete"
+                    onClick={async () => {
+                      if (
+                        await askConfirmation({
+                          title: t("contacts.confirmDeleteGroup"),
+                          description: t("contacts.deleteGroupDesc", {
+                            value0: g.name,
+                          }),
+                          action: t("contacts.deleteGroup"),
+                          destructive: true,
+                        })
+                      )
+                        void call("delete_contact_group", { id: g.id })
+                          .then(refresh)
+                          .catch((e) => toast.error(String(e)));
+                    }}
+                  >
+                    <Trash2 size={15} />
+                  </Button>
+                </div>
+              </div>
+            </article>
+          ))}
+          {!loading && matchingGroups.length === 0 && (
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  {search ? <Search /> : <Users />}
+                </EmptyMedia>
+                <EmptyTitle>
+                  {search
+                    ? t("contacts.noMatchingGroups")
+                    : t("contacts.noGroupsTitle")}
+                </EmptyTitle>
+                {!search && (
+                  <EmptyDescription>
+                    {t("contacts.noGroupsDesc")}
+                  </EmptyDescription>
+                )}
+              </EmptyHeader>
+              <EmptyContent>
+                {search ? (
+                  <Button variant="outline" onClick={clearSearch}>
+                    {t("common.clearSearch")}
+                  </Button>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      variant="outline"
+                      disabled={syncingGroups}
+                      onClick={() => void syncBulkGroups()}
+                    >
+                      <RefreshCw
+                        className={syncingGroups ? "animate-spin" : ""}
+                      />
+                      {t("contacts.syncBulkGroups")}
+                    </Button>
+                    <Button onClick={addGroup}>
+                      <Plus />
+                      {t("contacts.newGroup")}
+                    </Button>
+                  </div>
+                )}
+              </EmptyContent>
+            </Empty>
           )}
         </div>
-      )}
-      {matching.length > RENDER_CAP && (
-        <p className="mb-3 text-xs text-muted-foreground">
-          {t("contacts.showingCount", {
-            value0: RENDER_CAP,
-            value1: matching.length,
-          })}
-        </p>
-      )}
-      <div className="contact-list">
+      ) : (
+        <>
+          {matching.length > RENDER_CAP && (
+            <p className="mb-3 text-xs text-muted-foreground">
+              {t("contacts.showingCount", {
+                value0: RENDER_CAP,
+                value1: matching.length,
+              })}
+            </p>
+          )}
+          <div className="contact-list">
         {visible.map((c) => {
           const contactKey = pgpKeyFor(c.email);
           return (
@@ -385,7 +637,86 @@ export function ContactsPanel({
             </EmptyContent>
           </Empty>
         )}
-      </div>
+          </div>
+        </>
+      )}
+      <Dialog
+        open={!!editingGroup}
+        onOpenChange={(v) => {
+          if (!v && !busy) setEditingGroup(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-[460px]">
+          <DialogHeader>
+            <DialogTitle>
+              {editingGroup?.id
+                ? t("contacts.editGroup")
+                : t("contacts.newGroup")}
+            </DialogTitle>
+            <DialogDescription>{t("contacts.groupDialogDesc")}</DialogDescription>
+          </DialogHeader>
+          {editingGroup && (
+            <form
+              className="contact-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveGroup();
+              }}
+            >
+              <div className="field">
+                <Label htmlFor="contact-group-name">
+                  {t("contacts.groupNameLabel")}
+                </Label>
+                <Input
+                  id="contact-group-name"
+                  autoFocus
+                  required
+                  value={editingGroup.name}
+                  placeholder={t("contacts.groupNamePlaceholder")}
+                  onChange={(e) =>
+                    setEditingGroup({ ...editingGroup, name: e.target.value })
+                  }
+                />
+              </div>
+              <div className="field">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="contact-group-members">
+                    {t("contacts.groupMembersLabel")}
+                  </Label>
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {t("contacts.groupMemberCount", {
+                      value0: parsedEditingGroupCount,
+                    })}
+                  </span>
+                </div>
+                <Textarea
+                  id="contact-group-members"
+                  rows={6}
+                  required
+                  value={editingGroup.membersText}
+                  placeholder={t("contacts.groupMembersPlaceholder")}
+                  onChange={(e) =>
+                    setEditingGroup({
+                      ...editingGroup,
+                      membersText: e.target.value,
+                    })
+                  }
+                />
+              </div>
+              <Button
+                type="submit"
+                disabled={
+                  busy ||
+                  !editingGroup.name.trim() ||
+                  parsedEditingGroupCount === 0
+                }
+              >
+                {busy ? t("common.saving") : t("contacts.saveGroup")}
+              </Button>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={!!editing}
         onOpenChange={(v) => {

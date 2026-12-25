@@ -517,6 +517,17 @@ export interface BulkSendPreset {
   updatedAt: string;
 }
 
+export interface ContactGroup {
+  id: string;
+  name: string;
+  members: string[];
+  source: "manual" | "bulk" | string;
+  sourcePresetId?: string;
+  sourcePresetName?: string;
+  sourceGroupId?: string;
+  updatedAt: string;
+}
+
 export interface RuleHistorySummary {
   ruleId: string;
   total: number;

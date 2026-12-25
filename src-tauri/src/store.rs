@@ -2375,6 +2375,7 @@ impl Store {
             archive::read_raw(&self.root, &m.hash)?;
         }
         let non_unread = crate::search::is_non_unread_mail(&*self.db()?, &m.id)?;
+        let groups = self.contact_group_map_for_rules(configured)?;
         // Determine all required reads/saves before scheduling any earlier MOVE.
         // The continuation owns the full chain and keeps directory tasks held
         // until every ordered step has finished successfully.
@@ -2382,22 +2383,30 @@ impl Store {
             if non_unread && rule.action == "unread" {
                 continue;
             }
-            let state =
-                rules::match_state_observed(rule, &m, Some(observed), rules::body_available(&m));
+            let state = rules::match_state_observed_with_groups(
+                rule,
+                &m,
+                Some(observed),
+                rules::body_available(&m),
+                &groups,
+            );
             if rules::remote(rule) && !self.rule_has_source(rule, &m)? {
                 continue;
             }
             let applicable = !remote_only || rules::remote(rule) || rules::saves(rule) || rule.stop;
+            let concrete_save_folder = if rule.action == "serverMove" {
+                Self::resolve_rule_source_folder_in(&*self.db()?, rule, &m)?
+            } else {
+                None
+            };
             if applicable
                 && (state == rules::MatchState::NeedsBody
                     || (state == rules::MatchState::Match
                         && !m.saved_locally
                         && (rules::saves(rule)
-                            || (rule.action == "serverMove"
-                                && self.should_save_folder(
-                                    &self.account(&m.account_id)?,
-                                    &rule.source_folder,
-                                )?))))
+                            || concrete_save_folder.as_deref().map_or(Ok(false), |folder| {
+                                self.should_save_folder(&self.account(&m.account_id)?, folder)
+                            })?)))
             {
                 self.defer_rules(&m, observed, configured, 0, remote_only)?;
                 return Ok(1);
@@ -2414,8 +2423,13 @@ impl Store {
             if rules::remote(r) && !self.rule_has_source(r, &m)? {
                 continue;
             }
-            let state =
-                rules::match_state_observed(r, &m, Some(observed), rules::body_available(&m));
+            let state = rules::match_state_observed_with_groups(
+                r,
+                &m,
+                Some(observed),
+                rules::body_available(&m),
+                &groups,
+            );
             if state == rules::MatchState::NeedsBody
                 && (!remote_only || rules::remote(r) || rules::saves(r) || r.stop)
             {
@@ -2435,10 +2449,15 @@ impl Store {
                 continue;
             }
             if state == rules::MatchState::Match {
+                let concrete_save_folder = if r.action == "serverMove" {
+                    Self::resolve_rule_source_folder_in(&*self.db()?, r, &m)?
+                } else {
+                    None
+                };
                 if (rules::saves(r)
-                    || (r.action == "serverMove"
-                        && self
-                            .should_save_folder(&self.account(&m.account_id)?, &r.source_folder)?))
+                    || concrete_save_folder.as_deref().map_or(Ok(false), |folder| {
+                        self.should_save_folder(&self.account(&m.account_id)?, folder)
+                    })?)
                     && !m.saved_locally
                 {
                     self.defer_rules(&m, observed, configured, position, remote_only)?;
@@ -2652,15 +2671,21 @@ impl Store {
         rules::validate(rule)?;
         let mut rule = rule.clone();
         rule.enabled = true;
+        let groups = self.contact_group_map_for_rules(std::slice::from_ref(&rule))?;
         let mut db = self.db()?;
         let tx = db.transaction().map_err(err)?;
         let steps = rules::expand(std::slice::from_ref(&rule));
         let mut matches = Vec::new();
         for m in Self::scoped_rule_candidates(&tx, std::slice::from_ref(&rule))? {
-            let mut state = rules::match_state(&rule, &m, false);
+            let mut state = rules::match_state_with_groups(&rule, &m, false, &groups);
             if state == rules::MatchState::NeedsBody && m.saved_locally {
                 let full = Self::mail_in(&tx, &m.id)?;
-                state = rules::match_state(&rule, &full, rules::body_available(&full));
+                state = rules::match_state_with_groups(
+                    &rule,
+                    &full,
+                    rules::body_available(&full),
+                    &groups,
+                );
             }
             if state == rules::MatchState::NoMatch {
                 continue;
@@ -2702,6 +2727,7 @@ impl Store {
             rules::remote(r)
                 && !r.account_id.trim().is_empty()
                 && !r.source_folder.trim().is_empty()
+                && !rules::is_all_source_folders(&r.source_folder)
         });
         if all_remote_scoped {
             let mut pairs: Vec<(String, String)> = Vec::new();
@@ -2773,6 +2799,7 @@ impl Store {
         if !configured.iter().any(|r| r.enabled) {
             return Ok(0);
         }
+        let groups = self.contact_group_map_for_rules(&configured)?;
         let expanded = rules::expand(&configured);
         let candidates = Self::scoped_rule_candidates(&*self.db()?, &configured)?;
         let mut n = 0;
@@ -2781,7 +2808,9 @@ impl Store {
                 let db = self.db()?;
                 let mut matched = false;
                 for step in &expanded {
-                    if rules::match_state(step, &mail, false) == rules::MatchState::NoMatch {
+                    if rules::match_state_with_groups(step, &mail, false, &groups)
+                        == rules::MatchState::NoMatch
+                    {
                         continue;
                     }
                     if rules::remote(step) && !Self::rule_has_source_in(&db, step, &mail)? {
@@ -2808,6 +2837,7 @@ impl Store {
             .ok_or_else(|| "未找到指定规则".to_string())?;
         target.enabled = true;
         let single = vec![target];
+        let groups = self.contact_group_map_for_rules(&single)?;
         let expanded = rules::expand(&single);
         let candidates = Self::scoped_rule_candidates(&*self.db()?, &single)?;
         let mut n = 0;
@@ -2816,7 +2846,9 @@ impl Store {
                 let db = self.db()?;
                 let mut matched = false;
                 for step in &expanded {
-                    if rules::match_state(step, &mail, false) == rules::MatchState::NoMatch {
+                    if rules::match_state_with_groups(step, &mail, false, &groups)
+                        == rules::MatchState::NoMatch
+                    {
                         continue;
                     }
                     if rules::remote(step) && !Self::rule_has_source_in(&db, step, &mail)? {

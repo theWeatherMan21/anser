@@ -1,5 +1,47 @@
 use crate::models::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+pub const ALL_SOURCE_FOLDERS: &str = "*";
+
+pub fn is_all_source_folders(folder: &str) -> bool {
+    folder.trim() == ALL_SOURCE_FOLDERS
+}
+
+pub type ContactGroupMap = HashMap<String, Vec<String>>;
+
+pub fn uses_contact_groups(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.conditions
+            .iter()
+            .any(|c| matches!(c.operator.as_str(), "inGroup" | "notInGroup"))
+    })
+}
+
+fn extract_header_emails_lower(header: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if header.trim().is_empty() {
+        return out;
+    }
+    let parsed = crate::archive::addresses(header).unwrap_or_default();
+    for addr in parsed {
+        let email = addr.email.trim().to_lowercase();
+        if !email.is_empty() {
+            out.insert(email);
+        }
+    }
+    if out.is_empty() {
+        for token in header.split([',', ';', ' ', '\t', '\r', '\n']) {
+            let clean = token
+                .trim()
+                .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')'));
+            if clean.contains('@') && clean.len() >= 3 {
+                out.insert(clean.to_lowercase());
+            }
+        }
+    }
+    out
+}
 pub fn validate(rule: &Rule) -> Result<()> {
     if rule.name.trim().is_empty() || rule.conditions.is_empty() {
         return Err("规则需要名称和至少一个条件".into());
@@ -54,6 +96,7 @@ fn validate_action(rule: &Rule) -> Result<()> {
         && (rule.account_id.is_empty()
             || rule.source_folder.is_empty()
             || rule.destination.is_empty()
+            || is_all_source_folders(&rule.destination)
             || rule.source_folder.eq_ignore_ascii_case(&rule.destination)
             || [&rule.source_folder, &rule.destination]
                 .iter()
@@ -86,6 +129,8 @@ fn validate_condition(c: &Condition) -> Result<()> {
             "notContains",
             "startsWith",
             "endsWith",
+            "inGroup",
+            "notInGroup",
             "before",
             "after",
             "greaterThan",
@@ -94,6 +139,14 @@ fn validate_condition(c: &Condition) -> Result<()> {
         .contains(&c.operator.as_str())
     {
         return Err("不支持的条件".into());
+    }
+    if matches!(c.operator.as_str(), "inGroup" | "notInGroup")
+        && !matches!(
+            c.field.as_str(),
+            "sender" | "recipients" | "cc" | "recipientsOrCc"
+        )
+    {
+        return Err("通讯录分组条件仅支持发件人、收件人或抄送字段".into());
     }
     if c.field == "date" && chrono::NaiveDate::parse_from_str(&c.value, "%Y-%m-%d").is_err() {
         return Err("日期条件格式为 YYYY-MM-DD".into());
@@ -121,6 +174,8 @@ fn validate_condition(c: &Condition) -> Result<()> {
                 "notContains",
                 "startsWith",
                 "endsWith",
+                "inGroup",
+                "notInGroup",
             ]
             .contains(&c.operator.as_str())
     {
@@ -188,14 +243,19 @@ pub fn expand(configured: &[Rule]) -> Vec<Rule> {
         })
         .collect()
 }
+#[cfg(test)]
 pub fn matches(rule: &Rule, mail: &Mail) -> bool {
-    match_state(rule, mail, body_available(mail)) == MatchState::Match
+    matches_with_groups(rule, mail, &ContactGroupMap::new())
 }
-fn matches_with_observed(
+pub fn matches_with_groups(rule: &Rule, mail: &Mail, groups: &ContactGroupMap) -> bool {
+    match_state_with_groups(rule, mail, body_available(mail), groups) == MatchState::Match
+}
+fn matches_with_observed_and_groups(
     rule: &Rule,
     mail: &Mail,
     observed: Option<ObservedStatus>,
     body_available: bool,
+    groups: &ContactGroupMap,
 ) -> bool {
     if !rule.enabled
         || (!rule.account_id.is_empty() && rule.account_id != mail.account_id)
@@ -204,6 +264,26 @@ fn matches_with_observed(
         return false;
     }
     let test = |c: &Condition| {
+        if matches!(c.operator.as_str(), "inGroup" | "notInGroup") {
+            let Some(members) = groups.get(c.value.trim()) else {
+                return false;
+            };
+            if members.is_empty() {
+                return false;
+            }
+            let header_hit = |header: &str| {
+                let addrs = extract_header_emails_lower(header);
+                members.iter().any(|m| addrs.contains(m))
+            };
+            let hit = match c.field.as_str() {
+                "sender" => header_hit(&mail.sender),
+                "recipients" => header_hit(&mail.recipients),
+                "cc" => header_hit(&mail.cc),
+                "recipientsOrCc" => header_hit(&mail.recipients) || header_hit(&mail.cc),
+                _ => return false,
+            };
+            return if c.operator == "inGroup" { hit } else { !hit };
+        }
         if c.field == "body" && !body_available {
             return false;
         }
@@ -536,18 +616,43 @@ impl ObservedStatus {
         }
     }
 }
+#[cfg(test)]
 pub fn match_state(rule: &Rule, mail: &Mail, body_available: bool) -> MatchState {
-    match_state_observed(rule, mail, None, body_available)
+    match_state_with_groups(rule, mail, body_available, &ContactGroupMap::new())
+}
+pub fn match_state_with_groups(
+    rule: &Rule,
+    mail: &Mail,
+    body_available: bool,
+    groups: &ContactGroupMap,
+) -> MatchState {
+    match_state_observed_with_groups(rule, mail, None, body_available, groups)
 }
 /// Evaluate a rule chain step against the mail as it was first matched.
 /// Text and size come from `mail` (the parsed original), while read, star and
 /// other status conditions keep the snapshot so earlier actions cannot make a
 /// later step of the same rule miss.
+#[cfg(test)]
 pub fn match_state_observed(
     rule: &Rule,
     mail: &Mail,
     observed: Option<ObservedStatus>,
     body_available: bool,
+) -> MatchState {
+    match_state_observed_with_groups(
+        rule,
+        mail,
+        observed,
+        body_available,
+        &ContactGroupMap::new(),
+    )
+}
+pub fn match_state_observed_with_groups(
+    rule: &Rule,
+    mail: &Mail,
+    observed: Option<ObservedStatus>,
+    body_available: bool,
+    groups: &ContactGroupMap,
 ) -> MatchState {
     if !rule.enabled
         || rule.conditions.is_empty()
@@ -573,7 +678,8 @@ pub fn match_state_observed(
         let mut one = rule.clone();
         one.mode = "all".into();
         one.conditions = vec![condition.clone()];
-        let matched = matches_with_observed(&one, mail, observed, body_available);
+        let matched =
+            matches_with_observed_and_groups(&one, mail, observed, body_available, groups);
         if rule.mode == "all" && !matched {
             return MatchState::NoMatch;
         }
@@ -707,6 +813,98 @@ mod metadata_tests {
         assert!(validate(&r).is_err());
 
         r.destination = "bad\ntag".into();
+        assert!(validate(&r).is_err());
+    }
+    #[test]
+    fn contact_group_conditions_match_sender_recipients_cc_and_reject_invalid_fields() {
+        let mail = mail();
+        let mut groups = ContactGroupMap::new();
+        groups.insert(
+            "g-senders".into(),
+            vec!["alice@example.com".into(), "other@example.com".into()],
+        );
+        groups.insert("g-cc".into(), vec!["copy@example.com".into()]);
+        groups.insert("g-to".into(), vec!["test@example.com".into()]);
+        groups.insert("g-empty".into(), vec![]);
+
+        let r_sender_in = rule("sender", "inGroup", "g-senders");
+        validate(&r_sender_in).unwrap();
+        assert!(matches_with_groups(&r_sender_in, &mail, &groups));
+        assert!(!matches_with_groups(
+            &rule("sender", "notInGroup", "g-senders"),
+            &mail,
+            &groups
+        ));
+        assert!(matches_with_groups(
+            &rule("sender", "notInGroup", "g-cc"),
+            &mail,
+            &groups
+        ));
+
+        assert!(matches_with_groups(
+            &rule("recipients", "inGroup", "g-to"),
+            &mail,
+            &groups
+        ));
+        assert!(matches_with_groups(
+            &rule("cc", "inGroup", "g-cc"),
+            &mail,
+            &groups
+        ));
+        assert!(matches_with_groups(
+            &rule("recipientsOrCc", "inGroup", "g-cc"),
+            &mail,
+            &groups
+        ));
+        assert!(matches_with_groups(
+            &rule("recipientsOrCc", "inGroup", "g-to"),
+            &mail,
+            &groups
+        ));
+        assert!(!matches_with_groups(
+            &rule("recipientsOrCc", "notInGroup", "g-cc"),
+            &mail,
+            &groups
+        ));
+        assert!(matches_with_groups(
+            &rule("recipientsOrCc", "notInGroup", "g-senders"),
+            &mail,
+            &groups
+        ));
+
+        // Missing or empty groups must never match even for notInGroup
+        assert!(!matches_with_groups(
+            &rule("sender", "inGroup", "missing"),
+            &mail,
+            &groups
+        ));
+        assert!(!matches_with_groups(
+            &rule("sender", "notInGroup", "missing"),
+            &mail,
+            &groups
+        ));
+        assert!(!matches_with_groups(
+            &rule("sender", "notInGroup", "g-empty"),
+            &mail,
+            &groups
+        ));
+
+        // Validation rejects non-address fields and empty values
+        assert!(validate(&rule("subject", "inGroup", "g-senders")).is_err());
+        assert!(validate(&rule("body", "notInGroup", "g-senders")).is_err());
+        assert!(validate(&rule("sender", "inGroup", "   ")).is_err());
+    }
+    #[test]
+    fn remote_rule_allows_all_source_folders_but_rejects_wildcard_destination() {
+        let mut r = rule("subject", "contains", "cargo");
+        r.account_id = "acc-1".into();
+        r.action = "serverMove".into();
+        r.source_folder = ALL_SOURCE_FOLDERS.into();
+        r.destination = "Archive".into();
+        assert!(validate(&r).is_ok());
+
+        r.source_folder = "INBOX".into();
+        r.destination = ALL_SOURCE_FOLDERS.into();
         assert!(validate(&r).is_err());
     }
 }

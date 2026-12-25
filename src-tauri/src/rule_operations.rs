@@ -81,17 +81,81 @@ impl Store {
     pub fn rule_has_source(&self, rule: &Rule, mail: &Mail) -> Result<bool> {
         Self::rule_has_source_in(&*self.db()?, rule, mail)
     }
+    pub(crate) fn resolve_rule_source_folders_in(
+        db: &rusqlite::Connection,
+        rule: &Rule,
+        mail: &Mail,
+    ) -> Result<Vec<String>> {
+        if !rules::is_all_source_folders(&rule.source_folder) {
+            let exists: bool = db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM sources WHERE account_id=?1 AND mail_id=?2 AND folder=?3 AND active=1)",
+                )
+                .map_err(err)?
+                .query_row(params![mail.account_id, mail.id, rule.source_folder], |r| {
+                    r.get(0)
+                })
+                .map_err(err)?;
+            return Ok(if exists {
+                vec![rule.source_folder.clone()]
+            } else {
+                Vec::new()
+            });
+        }
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT s.folder FROM sources s
+                 WHERE s.account_id=?1 AND s.mail_id=?2 AND s.active=1
+                   AND lower(s.folder) != lower(?3)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM remote_folders rf,
+                       json_each(COALESCE(json_extract(rf.data,'$.roles'),'[]')) r
+                     WHERE rf.account_id=s.account_id AND rf.name=s.folder
+                       AND r.value IN ('sent','drafts','trash','junk')
+                   )
+                   AND (
+                     EXISTS (
+                       SELECT 1 FROM remote_folders rf
+                       WHERE rf.account_id=s.account_id AND rf.name=s.folder
+                     )
+                     OR lower(s.folder) NOT IN (
+                       'sent','sent messages','sent items','drafts','trash','bin','deleted messages','junk','spam'
+                     )
+                   )
+                 ORDER BY s.rowid",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![mail.account_id, mail.id, rule.destination], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(err)?;
+        rows.map(|r| r.map_err(err)).collect()
+    }
+    pub(crate) fn resolve_rule_source_folder_in(
+        db: &rusqlite::Connection,
+        rule: &Rule,
+        mail: &Mail,
+    ) -> Result<Option<String>> {
+        if !rules::is_all_source_folders(&rule.source_folder) {
+            return Ok(Some(rule.source_folder.clone()));
+        }
+        Ok(Self::resolve_rule_source_folders_in(db, rule, mail)?
+            .into_iter()
+            .next())
+    }
     pub(crate) fn rule_has_source_in(
         db: &rusqlite::Connection,
         rule: &Rule,
         mail: &Mail,
     ) -> Result<bool> {
-        db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sources WHERE account_id=?1 AND mail_id=?2 AND folder=?3 AND active=1)").map_err(err)?.query_row(params![mail.account_id,mail.id,rule.source_folder],|r|r.get(0)).map_err(err)
+        Ok(!Self::resolve_rule_source_folders_in(db, rule, mail)?.is_empty())
     }
     pub fn apply_remote_rule(&self, rule: &Rule, mail: &Mail, retry: bool) -> Result<bool> {
         rules::validate(rule)?;
+        let groups = self.contact_group_map_for_rules(std::slice::from_ref(rule))?;
         if !rules::remote(rule)
-            || rules::match_state(rule, mail, rules::body_available(&mail))
+            || rules::match_state_with_groups(rule, mail, rules::body_available(&mail), &groups)
                 != rules::MatchState::Match
         {
             return Err("邮件不匹配此服务器规则".into());
@@ -112,7 +176,9 @@ impl Store {
     ) -> Result<bool> {
         rules::validate(rule)?;
         let frozen = fingerprint(rule)?;
-        let has_source = Self::rule_has_source_in(tx, rule, mail)?;
+        let is_wildcard = rules::is_all_source_folders(&rule.source_folder);
+        let matched_sources = Self::resolve_rule_source_folders_in(tx, rule, mail)?;
+        let has_source = !matched_sources.is_empty();
         let existing: Option<(String, Option<String>, String)> = tx.query_row("SELECT id,operation_id,status FROM rule_executions WHERE rule_id=?1 AND mail_id=?2 AND fingerprint=?3",params![rule.id,mail.id,frozen],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
         if !has_source {
             if retry {
@@ -138,16 +204,31 @@ impl Store {
         let account: Account = serde_json::from_str(&data).map_err(err)?;
         // A savepoint leaves a rejected enqueue with no partial journal writes.
         tx.execute_batch("SAVEPOINT rule_enqueue").map_err(err)?;
-        let source_count: u32 = tx.query_row("SELECT COUNT(*) FROM sources WHERE account_id=?1 AND mail_id=?2 AND folder=?3 AND active=1",params![mail.account_id,mail.id,rule.source_folder],|r|r.get(0)).map_err(err)?;
+        let (concrete_source, source_count): (String, u32) = if is_wildcard {
+            (matched_sources[0].clone(), matched_sources.len() as u32)
+        } else {
+            let count: u32 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM sources WHERE account_id=?1 AND mail_id=?2 AND folder=?3 AND active=1",
+                    params![mail.account_id, mail.id, rule.source_folder],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            (rule.source_folder.clone(), count)
+        };
         let queued = if source_count != 1 {
-            Err("来源目录包含多个邮件来源，无法确定规则操作对象，请先核对".into())
+            Err(if is_wildcard {
+                "邮件同时存在于多个来源文件夹，无法自动确定移动来源，请先核对".into()
+            } else {
+                "来源目录包含多个邮件来源，无法确定规则操作对象，请先核对".into()
+            })
         } else if account.provider == "gmail" {
             Err("Gmail 标签规则尚未支持，请使用本地归类动作".into())
         } else {
             Self::queue_directory_in(
                 &tx,
                 mail,
-                &rule.source_folder,
+                &concrete_source,
                 &rule.destination,
                 if rule.action == "serverCopy" {
                     "copy"
@@ -178,7 +259,7 @@ impl Store {
             sender: mail.sender.clone(),
             subject: mail.subject.clone(),
             action: rule.action.clone(),
-            source: rule.source_folder.clone(),
+            source: concrete_source,
             target: rule.destination.clone(),
             status: status.into(),
             error: error.clone(),
@@ -211,11 +292,52 @@ impl Store {
             );
         }
         let mail = self.mail(&mail_id)?;
-        if !rules::matches(&rule, &mail) {
+        let groups = self.contact_group_map_for_rules(std::slice::from_ref(&rule))?;
+        if !rules::matches_with_groups(&rule, &mail, &groups) {
             return Err("邮件已不再匹配规则".into());
         }
         self.apply_remote_rule(&rule, &mail, true)?;
         Ok(())
+    }
+    pub fn dismiss_rule_execution(&self, id: &str) -> Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let updated = self
+            .db()?
+            .execute(
+                "UPDATE rule_executions SET status='cancelled', error='已手动忽略', updated_at=?2
+                 WHERE id=?1 AND operation_id IS NULL AND status='blocked'",
+                params![id, now],
+            )
+            .map_err(err)?;
+        if updated != 1 {
+            return Err("仅未入队的阻塞记录可直接忽略，已入队任务请在服务器任务中取消".into());
+        }
+        Ok(())
+    }
+    pub fn dismiss_blocked_rule_executions(&self, rule_id: Option<&str>) -> Result<u64> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let filter = rule_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(base_rule_id);
+        let db = self.db()?;
+        let updated = if let Some(rid) = filter {
+            let prefix = format!("{rid}#%");
+            db.execute(
+                "UPDATE rule_executions SET status='cancelled', error='已手动忽略', updated_at=?3
+                 WHERE operation_id IS NULL AND status='blocked' AND (rule_id=?1 OR rule_id LIKE ?2)",
+                params![rid, prefix, now],
+            )
+            .map_err(err)?
+        } else {
+            db.execute(
+                "UPDATE rule_executions SET status='cancelled', error='已手动忽略', updated_at=?1
+                 WHERE operation_id IS NULL AND status='blocked'",
+                params![now],
+            )
+            .map_err(err)?
+        };
+        Ok(updated as u64)
     }
     pub(crate) fn record_local_rule_execution_in(
         tx: &rusqlite::Connection,
@@ -804,5 +926,131 @@ mod tests {
 
         let all_hist = store.rule_history(None, Some(20)).unwrap();
         assert_eq!(all_hist.len(), 2);
+    }
+
+    #[test]
+    fn dismiss_blocked_rule_executions_clears_attention_without_replaying() {
+        let (_temp, store, a, _id) = crate::directory_operations::tests::fixture();
+        let r = remote_rule(&a, "serverMove");
+        store.save_rules(&[r.clone()]).unwrap();
+        store
+            .isolate_folder(&a, "INBOX", "bad", &Default::default())
+            .unwrap();
+        store.run_rules().unwrap();
+
+        let hit = store.rule_executions().unwrap().remove(0);
+        assert_eq!(hit.status, "blocked");
+        assert!(hit.operation_id.is_none());
+
+        store.dismiss_rule_execution(&hit.id).unwrap();
+        let after = store.rule_executions().unwrap().remove(0);
+        assert_eq!(after.status, "cancelled");
+        assert_eq!(after.error, "已手动忽略");
+
+        // Dismissed entry must drop attention to 0 and not re-queue on next scan
+        let sum = store.rule_history_summary().unwrap();
+        assert_eq!(sum[0].attention, 0);
+        store.run_rules().unwrap();
+        assert_eq!(store.rule_executions().unwrap()[0].status, "cancelled");
+        assert!(store.directory_operations().unwrap().is_empty());
+
+        // Attempting to dismiss again errors cleanly
+        assert!(store.dismiss_rule_execution(&hit.id).is_err());
+
+        // Bulk dismiss by rule_id
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_executions SET status='blocked', error='blocked again' WHERE id=?1",
+                [&hit.id],
+            )
+            .unwrap();
+        assert_eq!(
+            store.dismiss_blocked_rule_executions(Some(&r.id)).unwrap(),
+            1
+        );
+        assert_eq!(store.rule_executions().unwrap()[0].status, "cancelled");
+        assert_eq!(store.dismiss_blocked_rule_executions(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn wildcard_source_folder_moves_non_system_sources_skips_target_and_blocks_ambiguous() {
+        let (_temp, store, a, inbox_id) = crate::directory_operations::tests::fixture();
+        let base_raw = String::from_utf8(crate::tests::raw()).unwrap();
+        let make_raw = |msg_id: &str| format!("Message-ID: {msg_id}\r\n{base_raw}");
+
+        // Mail in a custom folder Direct should also match
+        let raw_direct = make_raw("<direct@example.com>");
+        store
+            .ingest(&a, "Direct", "2:1", raw_direct.as_bytes(), false)
+            .unwrap();
+
+        // Mail already in Archive, Sent, Drafts, Trash must be skipped
+        for (folder, msg_id) in [
+            ("Archive", "<archive@example.com>"),
+            ("Sent", "<sent@example.com>"),
+            ("Drafts", "<draft@example.com>"),
+            ("Trash", "<trash@example.com>"),
+        ] {
+            let body = make_raw(msg_id);
+            store
+                .ingest(&a, folder, "9:1", body.as_bytes(), false)
+                .unwrap();
+        }
+
+        // Mail in two active non-target folders should block safely instead of guessing
+        let ambig_raw = make_raw("<ambig@example.com>");
+        store
+            .ingest(&a, "FolderA", "3:1", ambig_raw.as_bytes(), false)
+            .unwrap();
+        store
+            .ingest(&a, "FolderB", "3:2", ambig_raw.as_bytes(), false)
+            .unwrap();
+        let ambig_id: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND folder='FolderA' AND remote_id='3:1'",
+                [&a.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let mut r = remote_rule(&a, "serverMove");
+        r.source_folder = rules::ALL_SOURCE_FOLDERS.into();
+        r.destination = "Archive".into();
+        store.save_rules(&[r]).unwrap();
+
+        store.run_rules().unwrap();
+        let execs = store.rule_executions().unwrap();
+        let inbox_exec = execs
+            .iter()
+            .find(|e| e.mail_id == inbox_id)
+            .expect("INBOX mail should be queued");
+        assert_eq!(inbox_exec.source, "收件箱");
+        assert_eq!(inbox_exec.target, "Archive");
+        assert_eq!(inbox_exec.status, "queued");
+
+        let direct_exec = execs
+            .iter()
+            .find(|e| e.source == "Direct")
+            .expect("Direct mail should be queued");
+        assert_eq!(direct_exec.status, "queued");
+        assert_eq!(direct_exec.target, "Archive");
+
+        let ambig_exec = execs
+            .iter()
+            .find(|e| e.mail_id == ambig_id)
+            .expect("Ambiguous mail should record blocked");
+        assert_eq!(ambig_exec.status, "blocked");
+        assert!(ambig_exec.operation_id.is_none());
+
+        assert!(
+            !execs
+                .iter()
+                .any(|e| matches!(e.source.as_str(), "Archive" | "Sent" | "Drafts" | "Trash")),
+            "target and system folders must be excluded"
+        );
     }
 }
