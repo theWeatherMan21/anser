@@ -844,4 +844,47 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
     await click("不保存");
     expect(document.querySelector(".compose-dialog")).toBeNull();
   });
+
+  it("orders header rows like Apple Mail, keeps empty Bcc hidden on Reply-All with Cc, and starts formatting toolbar collapsed", async () => {
+    seed = { ...seed, id: "apple-mail-compact", cc: "team@example.com", bcc: "", format: "rich", html: "<p>Hi</p>" };
+    await renderHarness();
+    // Reply-All with Cc shows Cc row without forcing empty Bcc row open
+    expect(document.querySelector("#to")).toBeTruthy();
+    expect(document.querySelector("#cc")).toBeTruthy();
+    expect(document.querySelector("#bcc")).toBeNull();
+
+    // Apple Mail row order: To -> Cc -> Subject -> From
+    const toRow = document.querySelector("#to")!;
+    const ccRow = document.querySelector("#cc")!;
+    const subjectRow = document.querySelector("#subject")!;
+    const senderRow = document.querySelector("#compose-sender")!;
+    expect(
+      toRow.compareDocumentPosition(ccRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      ccRow.compareDocumentPosition(subjectRow) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      subjectRow.compareDocumentPosition(senderRow) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Formatting toolbar starts collapsed to 1 primary row with explicit expand/collapse toggle
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector('[data-toolbar-toggle="more"]'),
+      ).toBeTruthy(),
+    );
+    const toggle = document.querySelector<HTMLButtonElement>(
+      '[data-toolbar-toggle="more"]',
+    )!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".format-toolbar-secondary")).toBeNull();
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".format-toolbar-secondary")).toBeTruthy();
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
 });

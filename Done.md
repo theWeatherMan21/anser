@@ -3,6 +3,18 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 21.4（Apple Mail 紧凑写信头部与单行可折叠格式工具栏）
+
+- **对标 Apple Mail 紧凑重构收/发/抄写信头部**（`src/components/compose-dialog.tsx`、`src/components/recipient-input.tsx`、`src/index.css`）：
+  - 修复窄窗下 `.recipient-token-input` 的 `min-width: 72px` 强制换行到胶囊下方形成空白第二行的问题（新增 `has-chips`/`has-draft` 类，失焦无草稿时收拢输入框，单行高度从 ~65px 降至 ~31px）。
+  - 将原耦合的 `extra` 拆分为独立的 `showCc` / `showBcc`，全部回复含抄送但无密送时不再强行撑开空白「密送」行。
+  - 行序调整为 Apple Mail 同款：**收件人 → 抄送 → (密送) → 主题 → 发件人**，并全面收紧 `.compose-row` / 标题栏 / 底部按钮区间距（`padding: 4px 16px`、字号 `13px`、胶囊高 `21px`）。
+- **富文本格式工具栏改为单行紧凑 + 可折叠副栏**（`src/components/rich-toolbar.tsx`、`src/components/rich-editor.tsx`、`src/components/compose-dialog.tsx`、`src/locales/{zh-CN,en}.json`、`src/index.css`）：
+  - 主工具栏（`.format-toolbar-primary`）严格单行 `34px`（原 7 行 ~220px），常驻高频项：**字体、字号(-/+)、B/I/U/S、文字颜色**，右侧紧跟显式的 **展开/收起按钮（`▾`/`▴`，记忆状态至 `localStorage`）** 与紧凑功能区。
+  - 将原横向占用 ~230px 的 `简体中文 → English` 两个下拉框收进小巧语言徽标 Popover（如 `简→EN`），保留一键翻译按钮与全部语种选择。
+  - 段落类型、高亮、对齐、列表、缩进、引用、链接、表格、图片、分割线、清除格式、撤销/重做、更多、查找等低频项收纳在 `.format-toolbar-secondary`，在 `ComposeDialog` 中默认折叠，一键展开/收起。
+- **验证通过**：`check-ui.mjs`、`check-i18n.mjs`（2,417 对双语 key）、`tsc -b` 0 错误；`compose-dialog.test.tsx` **19/19**、`rich-toolbar.test.tsx` **4/4**、`recipient-input.test.tsx` **4/4**、`batch3-actions.test.tsx` **3/3**。
+
 ## 2026-12-25 · Batch 21.3（根治远端目录重命名导致 `EXAMINE failed` + 修复搜索/全局列表 `474ms` `outbox` 慢查询）
 
 - **根治打开在线邮件报 `No Response: EXAMINE failed`**（`src-tauri/src/remote.rs`、`src-tauri/src/network.rs`、`src-tauri/src/lib.rs`）：

@@ -221,3 +221,56 @@ it("exposes font family, font size steppers, style marks, colors, and alignment 
     toolbar.remove();
   }
 });
+
+it("starts collapsed to a single primary row when defaultExpanded=false and toggles secondary tools", async () => {
+  const body = document.createElement("div");
+  const toolbar = document.createElement("div");
+  document.body.append(body, toolbar);
+  const editor = new Editor({
+    element: body,
+    extensions: richExtensions(),
+    content: "<p>Compact toolbar</p>",
+  });
+  const root = createRoot(toolbar);
+  try {
+    await act(async () =>
+      root.render(
+        <TooltipProvider>
+          <RichToolbar
+            editor={editor}
+            disabled={false}
+            imageBusy={false}
+            onImage={() => {}}
+            onLink={() => {}}
+            searchOpen={false}
+            onSearchOpen={() => {}}
+            defaultExpanded={false}
+          />
+        </TooltipProvider>,
+      ),
+    );
+    expect(toolbar.querySelector('[aria-label="正文字体"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="正文字号"]')).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="加粗"]')).toBeTruthy();
+    expect(toolbar.querySelector(".format-toolbar-secondary")).toBeNull();
+    expect(toolbar.querySelector('[aria-label="居中对齐"]')).toBeNull();
+
+    const toggle = toolbar.querySelector<HTMLButtonElement>(
+      '[data-toolbar-toggle="more"]',
+    )!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toolbar.querySelector(".format-toolbar-secondary")).toBeTruthy();
+    expect(toolbar.querySelector('[aria-label="居中对齐"]')).toBeTruthy();
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toolbar.querySelector(".format-toolbar-secondary")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    editor.destroy();
+    body.remove();
+    toolbar.remove();
+  }
+});

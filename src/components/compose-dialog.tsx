@@ -165,7 +165,8 @@ export function ComposeDialog({
     [savingDraft, setSavingDraft] = useState(false),
     [sending, setSending] = useState(false),
     [closing, setClosing] = useState(false),
-    [extra, setExtra] = useState(false);
+    [showCc, setShowCc] = useState(false),
+    [showBcc, setShowBcc] = useState(false);
   const [signatureError, setSignatureError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<{
     account?: string;
@@ -424,7 +425,8 @@ export function ComposeDialog({
     setForwardLoading(false);
     imageBusy.current = false;
     setImageLoading(false);
-    setExtra(!!draft?.cc || !!draft?.bcc);
+    setShowCc(!!draft?.cc);
+    setShowBcc(!!draft?.bcc);
     setExpanded(false);
     setPlanning(false);
     setDeliveryPreview(false);
@@ -569,7 +571,8 @@ export function ComposeDialog({
     address: Address,
     target: RecipientFieldName,
   ) {
-    if (target !== "to") setExtra(true);
+    if (target === "cc") setShowCc(true);
+    if (target === "bcc") setShowBcc(true);
     setValue((current) => {
       if (!current) return current;
       const existing = parseAddresses(current[target]);
@@ -805,7 +808,8 @@ export function ComposeDialog({
           value0: name,
         });
         setFieldErrors({ [key]: message });
-        if (key !== "to") setExtra(true);
+        if (key === "cc") setShowCc(true);
+        if (key === "bcc") setShowBcc(true);
         requestAnimationFrame(() => document.getElementById(id)?.focus());
         toast.error(message);
         return false;
@@ -1107,58 +1111,109 @@ export function ComposeDialog({
       )}
       {aiEnabled && (
         <div className="compose-translate-group">
-          <Select
-            value={translateSource}
-            onValueChange={setTranslateSource}
-            disabled={sending || closing || translating}
-          >
-            <SelectTrigger
-              size="sm"
-              className="compose-translate-trigger"
-              aria-label={t("compose.translateSource")}
+          <Popover>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="compose-translate-lang-trigger"
+                    aria-label={t("compose.translateLanguages")}
+                    disabled={sending || closing || translating}
+                  >
+                    <span>
+                      {translateSource === "auto"
+                        ? "Auto"
+                        : translateSource === "zh-CN"
+                          ? "简"
+                          : translateSource === "zh-TW"
+                            ? "繁"
+                            : translateSource === "ja"
+                              ? "日"
+                              : "EN"}
+                    </span>
+                    <ArrowRight size={10} aria-hidden="true" />
+                    <span>
+                      {translateTarget === "zh-CN"
+                        ? "简"
+                        : translateTarget === "zh-TW"
+                          ? "繁"
+                          : translateTarget === "ja"
+                            ? "日"
+                            : "EN"}
+                    </span>
+                  </Button>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              <TooltipContent>{t("compose.translateLanguages")}</TooltipContent>
+            </Tooltip>
+            <PopoverContent
+              align="end"
+              sideOffset={6}
+              className="compose-translate-popover w-auto p-2"
             >
-              <span>
-                {translateSource === "auto"
-                  ? t("compose.translateAutoDetect")
-                  : translationLanguages[translateSource]}
-              </span>
-            </SelectTrigger>
-            <SelectContent position="popper" align="end">
-              <SelectGroup>
-                <SelectOption value="auto">
-                  {t("compose.translateAutoDetect")}
-                </SelectOption>
-                {Object.entries(translationLanguages).map(([value, label]) => (
-                  <SelectOption key={value} value={value}>
-                    {label}
-                  </SelectOption>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-          <ArrowRight size={12} aria-hidden="true" />
-          <Select
-            value={translateTarget}
-            onValueChange={setTranslateTarget}
-            disabled={sending || closing || translating}
-          >
-            <SelectTrigger
-              size="sm"
-              className="compose-translate-trigger"
-              aria-label={t("compose.translateTarget")}
-            >
-              <span>{translationLanguages[translateTarget]}</span>
-            </SelectTrigger>
-            <SelectContent position="popper" align="end">
-              <SelectGroup>
-                {Object.entries(translationLanguages).map(([value, label]) => (
-                  <SelectOption key={value} value={value}>
-                    {label}
-                  </SelectOption>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+              <div className="flex items-center gap-1.5">
+                <Select
+                  value={translateSource}
+                  onValueChange={setTranslateSource}
+                  disabled={sending || closing || translating}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="compose-translate-trigger"
+                    aria-label={t("compose.translateSource")}
+                  >
+                    <span>
+                      {translateSource === "auto"
+                        ? t("compose.translateAutoDetect")
+                        : translationLanguages[translateSource]}
+                    </span>
+                  </SelectTrigger>
+                  <SelectContent position="popper" align="end">
+                    <SelectGroup>
+                      <SelectOption value="auto">
+                        {t("compose.translateAutoDetect")}
+                      </SelectOption>
+                      {Object.entries(translationLanguages).map(
+                        ([value, label]) => (
+                          <SelectOption key={value} value={value}>
+                            {label}
+                          </SelectOption>
+                        ),
+                      )}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <ArrowRight size={12} aria-hidden="true" />
+                <Select
+                  value={translateTarget}
+                  onValueChange={setTranslateTarget}
+                  disabled={sending || closing || translating}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="compose-translate-trigger"
+                    aria-label={t("compose.translateTarget")}
+                  >
+                    <span>{translationLanguages[translateTarget]}</span>
+                  </SelectTrigger>
+                  <SelectContent position="popper" align="end">
+                    <SelectGroup>
+                      {Object.entries(translationLanguages).map(
+                        ([value, label]) => (
+                          <SelectOption key={value} value={value}>
+                            {label}
+                          </SelectOption>
+                        ),
+                      )}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
+            </PopoverContent>
+          </Popover>
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -1288,11 +1343,17 @@ export function ComposeDialog({
         changeFormat(nextFormat);
       } else if (action === "toggleBcc") {
         event.preventDefault();
-        setExtra((prev) => {
-          const next = !prev;
-          if (next) requestAnimationFrame(() => document.getElementById("cc")?.focus());
-          return next;
-        });
+        if (!showCc && !showBcc) {
+          setShowCc(true);
+          setShowBcc(true);
+          requestAnimationFrame(() => document.getElementById("cc")?.focus());
+        } else if (showCc && !showBcc) {
+          setShowBcc(true);
+          requestAnimationFrame(() => document.getElementById("bcc")?.focus());
+        } else {
+          setShowCc(!!latest.current?.cc);
+          setShowBcc(!!latest.current?.bcc);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -1475,6 +1536,129 @@ export function ComposeDialog({
               >
                 <div className="compose-fields-layout">
                   <div className="compose-row">
+                    <Label htmlFor="to">{t("mail.field.to")}</Label>
+                    <RecipientInput
+                      id="to"
+                      fieldName="to"
+                      autoFocus
+                      value={value.to}
+                      ariaInvalid={!!fieldErrors.to}
+                      ariaDescribedBy={
+                        fieldErrors.to ? "compose-to-error" : undefined
+                      }
+                      onChange={(to) => {
+                        setFieldErrors((prev) => ({ ...prev, to: undefined }));
+                        update({ to });
+                      }}
+                      onMoveAddress={moveRecipient}
+                      suggestions={suggestions}
+                    />
+                    {(!showCc || !showBcc) && (
+                      <Button
+                        variant="ghost"
+                        type="button"
+                        className="text-link"
+                        onClick={() => {
+                          if (!showCc && !showBcc) {
+                            setShowCc(true);
+                            requestAnimationFrame(() =>
+                              document.getElementById("cc")?.focus(),
+                            );
+                          } else if (!showBcc) {
+                            setShowBcc(true);
+                            requestAnimationFrame(() =>
+                              document.getElementById("bcc")?.focus(),
+                            );
+                          }
+                        }}
+                      >
+                        {showCc && !showBcc
+                          ? t("compose.bcc")
+                          : t("compose.ccBcc")}
+                      </Button>
+                    )}
+                  </div>
+                  {fieldErrors.to && (
+                    <FieldError id="compose-to-error" className="px-4 text-xs">
+                      {fieldErrors.to}
+                    </FieldError>
+                  )}
+                  {(showCc || !!value.cc) && (
+                    <>
+                      <div className="compose-row">
+                        <Label htmlFor="cc">{t("mail.field.cc")}</Label>
+                        <RecipientInput
+                          id="cc"
+                          fieldName="cc"
+                          value={value.cc}
+                          ariaInvalid={!!fieldErrors.cc}
+                          ariaDescribedBy={
+                            fieldErrors.cc ? "compose-cc-error" : undefined
+                          }
+                          onChange={(cc) => {
+                            setFieldErrors((prev) => ({
+                              ...prev,
+                              cc: undefined,
+                            }));
+                            update({ cc });
+                          }}
+                          onMoveAddress={moveRecipient}
+                          suggestions={suggestions}
+                        />
+                      </div>
+                      {fieldErrors.cc && (
+                        <FieldError
+                          id="compose-cc-error"
+                          className="px-4 text-xs"
+                        >
+                          {fieldErrors.cc}
+                        </FieldError>
+                      )}
+                    </>
+                  )}
+                  {(showBcc || !!value.bcc) && (
+                    <>
+                      <div className="compose-row">
+                        <Label htmlFor="bcc">{t("compose.bcc")}</Label>
+                        <RecipientInput
+                          id="bcc"
+                          fieldName="bcc"
+                          value={value.bcc}
+                          ariaInvalid={!!fieldErrors.bcc}
+                          ariaDescribedBy={
+                            fieldErrors.bcc ? "compose-bcc-error" : undefined
+                          }
+                          onChange={(bcc) => {
+                            setFieldErrors((prev) => ({
+                              ...prev,
+                              bcc: undefined,
+                            }));
+                            update({ bcc });
+                          }}
+                          onMoveAddress={moveRecipient}
+                          suggestions={suggestions}
+                        />
+                      </div>
+                      {fieldErrors.bcc && (
+                        <FieldError
+                          id="compose-bcc-error"
+                          className="px-4 text-xs"
+                        >
+                          {fieldErrors.bcc}
+                        </FieldError>
+                      )}
+                    </>
+                  )}
+                  <div className="compose-row">
+                    <Label htmlFor="subject">{t("common.subject")}</Label>
+                    <Input
+                      id="subject"
+                      value={value.subject}
+                      onChange={(e) => update({ subject: e.target.value })}
+                      placeholder={t("compose.giveMessageSubject")}
+                    />
+                  </div>
+                  <div className="compose-row compose-row-sender">
                     <Label htmlFor="compose-sender">{t("common.from")}</Label>
                     <SelectField
                       id="compose-sender"
@@ -1507,114 +1691,11 @@ export function ComposeDialog({
                   {fieldErrors.account && (
                     <FieldError
                       id="compose-sender-error"
-                      className="px-6 text-xs"
+                      className="px-4 text-xs"
                     >
                       {fieldErrors.account}
                     </FieldError>
                   )}
-                  <div className="compose-row">
-                    <Label htmlFor="to">{t("mail.field.to")}</Label>
-                    <RecipientInput
-                      id="to"
-                      fieldName="to"
-                      autoFocus
-                      value={value.to}
-                      ariaInvalid={!!fieldErrors.to}
-                      ariaDescribedBy={
-                        fieldErrors.to ? "compose-to-error" : undefined
-                      }
-                      onChange={(to) => {
-                        setFieldErrors((prev) => ({ ...prev, to: undefined }));
-                        update({ to });
-                      }}
-                      onMoveAddress={moveRecipient}
-                      suggestions={suggestions}
-                    />
-                    <Button
-                      variant="ghost"
-                      type="button"
-                      className="text-link"
-                      onClick={() => setExtra(!extra)}
-                    >
-                      {t("compose.ccBcc")}
-                    </Button>
-                  </div>
-                  {fieldErrors.to && (
-                    <FieldError id="compose-to-error" className="px-6 text-xs">
-                      {fieldErrors.to}
-                    </FieldError>
-                  )}
-                  {extra && (
-                    <>
-                      <div className="compose-row">
-                        <Label htmlFor="cc">{t("mail.field.cc")}</Label>
-                        <RecipientInput
-                          id="cc"
-                          fieldName="cc"
-                          value={value.cc}
-                          ariaInvalid={!!fieldErrors.cc}
-                          ariaDescribedBy={
-                            fieldErrors.cc ? "compose-cc-error" : undefined
-                          }
-                          onChange={(cc) => {
-                            setFieldErrors((prev) => ({
-                              ...prev,
-                              cc: undefined,
-                            }));
-                            update({ cc });
-                          }}
-                          onMoveAddress={moveRecipient}
-                          suggestions={suggestions}
-                        />
-                      </div>
-                      {fieldErrors.cc && (
-                        <FieldError
-                          id="compose-cc-error"
-                          className="px-6 text-xs"
-                        >
-                          {fieldErrors.cc}
-                        </FieldError>
-                      )}
-                      <div className="compose-row">
-                        <Label htmlFor="bcc">{t("compose.bcc")}</Label>
-                        <RecipientInput
-                          id="bcc"
-                          fieldName="bcc"
-                          value={value.bcc}
-                          ariaInvalid={!!fieldErrors.bcc}
-                          ariaDescribedBy={
-                            fieldErrors.bcc ? "compose-bcc-error" : undefined
-                          }
-                          onChange={(bcc) => {
-                            setFieldErrors((prev) => ({
-                              ...prev,
-                              bcc: undefined,
-                            }));
-                            update({ bcc });
-                          }}
-                          onMoveAddress={moveRecipient}
-                          suggestions={suggestions}
-                        />
-                      </div>
-                      {fieldErrors.bcc && (
-                        <FieldError
-                          id="compose-bcc-error"
-                          className="px-6 text-xs"
-                        >
-                          {fieldErrors.bcc}
-                        </FieldError>
-                      )}
-                    </>
-                  )}
-                  <div className="compose-row">
-                    <Label htmlFor="subject">{t("common.subject")}</Label>
-                    <Input
-                      id="subject"
-                      value={value.subject}
-                      onChange={(e) => update({ subject: e.target.value })}
-                      placeholder={t("compose.giveMessageSubject")}
-                    />
-                  </div>
                   <TooltipProvider delayDuration={300}>
                     <Card className="compose-body-card">
                       {!richMode && (
@@ -1660,6 +1741,8 @@ export function ComposeDialog({
                                 ref={richEditor}
                                 dark={dark}
                                 showToolbar={showFormatBar}
+                                defaultToolbarExpanded={false}
+                                persistToolbarExpanded
                                 composeDefaults={composeDefaults}
                                 key={`${value.id}-${format}`}
                                 body={value.body}

@@ -255,7 +255,7 @@ export function RecipientInput({
     <Popover open={open && options.length > 0} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
         <div
-          className={`recipient-input${dragOver ? " is-drag-over" : ""}`}
+          className={`recipient-input${chips.length > 0 ? " has-chips" : ""}${draft.length > 0 ? " has-draft" : ""}${dragOver ? " is-drag-over" : ""}`}
           data-invalid={ariaInvalid ? "true" : undefined}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {

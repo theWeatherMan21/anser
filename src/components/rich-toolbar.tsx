@@ -6,6 +6,7 @@ import { useEditorState } from "@tiptap/react";
 import {
   Check,
   ChevronDown,
+  ChevronUp,
   Heading,
   IndentDecrease,
   IndentIncrease,
@@ -254,6 +255,8 @@ function isLightColor(hex: string) {
   return r * 0.299 + g * 0.587 + b * 0.114 > 170;
 }
 
+const TOOLBAR_EXPANDED_KEY = "anser-compose-toolbar-expanded";
+
 export function RichToolbar({
   editor,
   disabled,
@@ -267,6 +270,8 @@ export function RichToolbar({
   tableAction,
   defaultFontFamily = "",
   defaultFontSize = 14,
+  defaultExpanded = true,
+  persistExpanded = false,
 }: {
   editor: Editor;
   disabled: boolean;
@@ -280,9 +285,39 @@ export function RichToolbar({
   tableAction?: React.ReactNode;
   defaultFontFamily?: string;
   defaultFontSize?: number;
+  defaultExpanded?: boolean;
+  persistExpanded?: boolean;
 }) {
   const [textColorOpen, setTextColorOpen] = useState(false);
   const [highlightOpen, setHighlightOpen] = useState(false);
+  const [toolsExpanded, setToolsExpanded] = useState(() => {
+    if (persistExpanded) {
+      try {
+        const stored =
+          typeof localStorage !== "undefined"
+            ? localStorage.getItem(TOOLBAR_EXPANDED_KEY)
+            : null;
+        if (stored === "1") return true;
+        if (stored === "0") return false;
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return defaultExpanded;
+  });
+  function toggleToolsExpanded() {
+    setToolsExpanded((prev) => {
+      const next = !prev;
+      if (persistExpanded) {
+        try {
+          localStorage.setItem(TOOLBAR_EXPANDED_KEY, next ? "1" : "0");
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return next;
+    });
+  }
   const state = useEditorState({
     editor,
     selector: ({ editor }) => ({
@@ -482,8 +517,9 @@ export function RichToolbar({
       role="toolbar"
       aria-label={t("compose.toolbar.bodyFormattingToolbar")}
     >
-      <div className="format-toolbar-controls">
-        {/* Font family selector with live typeface preview */}
+      <div className="format-toolbar-primary">
+        <div className="format-toolbar-controls">
+          {/* Font family selector with live typeface preview */}
         <DropdownMenu modal={false}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -664,65 +700,11 @@ export function RichToolbar({
           </Tooltip>
         </div>
 
-        {/* Paragraph / Heading style dropdown */}
-        <DropdownMenu modal={false}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="format-select-trigger format-heading-trigger"
-                  aria-label={t("compose.toolbar.paragraphType")}
-                  disabled={disabled}
-                >
-                  <span className="truncate">{currentHeadingLabel}</span>
-                  <ChevronDown className="size-3 opacity-60" />
-                </Button>
-              </DropdownMenuTrigger>
-            </TooltipTrigger>
-            <TooltipContent>
-              {t("common.value", {
-                value0: t("compose.toolbar.paragraphType"),
-                value1: currentHeadingLabel,
-              })}
-            </TooltipContent>
-          </Tooltip>
-          <DropdownMenuContent
-            className="rich-format-menu"
-            data-format-menu="paragraph-type"
-            align="start"
-            onCloseAutoFocus={focus}
-          >
-            <DropdownMenuRadioGroup
-              value={String(state.heading)}
-              onValueChange={(value) =>
-                value === "paragraph"
-                  ? editor.chain().focus().setParagraph().run()
-                  : editor
-                      .chain()
-                      .focus()
-                      .setHeading({ level: Number(value) as 1 | 2 | 3 | 4 })
-                      .run()
-              }
-            >
-              {headingOptions.map((option) => (
-                <DropdownMenuRadioItem key={option.value} value={option.value}>
-                  <Heading className="size-3.5" />
-                  {option.label}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
-
+        {/* B / I / U / S */}
         <Separator
           orientation="vertical"
           className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
         />
-
-        {/* B / I / U / S */}
         <div
           className="format-segmented-group"
           role="group"
@@ -749,7 +731,6 @@ export function RichToolbar({
             </Tooltip>
           ))}
         </div>
-
         <Separator
           orientation="vertical"
           className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
@@ -838,7 +819,103 @@ export function RichToolbar({
           </PopoverContent>
         </Popover>
 
-        {/* Highlight 12-swatch pastel grid */}
+        </div>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={toolsExpanded ? "secondary" : "ghost"}
+              size="icon-sm"
+              className="format-toggle-btn format-expand-btn"
+              data-toolbar-toggle="more"
+              aria-expanded={toolsExpanded}
+              aria-label={
+                toolsExpanded
+                  ? t("compose.toolbar.collapseTools")
+                  : t("compose.toolbar.expandTools")
+              }
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleToolsExpanded}
+            >
+              {toolsExpanded ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {toolsExpanded
+              ? t("compose.toolbar.collapseTools")
+              : t("compose.toolbar.expandTools")}
+          </TooltipContent>
+        </Tooltip>
+
+        {bodyActions}
+      </div>
+
+      {toolsExpanded && (
+        <div className="format-toolbar-secondary">
+          {/* Paragraph / Heading style dropdown */}
+          <DropdownMenu modal={false}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="format-select-trigger format-heading-trigger"
+                    aria-label={t("compose.toolbar.paragraphType")}
+                    disabled={disabled}
+                  >
+                    <span className="truncate">{currentHeadingLabel}</span>
+                    <ChevronDown className="size-3 opacity-60" />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>
+                {t("common.value", {
+                  value0: t("compose.toolbar.paragraphType"),
+                  value1: currentHeadingLabel,
+                })}
+              </TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent
+              className="rich-format-menu"
+              data-format-menu="paragraph-type"
+              align="start"
+              onCloseAutoFocus={focus}
+            >
+              <DropdownMenuRadioGroup
+                value={String(state.heading)}
+                onValueChange={(value) =>
+                  value === "paragraph"
+                    ? editor.chain().focus().setParagraph().run()
+                    : editor
+                        .chain()
+                        .focus()
+                        .setHeading({ level: Number(value) as 1 | 2 | 3 | 4 })
+                        .run()
+                }
+              >
+                {headingOptions.map((option) => (
+                  <DropdownMenuRadioItem key={option.value} value={option.value}>
+                    <Heading className="size-3.5" />
+                    {option.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <Separator
+            orientation="vertical"
+            className="mx-0.5 shrink-0 self-center data-[orientation=vertical]:h-4"
+          />
+
+          {/* Highlight 12-swatch pastel grid */}
         <Popover open={highlightOpen} onOpenChange={setHighlightOpen}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1292,8 +1369,8 @@ export function RichToolbar({
           onOpenChange={onSearchOpen}
         />
         {assistantAction}
-      </div>
-      {bodyActions}
+        </div>
+      )}
     </div>
   );
 }

@@ -85,6 +85,8 @@ export function RichEditor({
   ref,
   dark = false,
   showToolbar = true,
+  defaultToolbarExpanded = true,
+  persistToolbarExpanded = false,
   composeDefaults,
 }: {
   body: string;
@@ -100,6 +102,8 @@ export function RichEditor({
   ref?: Ref<RichEditorHandle>;
   dark?: boolean;
   showToolbar?: boolean;
+  defaultToolbarExpanded?: boolean;
+  persistToolbarExpanded?: boolean;
   composeDefaults?: ComposeStyleDefaults;
 }) {
   const aiEnabled = useAiEnabled();
@@ -445,6 +449,8 @@ export function RichEditor({
         {showToolbar ? (
           <RichToolbar
             bodyActions={bodyActions}
+            defaultExpanded={defaultToolbarExpanded}
+            persistExpanded={persistToolbarExpanded}
             tableAction={
               <RichTableMenu
                 editor={editor}
