@@ -47,6 +47,19 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveJob> {
 }
 const COLUMNS: &str = "data,status,revision,error,updated_at";
 pub(crate) fn proof(db: &rusqlite::Connection, job: &ArchiveJob) -> Result<(Account, Mail)> {
+    proof_inner(db, job, true)
+}
+/// Same verification as `proof`, except allows multiple active UIDs in the same
+/// folder so read-only rule body evaluation (`BODY.PEEK[]`) does not block on
+/// IMAP duplicate-UID folders.
+pub(crate) fn proof_for_read(db: &rusqlite::Connection, job: &ArchiveJob) -> Result<(Account, Mail)> {
+    proof_inner(db, job, false)
+}
+fn proof_inner(
+    db: &rusqlite::Connection,
+    job: &ArchiveJob,
+    require_unique_in_folder: bool,
+) -> Result<(Account, Mail)> {
     let data: String = db
         .query_row(
             "SELECT data FROM accounts WHERE id=?1",
@@ -73,9 +86,11 @@ pub(crate) fn proof(db: &rusqlite::Connection, job: &ArchiveJob) -> Result<(Acco
     if !valid {
         return Err("服务器来源已失效或被隔离，请收取真实文件夹后重试".into());
     }
-    let count:u32=db.query_row("SELECT COUNT(*) FROM trusted_sources WHERE account_id=?1 AND folder=?2 AND mail_id=?3 AND active=1",params![job.account_id,job.folder,job.mail_id],|r|r.get(0)).map_err(err)?;
-    if count != 1 {
-        return Err("来源文件夹包含多个邮件编号，需核对后再保存，不会猜测原件".into());
+    if require_unique_in_folder {
+        let count:u32=db.query_row("SELECT COUNT(*) FROM trusted_sources WHERE account_id=?1 AND folder=?2 AND mail_id=?3 AND active=1",params![job.account_id,job.folder,job.mail_id],|r|r.get(0)).map_err(err)?;
+        if count != 1 {
+            return Err("来源文件夹包含多个邮件编号，需核对后再保存，不会猜测原件".into());
+        }
     }
     Ok((a, m))
 }

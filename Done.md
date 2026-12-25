@@ -3,6 +3,15 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.1-fix4（解决同目录重复 UID 误拦规则正文核对、清理陈旧阻塞任务与刷新风暴，并支持执行记录原地重试任务）
+
+- **只读规则正文核对允许同目录多 UID**（`src-tauri/src/archive_jobs.rs`、`src-tauri/src/rule_runs.rs`）：
+  - 根因：实库中存在 917 条因阿里云企业邮同目录重复 UID 导致的 `rule_runs` 阻塞（「来源文件夹包含多个邮件编号，需核对后再保存，不会猜测原件」）。仅读取 `BODY.PEEK[]` 进行规则条件匹配已有原件哈希校验，无需强制单 UID；严格单 UID 仅保留给真实归档与服务器移动。
+  - 修复：拆分 `archive_jobs::proof_for_read` 供规则检查使用，`read_plan` 优先挑选单 UID 目录；同时 `rule_run_bulk_action("retry_blocked")` 自动清理旧配置遗留的阻塞项并唤醒后台 worker；后台 `rule_runs` 仅在确实应用了动作或出错时才发送 `mail-updated`，消除每 2 秒一次的无效列表刷新风暴。
+- **执行记录支持原地「继续重试」阻塞服务器任务**（`src/components/rule-executions.tsx`、`src/components/rules-panel.tsx`、`src/locales/{zh-CN,en}.json`）：
+  - 针对 TLS 瞬断导致的 `cleanup_blocked` / `cleanup_uncertain` / `confirmed` / `blocked` 任务，在规则执行记录行内直接提供 **「继续重试」**（自动调用 `retry` 或 `continue_move` / `verify`）。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.1-fix3 → 0.2.1-fix4`。
+
 ## 2026-12-25 · v0.2.1-fix3（修复会话列表正文预览不随最新一封回复自动刷新的问题）
 
 - **后端会话列表统一取最新非草稿回信的预览**（`src-tauri/src/paging.rs`、`src-tauri/src/store.rs`、`src-tauri/src/lib.rs`）：

@@ -592,6 +592,37 @@ export function RulesPanel({
       toast.error(String(e));
     }
   }
+  async function retryRuleHistoryTask(
+    ruleId: string,
+    operationId: string,
+    status: string,
+  ) {
+    try {
+      if (status === "blocked") {
+        await call("directory_operation_action", {
+          id: operationId,
+          action: "retry",
+        });
+      } else {
+        try {
+          await call("directory_operation_action", {
+            id: operationId,
+            action: "continue_move",
+          });
+        } catch {
+          await call("directory_operation_action", {
+            id: operationId,
+            action: "verify",
+          });
+        }
+      }
+      toast.success(t("rules.execution.taskRetriedToast"));
+      await loadRuleHistory(ruleId);
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }
   const folderLabel = (r: Rule, path: string, fallback: string) =>
     path === ALL_SOURCE_FOLDERS
       ? t("rules.folder.allFolders")
@@ -1115,6 +1146,9 @@ export function RulesPanel({
                     }
                     onCancelTask={(opId) =>
                       void cancelRuleHistoryTask(r.id, opId)
+                    }
+                    onRetryTask={(opId, st) =>
+                      void retryRuleHistoryTask(r.id, opId, st)
                     }
                     onShowTasks={onShowTasks}
                     onOpenMail={onOpenMail}

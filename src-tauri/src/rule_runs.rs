@@ -150,7 +150,24 @@ fn read_plan(db: &rusqlite::Connection, m: &Mail) -> Result<ArchiveJob> {
     let account = account
         .map(|a| serde_json::from_str::<Account>(&a).map_err(err))
         .transpose()?;
-    let source: Option<(String,String)> = db.query_row("SELECT folder,remote_id FROM trusted_sources WHERE account_id=?1 AND mail_id=?2 AND active=1 ORDER BY folder='INBOX' COLLATE NOCASE DESC,folder,remote_id LIMIT 1",params![m.account_id,m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+    let source: Option<(String, String)> = db
+        .query_row(
+            "SELECT folder,remote_id FROM trusted_sources
+             WHERE account_id=?1 AND mail_id=?2 AND active=1
+             ORDER BY (SELECT COUNT(*) FROM trusted_sources t2
+                       WHERE t2.account_id=trusted_sources.account_id
+                         AND t2.folder=trusted_sources.folder
+                         AND t2.mail_id=trusted_sources.mail_id
+                         AND t2.active=1)=1 DESC,
+                      folder='INBOX' COLLATE NOCASE DESC,
+                      folder,
+                      remote_id
+             LIMIT 1",
+            params![m.account_id, m.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
     let (folder, remote_id) = source.unwrap_or_default();
     Ok(ArchiveJob {
         id: String::new(),
@@ -208,7 +225,7 @@ fn guard(
     if current_configuration(db)? != job.configuration {
         return Err("规则配置已变化，旧任务不再执行".into());
     }
-    let (a, m) = archive_jobs::proof(db, &job.source)?;
+    let (a, m) = archive_jobs::proof_for_read(db, &job.source)?;
     content_matches(&job.source, &m, raw, parsed, hash)?;
     Ok((job, a, m))
 }
@@ -293,7 +310,7 @@ impl Store {
             return Err("邮件原件已变化，请重新执行规则".into());
         }
         let source = read_plan(&tx, &m)?;
-        let failure = archive_jobs::proof(&tx, &source).err();
+        let failure = archive_jobs::proof_for_read(&tx, &source).err();
         let job = RuleRun {
             id: old
                 .as_ref()
@@ -423,7 +440,7 @@ impl Store {
                     .map_err(err)?;
                 let m: Mail = serde_json::from_str(&data).map_err(err)?;
                 job.source = read_plan(&tx, &m)?;
-                archive_jobs::proof(&tx, &job.source)?;
+                archive_jobs::proof_for_read(&tx, &job.source)?;
                 job.local_state = local_state(&m)?;
                 job.local_memberships = crate::local_folders::memberships(&tx, &m.id)?;
                 job.retry_queues = true;
@@ -456,6 +473,18 @@ impl Store {
         let updated = match action {
             "retry_blocked" => {
                 let cfg = current_configuration(&tx)?;
+                // Clear stale blocked runs from earlier rule configurations so they don't stay stuck forever.
+                tx.execute(
+                    "UPDATE rule_runs
+                     SET status='cancelled',
+                         error='规则配置已变化，旧任务已清理',
+                         revision=revision+1,
+                         updated_at=?2
+                     WHERE status='blocked'
+                       AND json_extract(data,'$.configuration')!=?1",
+                    params![cfg, now],
+                )
+                .map_err(err)?;
                 tx.execute(
                     "UPDATE rule_runs
                      SET status='queued',
@@ -505,10 +534,13 @@ impl Store {
             _ => return Err("不支持的批量操作".into()),
         };
         tx.commit().map_err(err)?;
+        if action == "retry_blocked" && updated > 0 {
+            self.wake.rule_runs.notify();
+        }
         Ok(updated as u64)
     }
     pub(crate) fn process_rule_run(&self, expected: &RuleRun, raw: &[u8]) -> Result<()> {
-        let (a, _) = archive_jobs::proof(&*self.db()?, &expected.source)?;
+        let (a, _) = archive_jobs::proof_for_read(&*self.db()?, &expected.source)?;
         let parsed = archive::parse(raw, &a, &expected.source.folder)?.0;
         let hash = archive::digest(raw);
         loop {
@@ -768,7 +800,7 @@ pub fn start(store: Store, app: tauri::AppHandle) {
         })();
         match next {
             Ok(Some(job)) => {
-                let result = (|| -> Result<()> {
+                let result = (|| -> Result<bool> {
                     let gate = crate::sync_control::folder_gate(
                         &store.root,
                         &job.source.account_id,
@@ -776,9 +808,9 @@ pub fn start(store: Store, app: tauri::AppHandle) {
                     )?;
                     let _folder = gate.lock().map_err(err)?;
                     if !store.claim_rule_run(&job)? {
-                        return Ok(());
+                        return Ok(false);
                     }
-                    let (a, m) = archive_jobs::proof(&*store.db()?, &job.source)?;
+                    let (a, m) = archive_jobs::proof_for_read(&*store.db()?, &job.source)?;
                     let raw = if m.saved_locally {
                         archive::read_raw(&store.root, &m.hash)?
                     } else {
@@ -790,12 +822,31 @@ pub fn start(store: Store, app: tauri::AppHandle) {
                             &job.source.remote_id,
                         )?
                     };
-                    store.process_rule_run(&job, &raw)
+                    store.process_rule_run(&job, &raw)?;
+                    let applied: u32 = store
+                        .db()
+                        .ok()
+                        .and_then(|db| {
+                            db.query_row(
+                                "SELECT COALESCE(json_extract(data,'$.applied'),0) FROM rule_runs WHERE id=?1",
+                                [&job.id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(0);
+                    Ok(applied > 0)
                 })();
-                if let Err(error) = result {
-                    let _ = store.fail_rule_run(&job, &error);
+                match result {
+                    Ok(true) => {
+                        let _ = app.emit("mail-updated", ());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = store.fail_rule_run(&job, &error);
+                        let _ = app.emit("mail-updated", ());
+                    }
                 }
-                let _ = app.emit("mail-updated", ());
                 continue;
             }
             Ok(None) => store
@@ -1579,6 +1630,53 @@ mod tests {
         assert_eq!(store.rule_run(&job.id).unwrap().status, "queued");
         // Cancels both `job` and the other queued run created by `fixture()`.
         assert_eq!(store.rule_run_bulk_action("cancel_all").unwrap(), 2);
+        assert_eq!(store.rule_run(&job.id).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn duplicate_uid_in_same_folder_allows_read_only_body_evaluation_and_retry_cleans_stale() {
+        let (_dir, store, account, _, _) = fixture();
+        let full_raw = b"From: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: Dup UID\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <dup-uid-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDear Russo, duplicate UID test.\r\n";
+        store
+            .ingest(&account, "INBOX", "55:1", full_raw, false)
+            .unwrap();
+        store
+            .ingest(&account, "INBOX", "55:2", full_raw, false)
+            .unwrap();
+        let id: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND remote_id='55:1'",
+                [&account.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut r = rule(&account, "read");
+        r.conditions = vec![Condition {
+            field: "body".into(),
+            operator: "contains".into(),
+            value: "duplicate UID test".into(),
+        }];
+        store.save_rules(&[r]).unwrap();
+        store.run_rules().unwrap();
+
+        let job = pending(&store);
+        assert_eq!(job.status, "queued");
+        store.claim_rule_run(&job).unwrap();
+        store.process_rule_run(&job, full_raw).unwrap();
+        assert!(store.mail(&id).unwrap().is_read);
+
+        // Stale blocked run from an older configuration gets cancelled by retry_blocked
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_runs SET status='blocked', error='old err', data=json_set(data,'$.configuration','stale-cfg') WHERE id=?1",
+                [&job.id],
+            )
+            .unwrap();
+        assert_eq!(store.rule_run_bulk_action("retry_blocked").unwrap(), 0);
         assert_eq!(store.rule_run(&job.id).unwrap().status, "cancelled");
     }
 }

@@ -164,6 +164,7 @@ export function RuleExecutionList({
   onDismiss,
   onDismissAllBlocked,
   onCancelTask,
+  onRetryTask,
   onShowTasks,
   onOpenMail,
 }: {
@@ -175,6 +176,7 @@ export function RuleExecutionList({
   onDismiss?: (id: string) => void;
   onDismissAllBlocked?: () => void;
   onCancelTask?: (operationId: string) => void;
+  onRetryTask?: (operationId: string, status: string) => void;
   onShowTasks: () => void;
   onOpenMail?: (mailId: string) => void;
 }) {
@@ -283,6 +285,15 @@ export function RuleExecutionList({
               !item.operationId && item.status === "blocked";
             const retryable = isUnqueuedBlocked && !!onRetry;
             const dismissible = isUnqueuedBlocked && !!onDismiss;
+            const retryableTask =
+              !!item.operationId &&
+              [
+                "blocked",
+                "cleanup_blocked",
+                "cleanup_uncertain",
+                "confirmed",
+              ].includes(item.status) &&
+              !!onRetryTask;
             const cancellableTask =
               !!item.operationId &&
               ["queued", "blocked"].includes(item.status) &&
@@ -414,10 +425,30 @@ export function RuleExecutionList({
                   </div>
                   {(retryable ||
                     dismissible ||
+                    retryableTask ||
                     cancellableTask ||
                     viewTasks ||
                     canOpenMail) && (
                     <div className="flex shrink-0 flex-wrap items-center gap-1">
+                      {retryableTask && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() =>
+                                onRetryTask?.(item.operationId!, item.status)
+                              }
+                            >
+                              {t("rules.execution.retryTask")}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {t("rules.execution.retryTaskTooltip")}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
                       {retryable && (
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -653,6 +684,37 @@ export function RuleExecutions({
       setBusy(false);
     }
   }
+  async function retryTask(operationId: string, status: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (status === "blocked") {
+        await call("directory_operation_action", {
+          id: operationId,
+          action: "retry",
+        });
+      } else {
+        try {
+          await call("directory_operation_action", {
+            id: operationId,
+            action: "continue_move",
+          });
+        } catch {
+          await call("directory_operation_action", {
+            id: operationId,
+            action: "verify",
+          });
+        }
+      }
+      toast.success(t("rules.execution.taskRetriedToast"));
+      await reload();
+      onMutated?.();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const attentionCount =
     items?.filter(
@@ -727,6 +789,7 @@ export function RuleExecutions({
                   onDismiss={(id) => void dismiss(id)}
                   onDismissAllBlocked={() => void dismissAllBlocked()}
                   onCancelTask={(opId) => void cancelTask(opId)}
+                  onRetryTask={(opId, st) => void retryTask(opId, st)}
                   onShowTasks={onShowTasks}
                   onOpenMail={onOpenMail}
                 />

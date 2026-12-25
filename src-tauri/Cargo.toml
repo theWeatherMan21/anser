@@ -1,6 +1,6 @@
 [package]
 name = "anser"
-version = "0.2.1-fix3"
+version = "0.2.1-fix4"
 edition = "2021"
 license-file = "../LICENSE"
 [lib]
