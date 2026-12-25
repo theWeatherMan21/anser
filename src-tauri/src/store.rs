@@ -2397,9 +2397,19 @@ impl Store {
     }
     fn apply_configured_rules(
         &self,
+        m: Mail,
+        configured: &[Rule],
+        remote_only: bool,
+    ) -> Result<u32> {
+        self.apply_configured_rules_with_groups(m, configured, remote_only, None, None)
+    }
+    fn apply_configured_rules_with_groups(
+        &self,
         mut m: Mail,
         configured: &[Rule],
         remote_only: bool,
+        preloaded_groups: Option<&rules::ContactGroupMap>,
+        precomputed_needs_body: Option<bool>,
     ) -> Result<u32> {
         let expanded = rules::expand(configured);
         let configured = expanded.as_slice();
@@ -2410,11 +2420,19 @@ impl Store {
         if Self::rule_blocks_move(&*self.db()?, &m.id)? {
             return Ok(0);
         }
-        if m.saved_locally && !remote_only {
+        let needs_body = precomputed_needs_body.unwrap_or_else(|| rules::uses_body(configured));
+        if m.saved_locally && !remote_only && needs_body {
             archive::read_raw(&self.root, &m.hash)?;
         }
         let non_unread = crate::search::is_non_unread_mail(&*self.db()?, &m.id)?;
-        let groups = self.contact_group_map_for_rules(configured)?;
+        let owned_groups;
+        let groups = match preloaded_groups {
+            Some(g) => g,
+            None => {
+                owned_groups = self.contact_group_map_for_rules(configured)?;
+                &owned_groups
+            }
+        };
         // Determine all required reads/saves before scheduling any earlier MOVE.
         // The continuation owns the full chain and keeps directory tasks held
         // until every ordered step has finished successfully.
@@ -2840,7 +2858,11 @@ impl Store {
         }
         let groups = self.contact_group_map_for_rules(&configured)?;
         let expanded = rules::expand(&configured);
-        let candidates = Self::scoped_rule_candidates(&*self.db()?, &configured)?;
+        let needs_body = rules::uses_body(&expanded);
+        let candidates = {
+            let db = self.db()?;
+            Self::scoped_rule_candidates(&db, &configured)?
+        };
         let mut n = 0;
         for mail in candidates {
             let candidate = {
@@ -2863,7 +2885,13 @@ impl Store {
             if candidate {
                 // Load the current full record only for candidates. Conditions
                 // and stop ordering are evaluated again before any mutation.
-                n += self.apply_configured_rules(self.mail(&mail.id)?, &configured, false)?;
+                n += self.apply_configured_rules_with_groups(
+                    self.mail(&mail.id)?,
+                    &configured,
+                    false,
+                    Some(&groups),
+                    Some(needs_body),
+                )?;
             }
         }
         Ok(n)
@@ -2878,7 +2906,11 @@ impl Store {
         let single = vec![target];
         let groups = self.contact_group_map_for_rules(&single)?;
         let expanded = rules::expand(&single);
-        let candidates = Self::scoped_rule_candidates(&*self.db()?, &single)?;
+        let needs_body = rules::uses_body(&expanded);
+        let candidates = {
+            let db = self.db()?;
+            Self::scoped_rule_candidates(&db, &single)?
+        };
         let mut n = 0;
         for mail in candidates {
             let candidate = {
@@ -2899,7 +2931,13 @@ impl Store {
                 matched
             };
             if candidate {
-                n += self.apply_configured_rules(self.mail(&mail.id)?, &single, false)?;
+                n += self.apply_configured_rules_with_groups(
+                    self.mail(&mail.id)?,
+                    &single,
+                    false,
+                    Some(&groups),
+                    Some(needs_body),
+                )?;
             }
         }
         Ok(n)

@@ -18,6 +18,16 @@ pub fn uses_contact_groups(rules: &[Rule]) -> bool {
     })
 }
 
+pub fn uses_body(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.enabled
+            && rule
+                .conditions
+                .iter()
+                .any(|c| c.field == "body")
+    })
+}
+
 fn extract_header_emails_lower(header: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     if header.trim().is_empty() {

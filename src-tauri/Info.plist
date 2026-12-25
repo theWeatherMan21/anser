@@ -23,6 +23,14 @@
         <string>mailto</string>
       </array>
     </dict>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>dev.maildesk.desktop.anser</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>anser</string>
+      </array>
+    </dict>
   </array>
   <key>UTImportedTypeDeclarations</key>
   <array><dict>

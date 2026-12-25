@@ -3,6 +3,18 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · v0.2.2-fix1（全面优化邮件移动与规则执行性能：复用 IMAP 会话、批量入队与本地事务合并）
+
+- **服务器文件夹移动/复制复用 IMAP 会话与批量执行**（`src-tauri/src/directory_operations.rs`、`src-tauri/src/network.rs`）：
+  - 移除 `directory_operations::start` 每次只执行 1 封邮件即 `break` 并重新握手 TLS/IMAP 登录的限制，改为按账号复用单条持久化 `CopySession`（单次批处理上限由 20 提升至 100 并按 `(folder, target)` 排序）。
+  - 会话内缓存 `CAPABILITY` 与目标目录 `UIDVALIDITY`；对已本地完整保存的邮件，移动前改用 `BODY.PEEK[HEADER.FIELDS (...)]`（约 400 字节）校验来源邮件，避免重复整封下载。
+  - 将逐封触发的 `directory-operations-updated` / `mail-updated` 节流为每 1.5 秒及批末刷新一次，消除大量 UI 列表重查风暴。
+- **手动拖动与批量操作单事务合并**（`src-tauri/src/directory_operations.rs`、`src-tauri/src/conversation.rs`、`src-tauri/src/lib.rs`、`src/App.tsx`）：
+  - 新增 `queue_server_transfer_batch` 与 `update_mails_batch` 命令：批量拖动/右键移动到服务器文件夹、本地文件夹、废纸篓、标星或已读时，由原先 `N` 次串行 IPC + SQLite 事务合并为单次事务提交，并并行解析或直接复用当前服务器文件夹来源。
+- **规则引擎热路径优化**（`src-tauri/src/rules.rs`、`src-tauri/src/store.rs`）：
+  - 新增 `rules::uses_body`，仅当启用规则包含正文条件时才从磁盘读取原始邮件正文；`run_rules` / `run_single_rule` 预加载并复用 `ContactGroupMap`，减少重复查询与磁盘 I/O。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.2 → 0.2.2-fix1`。
+
 ## 2026-12-25 · v0.2.2（全面对齐 Apple Mail 交互细节：拖动邮件、直接多选、触控板滑动、右键移动/复制、键盘翻页与分栏复位）
 
 - **邮件拖动到侧边栏（支持单封与多选批量）**（`src/lib/mail-drag.ts`、`src/App.tsx`、`src/components/mail-list-row.tsx`、`src/components/remote-folder-list.tsx`、`src/index.css`）：

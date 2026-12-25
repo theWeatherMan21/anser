@@ -1670,6 +1670,66 @@ export default function App({
         () => void openPendingMailto(),
       );
       await openPendingMailto();
+      const openPendingExternalMail = async () => {
+        try {
+          const requests = await call<Array<{ mailId: string; query: string }>>(
+            "take_external_mail_links",
+          );
+          if (!active || !requests.length) return;
+          const req = requests[requests.length - 1];
+          const q = (req.query || "").trim();
+          setChecked([]);
+          setPage("mail");
+          setSearch(q);
+          if (req.mailId) {
+            try {
+              const mail = await call<Mail>("mail_metadata", {
+                id: req.mailId,
+              });
+              if (!active) return;
+              setQuery({
+                view: mail.trashed ? "trash" : "all",
+                accountId: mail.accountId,
+                folder: "",
+                remoteFolder: "",
+                search: q,
+                unreadOnly: false,
+                excludeSent: false,
+                limit: 200,
+                listMode: queryRef.current.listMode,
+              });
+              notificationReading.current = mail.id;
+              readingNeighbors.current = null;
+              setHeaderMail(mail);
+              setSelected(mail.id);
+              setDetailRetry((value) => value + 1);
+              return;
+            } catch {
+              // Fall back to search-only if mail metadata lookup fails.
+            }
+          }
+          if (q) {
+            setQuery({
+              view: "all",
+              accountId: "",
+              folder: "",
+              remoteFolder: "",
+              search: q,
+              unreadOnly: false,
+              excludeSent: false,
+              limit: 200,
+              listMode: queryRef.current.listMode,
+            });
+          }
+        } catch {
+          // Ignore transient startup drain errors.
+        }
+      };
+      const externalMailListener = await listen(
+        "external-mail-open",
+        () => void openPendingExternalMail(),
+      );
+      await openPendingExternalMail();
       const removeAiListener = await listen(mailAiSettingsEvent, () =>
         window.dispatchEvent(new Event(mailAiSettingsEvent)),
       );
@@ -1691,6 +1751,7 @@ export default function App({
         c();
         d();
         mailtoListener();
+        externalMailListener();
         removeAiListener();
         removeReminderListener();
       } else
@@ -2277,9 +2338,12 @@ export default function App({
             ...threadIds.flat().filter((m) => m.pinned).map((m) => m.id),
           ]),
         ];
-        for (const id of allIds) await updateMail(id, action, value);
-      } else {
-        for (const id of ids) await updateMail(id, action, value);
+        if (allIds.length > 1) await updateMailsBatch(allIds, action, value);
+        else if (allIds.length === 1) await updateMail(allIds[0], action, value);
+      } else if (ids.length > 1) {
+        await updateMailsBatch(ids, action, value);
+      } else if (ids.length === 1) {
+        await updateMail(ids[0], action, value);
       }
       pageCacheRef.current.clear();
       detailCacheRef.current.clear();
@@ -2309,6 +2373,43 @@ export default function App({
       toast.error(String(e));
       void refresh();
     }
+  }
+  async function updateMailsBatch(
+    ids: string[],
+    action: string,
+    value: string,
+  ) {
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      await updateMail(ids[0], action, value);
+      return;
+    }
+    const pendingChanges = localChanges.current;
+    await call("update_mails_batch", { ids, action, value });
+    if (pendingChanges !== localChanges.current) return;
+    const change: Partial<Mail> =
+      action === "read"
+        ? { isRead: value === "true" }
+        : action === "star"
+          ? { starred: value === "true" }
+          : action === "trash"
+            ? { trashed: value === "true" }
+            : { localFolder: value };
+    const idSet = new Set(ids);
+    for (const id of ids) {
+      localChanges.current.set(id, {
+        ...localChanges.current.get(id),
+        ...change,
+      });
+    }
+    setHeaderMail((current) =>
+      current && idSet.has(current.id) ? { ...current, ...change } : current,
+    );
+    setDetail((current) =>
+      current && idSet.has(current.mail.id)
+        ? { ...current, mail: { ...current.mail, ...change } }
+        : current,
+    );
   }
   async function updateMail(id: string, action: string, value: string) {
     const pendingChanges = localChanges.current;
@@ -3891,40 +3992,86 @@ export default function App({
     let queued = 0;
     let skipped = 0;
     let lastError = "";
-    for (const mail of targets) {
-      try {
-        const sources = await call<string[]>("copy_sources", { id: mail.id });
-        let source: string;
+    const activeRemoteFolder =
+      queryRef.current.view === "remote" &&
+      !queryRef.current.remoteFolderTree &&
+      queryRef.current.remoteFolder
+        ? queryRef.current.remoteFolder
+        : "";
+    const resolvedItems = await Promise.all(
+      targets.map(async (mail) => {
         try {
-          source = directorySource(
-            mail,
-            sources,
-            accountFolders,
-            queryRef.current.view,
-            queryRef.current.remoteFolder,
-          );
-        } catch (err) {
-          if (sources.length === 1) source = sources[0];
-          else if (mail.sourceFolder && sources.includes(mail.sourceFolder))
-            source = mail.sourceFolder;
-          else throw err;
+          let source: string;
+          if (
+            activeRemoteFolder &&
+            (!mail.sourceFolder || mail.sourceFolder === activeRemoteFolder)
+          ) {
+            source = activeRemoteFolder;
+          } else {
+            const sources = await call<string[]>("copy_sources", {
+              id: mail.id,
+            });
+            try {
+              source = directorySource(
+                mail,
+                sources,
+                accountFolders,
+                queryRef.current.view,
+                queryRef.current.remoteFolder,
+              );
+            } catch (err) {
+              if (sources.length === 1) source = sources[0];
+              else if (mail.sourceFolder && sources.includes(mail.sourceFolder))
+                source = mail.sourceFolder;
+              else throw err;
+            }
+          }
+          if (
+            kind === "move" &&
+            source.toLowerCase() === targetFolder.toLowerCase()
+          ) {
+            return { kind: "skip" as const };
+          }
+          return { kind: "item" as const, id: mail.id, source };
+        } catch (e) {
+          return { kind: "error" as const, error: String(e) };
         }
-        if (
-          kind === "move" &&
-          source.toLowerCase() === targetFolder.toLowerCase()
-        ) {
-          skipped++;
-          continue;
-        }
+      }),
+    );
+    const batchItems: { id: string; source: string }[] = [];
+    for (const item of resolvedItems) {
+      if (item.kind === "skip") skipped++;
+      else if (item.kind === "error") lastError = item.error;
+      else batchItems.push({ id: item.id, source: item.source });
+    }
+    if (batchItems.length === 1) {
+      try {
         await call(
           kind === "move" ? "queue_server_move" : "queue_server_copy",
           {
-            id: mail.id,
-            source,
+            id: batchItems[0].id,
+            source: batchItems[0].source,
             target: targetFolder,
           },
         );
         queued++;
+      } catch (e) {
+        lastError = String(e);
+      }
+    } else if (batchItems.length > 1) {
+      try {
+        const res = await call<{
+          queued: number;
+          skipped: number;
+          lastError?: string | null;
+        }>("queue_server_transfer_batch", {
+          items: batchItems,
+          target: targetFolder,
+          kind,
+        });
+        queued += res.queued;
+        skipped += res.skipped;
+        if (res.lastError) lastError = res.lastError;
       } catch (e) {
         lastError = String(e);
       }

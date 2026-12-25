@@ -260,6 +260,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn change_mails_batch(&self, ids: &[String], action: &str, value: &str) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if matches!(action, "read" | "star" | "trash" | "pin") && !matches!(value, "true" | "false")
+        {
+            return Err("无效状态值".into());
+        }
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            for related in Self::related_mail_ids(&tx, id)? {
+                if seen.insert(related.clone()) {
+                    Self::change_mail_in(&tx, &related, action, value)?;
+                }
+            }
+        }
+        tx.commit().map_err(err)?;
+        if matches!(action, "read" | "star") {
+            self.wake.operations.notify();
+        }
+        self.maybe_checkpoint_wal_throttled(32);
+        Ok(())
+    }
+
     pub(crate) fn related_mail_ids(db: &rusqlite::Connection, id: &str) -> Result<Vec<String>> {
         let (account, message_id, server_id): (String, Option<String>, Option<String>) = db
             .prepare_cached(

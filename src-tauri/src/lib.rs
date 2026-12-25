@@ -17,6 +17,7 @@ mod eml_files;
 mod eml_imports;
 mod eml_input;
 mod file_associations;
+mod external_mail_entry;
 mod folder_health;
 mod idle;
 mod imap_trace;
@@ -392,6 +393,18 @@ async fn update_mail(
         .map_err(err)?
 }
 #[tauri::command]
+async fn update_mails_batch(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<String>,
+    action: String,
+    value: String,
+) -> Result<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.change_mails_batch(&ids, &action, &value))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
 async fn rename_local_folder(
     state: tauri::State<'_, AppState>,
     current: String,
@@ -506,6 +519,18 @@ async fn queue_server_move(
 ) -> Result<String> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.queue_move(&id, &source, &target))
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn queue_server_transfer_batch(
+    state: tauri::State<'_, AppState>,
+    items: Vec<directory_operations::DirectoryBatchItem>,
+    target: String,
+    kind: String,
+) -> Result<directory_operations::DirectoryBatchResult> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.queue_directory_batch(&items, &target, &kind))
         .await
         .map_err(err)?
 }
@@ -3044,6 +3069,12 @@ fn take_mailto_links(state: tauri::State<mailto_entry::MailtoLinks>) -> Result<V
     state.take_pending()
 }
 #[tauri::command]
+fn take_external_mail_links(
+    state: tauri::State<external_mail_entry::ExternalMailLinks>,
+) -> Result<Vec<external_mail_entry::ExternalMailRequest>> {
+    state.take_pending()
+}
+#[tauri::command]
 async fn notification_mail(state: tauri::State<'_, AppState>, token: String) -> Result<Mail> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || notification_open::resolve(&store, &token))
@@ -3466,8 +3497,9 @@ pub fn run() {
                 return;
             }
             let opening_link = mailto_entry::queue_arguments(app, &args);
+            let opening_external = external_mail_entry::queue_arguments(app, &args);
             let opening_mail = queue_eml_arguments(app, args, Path::new(&cwd));
-            if opening_link || !opening_mail {
+            if opening_link || opening_external || !opening_mail {
                 show_main_window(app);
             }
         }))
@@ -3499,6 +3531,7 @@ pub fn run() {
         .manage(translation::Service::default())
         .manage(eml_files::EmlFiles::default())
         .manage(mailto_entry::MailtoLinks::default())
+        .manage(external_mail_entry::ExternalMailLinks::default())
         .manage(notification_open::NotificationOpen::default())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("mail-links")
@@ -3535,10 +3568,11 @@ pub fn run() {
                 &std::env::current_dir()?,
             );
             let opening_link = mailto_entry::queue_arguments(app.handle(), &startup_args);
+            let opening_external = external_mail_entry::queue_arguments(app.handle(), &startup_args);
             // 主窗口在 tauri.conf.json 里以 visible:false 创建，是否显示由这里决定：
             // 打开邮件 / 开机自启 / ANSER_HIDDEN_UI 都保持隐藏，其余情况立即显示。
             // 这样无屏取样永远不会有窗口闪到用户桌面上。
-            let keep_hidden = (opening_mail && !opening_link)
+            let keep_hidden = (opening_mail && !opening_link && !opening_external)
                 || std::env::args().any(|arg| arg == "--autostart")
                 || profile_dir::hidden_ui();
             if let Some(window) = app.get_webview_window("main") {
@@ -4019,6 +4053,7 @@ pub fn run() {
             take_eml_paths,
             take_notification_mail,
             take_mailto_links,
+            take_external_mail_links,
             notification_mail,
             prepare_eml_import,
             eml_import_jobs,
@@ -4066,6 +4101,7 @@ pub fn run() {
             mail_metadata,
             mail_conversation,
             update_mail,
+            update_mails_batch,
             rename_local_folder,
             create_local_folder,
             delete_local_folder,
@@ -4081,6 +4117,7 @@ pub fn run() {
             copy_sources,
             queue_server_copy,
             queue_server_move,
+            queue_server_transfer_batch,
             directory_operations,
             directory_operation_action,
             probe_remote_folder,
@@ -4250,6 +4287,11 @@ pub fn run() {
                 let mut accepted_link = false;
                 for url in urls {
                     if url.scheme() == "mailto" && mailto_entry::queue_value(app, url.as_str()) {
+                        accepted_link = true;
+                    }
+                    if url.scheme() == "anser"
+                        && external_mail_entry::queue_value(app, url.as_str())
+                    {
                         accepted_link = true;
                     }
                     if let (Some(docs), Ok(path)) = (docs.as_ref(), url.to_file_path()) {

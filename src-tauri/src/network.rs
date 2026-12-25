@@ -10804,21 +10804,55 @@ fn move_receipt(
     }
     receipt.ok_or("移动未返回可靠的 COPYUID，请核对两个目录，不会自动重发".into())
 }
-pub(crate) fn apply_copy(
-    store: &Store,
-    op: &crate::directory_operations::DirectoryOperation,
-) -> Result<()> {
-    let account = store.validate_copy(op)?;
-    let secret = auth::credentials(&account)?;
-    let capture = Arc::new(Mutex::new(CopyCapture::default()));
-    let mut session = imap_session_using(&account, &secret, None, |inner| CopyStream {
-        inner,
-        capture: capture.clone(),
-    })?;
-    // Native MOVE is preferred; compatibility uses journaled COPY then UID-only cleanup.
-    // Neither path ever issues plain EXPUNGE or CLOSE.
-    apply_copy_session(store, op, &mut session, &capture)
+pub(crate) struct CopySession {
+    session: imap::Session<CopyStream<TlsStream<TcpStream>>>,
+    capture: Arc<Mutex<CopyCapture>>,
+    identity: String,
+    uidplus: Option<bool>,
+    native_move: Option<bool>,
+    target_validities: std::collections::HashMap<String, u32>,
 }
+
+impl CopySession {
+    pub(crate) fn connect(account: &Account) -> Result<Self> {
+        let secret = auth::credentials(account)?;
+        let capture = Arc::new(Mutex::new(CopyCapture::default()));
+        let session = imap_session_using(account, &secret, None, |inner| CopyStream {
+            inner,
+            capture: capture.clone(),
+        })?;
+        Ok(Self {
+            session,
+            capture,
+            identity: crate::operations::identity(account),
+            uidplus: None,
+            native_move: None,
+            target_validities: std::collections::HashMap::new(),
+        })
+    }
+
+    pub(crate) fn matches_account(&self, account: &Account) -> bool {
+        self.identity == crate::operations::identity(account)
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        store: &Store,
+        op: &crate::directory_operations::DirectoryOperation,
+    ) -> Result<()> {
+        apply_copy_session_inner(
+            store,
+            op,
+            &mut self.session,
+            &self.capture,
+            Some(&mut self.uidplus),
+            Some(&mut self.native_move),
+            Some(&mut self.target_validities),
+        )
+    }
+}
+
+
 fn verify_directory_target<T: std::io::Read + Write>(
     op: &crate::directory_operations::DirectoryOperation,
     session: &mut imap::Session<T>,
@@ -10932,11 +10966,23 @@ fn cleanup_move_session<T: std::io::Read + Write>(
     // Re-read the target as well: do not retire the local source solely on an OK.
     verify_copy_session(store, op, session)
 }
+#[cfg(test)]
 fn apply_copy_session<T: std::io::Read + Write>(
     store: &Store,
     op: &crate::directory_operations::DirectoryOperation,
     session: &mut imap::Session<T>,
     capture: &Arc<Mutex<CopyCapture>>,
+) -> Result<()> {
+    apply_copy_session_inner(store, op, session, capture, None, None, None)
+}
+fn apply_copy_session_inner<T: std::io::Read + Write>(
+    store: &Store,
+    op: &crate::directory_operations::DirectoryOperation,
+    session: &mut imap::Session<T>,
+    capture: &Arc<Mutex<CopyCapture>>,
+    cached_uidplus: Option<&mut Option<bool>>,
+    cached_native_move: Option<&mut Option<bool>>,
+    cached_validities: Option<&mut std::collections::HashMap<String, u32>>,
 ) -> Result<()> {
     if op.receipt.is_some() {
         if op.status == "cleanup_pending" {
@@ -10944,16 +10990,42 @@ fn apply_copy_session<T: std::io::Read + Write>(
         }
         return verify_copy_session(store, op, session);
     }
-    let caps = session.capabilities().map_err(err)?;
-    if !caps.has_str("UIDPLUS") && !caps.has_str("IMAP4rev2") {
+    let (has_uidplus, has_move) = match (cached_uidplus, cached_native_move) {
+        (Some(u @ Some(_)), Some(m @ Some(_))) => (u.unwrap(), m.unwrap()),
+        (u_slot, m_slot) => {
+            let caps = session.capabilities().map_err(err)?;
+            let uidplus = caps.has_str("UIDPLUS") || caps.has_str("IMAP4rev2");
+            let native_move = caps.has_str("MOVE") || caps.has_str("IMAP4rev2");
+            drop(caps);
+            if let Some(slot) = u_slot {
+                *slot = Some(uidplus);
+            }
+            if let Some(slot) = m_slot {
+                *slot = Some(native_move);
+            }
+            (uidplus, native_move)
+        }
+    };
+    if !has_uidplus {
         return Err("服务器未提供 UIDPLUS，无法可靠确认文件夹操作；尚未提交".into());
     }
-    let compatibility = op.kind == "move" && !caps.has_str("MOVE") && !caps.has_str("IMAP4rev2");
-    drop(caps);
-    let target = examine_verified(session, &op.target)?;
-    let target_validity = mailbox_uid_validity(session, &op.target, &target)?
-        .filter(|n| *n > 0)
-        .ok_or("目标目录没有可靠的 UIDVALIDITY；尚未提交")?;
+    let compatibility = op.kind == "move" && !has_move;
+    let batch_mode = cached_validities.is_some();
+    let target_validity = if let Some(cached) = cached_validities
+        .as_ref()
+        .and_then(|map| map.get(&op.target).copied())
+    {
+        cached
+    } else {
+        let target = examine_verified(session, &op.target)?;
+        let validity = mailbox_uid_validity(session, &op.target, &target)?
+            .filter(|n| *n > 0)
+            .ok_or("目标目录没有可靠的 UIDVALIDITY；尚未提交")?;
+        if let Some(map) = cached_validities {
+            map.insert(op.target.clone(), validity);
+        }
+        validity
+    };
     let (validity, uid, hash) =
         crate::operations::remote_identity(&op.remote_id).ok_or("来源邮件编号无效")?;
     // This is the last selection before COPY; no STATUS command intervenes.
@@ -10961,32 +11033,81 @@ fn apply_copy_session<T: std::io::Read + Write>(
     if validity.is_some_and(|v| source.uid_validity != Some(v)) {
         return Err("来源目录的邮件标识已变化；尚未提交".into());
     }
-    let messages = session
-        .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
-        .map_err(err)?;
-    let raw = messages
-        .iter()
-        .find(|m| m.uid == Some(uid))
-        .and_then(|m| m.body())
-        .ok_or("原服务器邮件已不存在；尚未提交")?;
-    let content_hash = archive::digest(raw);
-    let header_ok = hash.is_none_or(|expected| archive::header_fields_matches(raw, expected));
-    drop(messages);
-    if let Some(expected) = hash {
-        if !header_ok {
-            let headers = session
-                .uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])")
-                .map_err(err)?;
-            if headers
-                .iter()
-                .find(|m| m.uid == Some(uid))
-                .and_then(|m| m.header())
-                .is_none_or(|h| archive::digest(h) != expected)
+    // Fast-path when batching: if the full raw RFC822 message is already archived
+    // locally, verify the server UID via HEADER.FIELDS (~400 bytes) instead of
+    // downloading the full body + attachments twice.
+    let local_hash = if batch_mode {
+        store
+            .mail(&op.mail_id)
+            .ok()
+            .filter(|m| m.saved_locally && !m.hash.is_empty())
+            .filter(|m| crate::archive::read_raw(&store.root, &m.hash).is_ok())
+            .map(|m| m.hash)
+    } else {
+        None
+    };
+    let content_hash = if let Some(saved_hash) = local_hash {
+        let headers = session
+            .uid_fetch(
+                uid.to_string(),
+                "(UID BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)])",
+            )
+            .map_err(err)?;
+        let hdr_bytes = headers
+            .iter()
+            .find(|m| m.uid == Some(uid))
+            .and_then(|m| m.header().or_else(|| m.body()))
+            .ok_or("原服务器邮件已不存在；尚未提交")?;
+        if let Some(expected) = hash {
+            if !archive::header_fields_matches(hdr_bytes, expected)
+                && archive::digest(hdr_bytes) != expected
             {
-                return Err("来源邮件内容不一致；尚未提交".into());
+                // Fallback to full BODY.PEEK[] if header-fields format differs
+                drop(headers);
+                let messages = session
+                    .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
+                    .map_err(err)?;
+                let raw = messages
+                    .iter()
+                    .find(|m| m.uid == Some(uid))
+                    .and_then(|m| m.body())
+                    .ok_or("原服务器邮件已不存在；尚未提交")?;
+                archive::digest(raw)
+            } else {
+                saved_hash
+            }
+        } else {
+            saved_hash
+        }
+    } else {
+        let messages = session
+            .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
+            .map_err(err)?;
+        let raw = messages
+            .iter()
+            .find(|m| m.uid == Some(uid))
+            .and_then(|m| m.body())
+            .ok_or("原服务器邮件已不存在；尚未提交")?;
+        let content_hash = archive::digest(raw);
+        let header_ok = hash.is_none_or(|expected| archive::header_fields_matches(raw, expected));
+        drop(messages);
+        if let Some(expected) = hash {
+            if !header_ok {
+                let headers = session
+                    .uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])")
+                    .map_err(err)?;
+                if headers
+                    .iter()
+                    .find(|m| m.uid == Some(uid))
+                    .and_then(|m| m.header())
+                    .is_none_or(|h| archive::digest(h) != expected)
+                {
+                    return Err("来源邮件内容不一致；尚未提交".into());
+                }
             }
         }
-    }
+        content_hash
+    };
     store.submit_directory(op, &content_hash, compatibility)?;
     *capture.lock().map_err(err)? = CopyCapture {
         enabled: true,

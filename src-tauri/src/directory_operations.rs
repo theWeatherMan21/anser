@@ -178,12 +178,76 @@ fn check(db: &rusqlite::Connection, op: &DirectoryOperation) -> Result<Account> 
     }
     Ok(a)
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryBatchItem {
+    pub id: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryBatchResult {
+    pub queued: usize,
+    pub skipped: usize,
+    pub last_error: Option<String>,
+}
+
 impl Store {
     pub fn queue_copy(&self, mail_id: &str, source: &str, target: &str) -> Result<String> {
         self.queue_directory(mail_id, source, target, "copy")
     }
     pub fn queue_move(&self, mail_id: &str, source: &str, target: &str) -> Result<String> {
         self.queue_directory(mail_id, source, target, "move")
+    }
+    pub fn queue_directory_batch(
+        &self,
+        items: &[DirectoryBatchItem],
+        target: &str,
+        kind: &str,
+    ) -> Result<DirectoryBatchResult> {
+        if !matches!(kind, "copy" | "move") {
+            return Err("文件夹操作类型无效".into());
+        }
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut queued = 0usize;
+        let mut skipped = 0usize;
+        let mut last_error: Option<String> = None;
+        for item in items {
+            if kind == "move" && item.source.eq_ignore_ascii_case(target) {
+                skipped += 1;
+                continue;
+            }
+            let mail = match tx
+                .query_row("SELECT data FROM messages WHERE id=?1", [&item.id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(err)
+                .and_then(|data| serde_json::from_str::<Mail>(&data).map_err(err))
+            {
+                Ok(mail) => mail,
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            match Self::queue_directory_in(&tx, &mail, &item.source, target, kind) {
+                Ok(_) => queued += 1,
+                Err(e) => last_error = Some(e),
+            }
+        }
+        tx.commit().map_err(err)?;
+        if queued > 0 {
+            self.wake.directory_operations.notify();
+        }
+        Ok(DirectoryBatchResult {
+            queued,
+            skipped,
+            last_error,
+        })
     }
     fn queue_directory(
         &self,
@@ -559,7 +623,7 @@ impl Store {
     }
     pub(crate) fn due_copies(&self, account: &str) -> Result<Vec<DirectoryOperation>> {
         let db = self.db()?;
-        let mut st=db.prepare(&format!("SELECT {COLUMNS} FROM directory_operations WHERE account_id=?1 AND status IN ('queued','confirmed','cleanup_pending') AND next_attempt<=?2 ORDER BY updated_at LIMIT 20")).map_err(err)?;
+        let mut st=db.prepare(&format!("SELECT {COLUMNS} FROM directory_operations WHERE account_id=?1 AND status IN ('queued','confirmed','cleanup_pending') AND next_attempt<=?2 ORDER BY folder,target,updated_at LIMIT 100")).map_err(err)?;
         let result = st
             .query_map(params![account, chrono::Utc::now().timestamp()], decode)
             .map_err(err)?
@@ -583,47 +647,85 @@ pub fn start(store: Store, app: tauri::AppHandle) {
                 if busy.contains(&a.id) {
                     continue;
                 }
-                let Ok(jobs) = store.due_copies(&a.id) else {
+                let Ok(initial_jobs) = store.due_copies(&a.id) else {
                     continue;
                 };
-                if jobs.is_empty() {
+                if initial_jobs.is_empty() {
                     continue;
                 }
                 busy.insert(a.id.clone());
                 drop(busy);
                 let (store, app, active) = (store.clone(), app.clone(), active.clone());
                 std::thread::spawn(move || {
-                    for op in jobs {
-                        let Ok(source) =
-                            crate::sync_control::folder_gate(&store.root, &a.id, &op.folder)
-                        else {
-                            continue;
+                    let mut session: Option<crate::network::CopySession> = None;
+                    let mut pending_jobs = Some(initial_jobs);
+                    let mut last_emit = std::time::Instant::now();
+                    let mut dirty = false;
+                    loop {
+                        let jobs = match pending_jobs.take() {
+                            Some(j) => j,
+                            None => match store.due_copies(&a.id) {
+                                Ok(j) if !j.is_empty() => j,
+                                _ => break,
+                            },
                         };
-                        let Ok(target) =
-                            crate::sync_control::folder_gate(&store.root, &a.id, &op.target)
-                        else {
-                            continue;
-                        };
-                        let (Ok(_source), Ok(_target)) = (source.try_lock(), target.try_lock())
-                        else {
-                            continue;
-                        };
-                        if !store.claim_copy(&op).unwrap_or(false) {
-                            continue;
-                        }
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::network::apply_copy(&store, &op)
-                        }));
-                        if !matches!(result, Ok(Ok(()))) {
-                            let error = match result {
-                                Ok(Err(e)) => e,
-                                _ => "文件夹操作已中断，请查看任务记录".into(),
+                        let mut made_progress = false;
+                        for op in jobs {
+                            let Ok(source) =
+                                crate::sync_control::folder_gate(&store.root, &a.id, &op.folder)
+                            else {
+                                continue;
                             };
-                            let _ = store.fail_copy(&op.id, &error, false);
+                            let Ok(target) =
+                                crate::sync_control::folder_gate(&store.root, &a.id, &op.target)
+                            else {
+                                continue;
+                            };
+                            let (Ok(_source), Ok(_target)) = (source.try_lock(), target.try_lock())
+                            else {
+                                continue;
+                            };
+                            if !store.claim_copy(&op).unwrap_or(false) {
+                                continue;
+                            }
+                            made_progress = true;
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let account = store.validate_copy(&op)?;
+                                if session
+                                    .as_ref()
+                                    .is_none_or(|s| !s.matches_account(&account))
+                                {
+                                    session = Some(crate::network::CopySession::connect(&account)?);
+                                }
+                                session
+                                    .as_mut()
+                                    .expect("session connected")
+                                    .apply(&store, &op)
+                            }));
+                            if !matches!(result, Ok(Ok(()))) {
+                                session = None;
+                                let error = match result {
+                                    Ok(Err(e)) => e,
+                                    _ => "文件夹操作已中断，请查看任务记录".into(),
+                                };
+                                let _ = store.fail_copy(&op.id, &error, false);
+                            }
+                            dirty = true;
+                            if last_emit.elapsed() >= Duration::from_millis(1500) {
+                                let _ = app.emit("directory-operations-updated", ());
+                                let _ = app.emit("mail-updated", ());
+                                last_emit = std::time::Instant::now();
+                                dirty = false;
+                            }
                         }
+                        if !made_progress {
+                            break;
+                        }
+                    }
+                    drop(session);
+                    if dirty {
                         let _ = app.emit("directory-operations-updated", ());
                         let _ = app.emit("mail-updated", ());
-                        break;
                     }
                     if let Ok(mut busy) = active.lock() {
                         busy.remove(&a.id);
