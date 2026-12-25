@@ -81,6 +81,7 @@ struct AppState {
     quitting: Arc<AtomicBool>,
     realtime: Arc<realtime::RealtimeControl>,
     opening_mail: Arc<AtomicBool>,
+    compose_open: Arc<AtomicBool>,
 }
 /// 无屏 UI 取样开关：前端据此决定要不要采帧，未设置环境变量时 enabled=false。
 #[allow(dead_code)]
@@ -2150,6 +2151,10 @@ async fn close_compose_session(
         .map_err(err)?
 }
 #[tauri::command]
+fn set_compose_open(state: tauri::State<'_, AppState>, open: bool) {
+    state.compose_open.store(open, Ordering::Release);
+}
+#[tauri::command]
 async fn prepare_forward_files(
     state: tauri::State<'_, AppState>,
     id: String,
@@ -3467,6 +3472,7 @@ pub fn run() {
                 quitting: quitting.clone(),
                 realtime: realtime.clone(),
                 opening_mail: Arc::new(AtomicBool::new(opening_mail && !opening_link)),
+                compose_open: Arc::new(AtomicBool::new(false)),
             });
             #[cfg(target_os = "windows")]
             notification_open::queue_arguments(app.handle(), &startup_args);
@@ -3483,8 +3489,99 @@ pub fn run() {
             archive_tier::start_automatic(store.clone());
             #[cfg(target_os = "macos")]
             {
-                let menu = tauri::menu::Menu::default(app.handle())?;
+                let menu_lang = store.interface_language().map_err(std::io::Error::other)?;
+                let close_label = if menu_lang == "en" {
+                    "Close Window"
+                } else {
+                    "关闭窗口"
+                };
+                let app_name = app.package_info().name.clone();
+                let handle = app.handle();
+                let app_menu = tauri::menu::Submenu::with_items(
+                    handle,
+                    app_name,
+                    true,
+                    &[
+                        &tauri::menu::PredefinedMenuItem::about(handle, None, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(handle)?,
+                        &tauri::menu::PredefinedMenuItem::services(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(handle)?,
+                        &tauri::menu::PredefinedMenuItem::hide(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::hide_others(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::show_all(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(handle)?,
+                        &tauri::menu::PredefinedMenuItem::quit(handle, None)?,
+                    ],
+                )?;
+                let close_item = tauri::menu::MenuItem::with_id(
+                    handle,
+                    "menu-close-window",
+                    close_label,
+                    true,
+                    Some("CmdOrCtrl+W"),
+                )?;
+                let file_menu = tauri::menu::Submenu::with_items(
+                    handle,
+                    if menu_lang == "en" { "File" } else { "文件" },
+                    true,
+                    &[&close_item],
+                )?;
+                let edit_menu = tauri::menu::Submenu::with_items(
+                    handle,
+                    if menu_lang == "en" { "Edit" } else { "编辑" },
+                    true,
+                    &[
+                        &tauri::menu::PredefinedMenuItem::undo(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::redo(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::separator(handle)?,
+                        &tauri::menu::PredefinedMenuItem::cut(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::copy(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::paste(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::select_all(handle, None)?,
+                    ],
+                )?;
+                let view_menu = tauri::menu::Submenu::with_items(
+                    handle,
+                    if menu_lang == "en" { "View" } else { "显示" },
+                    true,
+                    &[&tauri::menu::PredefinedMenuItem::fullscreen(handle, None)?],
+                )?;
+                let window_menu = tauri::menu::Submenu::with_items(
+                    handle,
+                    if menu_lang == "en" { "Window" } else { "窗口" },
+                    true,
+                    &[
+                        &tauri::menu::PredefinedMenuItem::minimize(handle, None)?,
+                        &tauri::menu::PredefinedMenuItem::maximize(handle, None)?,
+                    ],
+                )?;
+                let menu = tauri::menu::Menu::with_items(
+                    handle,
+                    &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu],
+                )?;
                 app.set_menu(menu)?;
+                app.on_menu_event(|app, event| {
+                    if event.id().as_ref() != "menu-close-window" {
+                        return;
+                    }
+                    for (label, w) in app.webview_windows() {
+                        if label.starts_with("external-mail-") && w.is_focused().unwrap_or(false) {
+                            let _ = w.close();
+                            return;
+                        }
+                    }
+                    if app.state::<AppState>().compose_open.load(Ordering::Acquire) {
+                        if let Some(main) = app.get_webview_window("main") {
+                            let _ = main.emit("compose-close-requested", ());
+                        }
+                        return;
+                    }
+                    if let Some(main) = app.get_webview_window("main") {
+                        use tauri_plugin_window_state::AppHandleExt;
+                        let _ = app.save_window_state(window_state_flags());
+                        let _ = main.hide();
+                    }
+                });
             }
             let language = store.interface_language().map_err(std::io::Error::other)?;
             let open_item = tauri::menu::MenuItem::with_id(
@@ -3919,6 +4016,7 @@ pub fn run() {
             clear_drafts,
             open_compose_session,
             close_compose_session,
+            set_compose_open,
             prepare_forward_files,
             read_body_images,
             send_mail,

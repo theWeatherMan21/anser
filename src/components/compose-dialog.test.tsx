@@ -668,10 +668,13 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
   it("renders modeless resizable Apple Mail compose window without dimmed overlay and handles Alt+W draft prompt", async () => {
     // No dimmed modal backdrop / spotlight highlight
     expect(document.querySelector('[data-slot="dialog-overlay"]')).toBeNull();
-    // Floating window explicitly disables Tailwind v4 translate-x/y(-50%) so it never shifts off-screen
+    // Floating window omits Tailwind centered-modal translate/max-w classes
     const workspace = document.querySelector<HTMLElement>(".compose-workspace")!;
     expect(workspace.classList.contains("compose-floating")).toBe(true);
-    expect(workspace.style.translate).toBe("none");
+    expect(workspace.className).not.toContain("translate-x-[-50%]");
+    expect(workspace.className).not.toContain("translate-y-[-50%]");
+    expect(workspace.className).not.toContain("sm:max-w-lg");
+    expect(workspace.getAttribute("data-tauri-drag-region")).toBe("false");
     expect(Number.parseInt(workspace.style.top, 10)).toBeGreaterThanOrEqual(40);
     expect(Number.parseInt(workspace.style.left, 10)).toBeGreaterThanOrEqual(12);
     expect(Number.parseInt(workspace.style.width, 10)).toBeGreaterThanOrEqual(480);
@@ -679,8 +682,68 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
     expect(document.querySelector(".compose-footer")?.textContent).not.toContain(
       "正在保存草稿",
     );
-    // All 8 edge/corner resize handles are present
-    expect(document.querySelectorAll("[data-resize-edge]")).toHaveLength(8);
+    // All 8 edge/corner resize handles are present with Tauri drag excluded
+    const handles = document.querySelectorAll<HTMLElement>("[data-resize-edge]");
+    expect(handles).toHaveLength(8);
+    expect(handles[0].getAttribute("data-tauri-drag-region")).toBe("false");
+
+    // Dragging bottom-right corner resizes the window, enables drag shield, and cleans up on pointerup
+    const seHandle = document.querySelector<HTMLElement>(
+      '[data-resize-edge="se"]',
+    )!;
+    const startWidth = Number.parseInt(workspace.style.width, 10);
+    const startHeight = Number.parseInt(workspace.style.height, 10);
+    const startLeft = Number.parseInt(workspace.style.left, 10);
+    const startTop = Number.parseInt(workspace.style.top, 10);
+    await act(async () => {
+      seHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: 400,
+          clientY: 400,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(document.body.classList.contains("compose-window-dragging")).toBe(
+      true,
+    );
+    expect(document.querySelector(".compose-drag-shield")).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: 460,
+          clientY: 440,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(Number.parseInt(workspace.style.width, 10)).toBeGreaterThanOrEqual(
+      startWidth,
+    );
+    expect(Number.parseInt(workspace.style.height, 10)).toBeGreaterThanOrEqual(
+      startHeight,
+    );
+    // Dragging far past viewport right/bottom must NOT jump left/top anchor
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: 4000,
+          clientY: 4000,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(Number.parseInt(workspace.style.left, 10)).toBe(startLeft);
+    expect(Number.parseInt(workspace.style.top, 10)).toBe(startTop);
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    expect(document.body.classList.contains("compose-window-dragging")).toBe(
+      false,
+    );
+    expect(document.querySelector(".compose-drag-shield")).toBeNull();
 
     // Unmodified Alt+W closes immediately with no prompt and no stray draft
     await act(async () => {
@@ -758,5 +821,27 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
     const saved = await call<Compose[]>("list_drafts");
     expect(saved).toHaveLength(1);
     expect(saved[0].body).toBe("Keep this draft");
+  });
+
+  it("intercepts Cmd+W in capture phase to close only the compose window with draft prompt", async () => {
+    await input('textarea[aria-label="邮件正文"]', "Cmd+W unsaved draft");
+    let prevented = false;
+    await act(async () => {
+      const event = new KeyboardEvent("keydown", {
+        key: "w",
+        code: "KeyW",
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      prevented = event.defaultPrevented;
+    });
+    expect(prevented).toBe(true);
+    expect(
+      document.querySelector('[role="alertdialog"]')?.textContent,
+    ).toContain("是否将此邮件保存为草稿");
+    await click("不保存");
+    expect(document.querySelector(".compose-dialog")).toBeNull();
   });
 });

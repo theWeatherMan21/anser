@@ -3,6 +3,26 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 21.2（根治写信浮窗无法缩放、`Alt+W`/`Cmd+W` 关整窗、以及搜索与切夹秒级卡顿）
+
+- **根治写信浮窗无法拖拉缩放与 iframe 吞事件**（`src/components/ui/dialog.tsx`、`src/components/compose-dialog.tsx`、`src/lib/compose-window.ts`、`src/index.css`）：
+  - `DialogContent` 新增 `floating` 模式：浮窗态彻底移除居中模态类（`top-[50%] left-[50%] translate-x-[-50%] translate-y-[-50%] max-w-[calc(100%-2rem)] sm:max-w-lg zoom-in-98`），避免 Tailwind v4 / LightningCSS 剥离 `translate: none !important` 后覆盖浮窗坐标或宽度；`.compose-workspace` 的 `top`/`height` 仅作用于非浮窗态。
+  - 新增 `beginWindowDrag`：`setPointerCapture` + `body.compose-window-dragging` 临时禁用所有 `<iframe>` 指针事件 + 全屏透明 `.compose-drag-shield`，彻底防止后方邮件正文 iframe 或内嵌引用 iframe 抢走 `pointermove`/`pointerup`；拖动手柄扩大至边 `10px` / 角 `18px×18px` 并补齐右下角握柄提示与 `pointercancel`/`blur` 清理。
+  - 修复 `resizeComposeRect` 右/下边拖到视口边缘时反向推走左上角坐标的问题；新增 `resizeCursor` 保持拖动期光标稳定。
+- **根治 `Alt+W` / `Cmd+W` 关闭整个 App 窗口**（`src-tauri/src/lib.rs`、`src/lib/mail-shortcuts.ts`、`src/components/compose-dialog.tsx`）：
+  - macOS 原先使用 `Menu::default`，内置 `PredefinedMenuItem::close_window`（`Cmd+W`）会在 WebView JS 之前直接走 AppKit `performClose:` 隐藏主窗口（外接键盘/键位映射下物理 `Alt+W` 亦常触发 `Cmd+W`）。
+  - 改为自定义 macOS 菜单栏（移除 `PredefinedMenuItem::close_window`，保留标准 App/文件/编辑/显示/窗口菜单项），新增 `AppState.compose_open` 状态、`set_compose_open` 命令与 `menu-close-window` 分发：写信浮窗打开时只向前端发送 `compose-close-requested`（弹出保存草稿询问/直接关闭浮窗），外部独立窗口聚焦时只关闭该独立窗口，其余情况保持隐藏主窗口原行为。
+  - `composeShortcut` 同步支持 `Alt+W` 与 `Cmd+W`/`Ctrl+W`，并在 capture 阶段监听拦截（防止浮窗关闭快捷键冒泡或穿透至窗口层）。
+- **搜索与切夹性能 55×–5,000× 提速（不升 `SCHEMA_VERSION`）**（`src-tauri/src/paging.rs`）：
+  - 实库（358,586 封邮件、1 条置顶）与 `logs/anser.log` 定位到三大元凶：
+    1. `apply_pin_order_for_conversations` / `apply_pin_order_for_messages` 在每次切夹与搜索时都调用全库 `units_ex`（`searching=false`），无谓地对 35.8 万行做 `ROW_NUMBER()`（单次 **4,524ms–10,740ms**，且搜词时错误置顶了不匹配邮件）。改为在 CTE 内直接限定 `cm.root IN (...)` / `d.mail_id IN (...)` 并遵守当前搜索词，实库降至 **0.90ms（5,000× 提速）**。
+    2. `body_coverage` 每次搜索都关联 6 GB `message_listing` 做逐行 `json_extract`（**1,785ms**），且缓存键含 `search` 导致换词必穿透。改为直扫 `search_documents` 覆盖索引 `search_listing_meta`（实库降至 **32ms**，**55× 提速**），并用剔除 `search`/`search_field` 的 `coverage_scope` 作为缓存键（同范围换词命中缓存 **<0.01ms**）。
+    3. 新增 `resolve_role_predicates` 在 Rust 侧预解析 `sent`/`drafts` 文件夹与少量 `outbox`/回退邮件 ID（超 500 或存在隔离夹时自动回退 CTE），避免 broad 搜索（如 `booking`、`winpax`）逐行执行 `json_each` 与 `outbox` 关联；提取 `append_scalar_filter_conds` 统一筛选口径。
+- **验证通过（零警告、零失败）**：
+  - Rust：`cargo check --all-targets` **0 警告**；`cargo test --lib` **654/654 通过（0 失败，12 ignored）**（含新增 `pinned_items_promote_only_when_matching_active_search` 与 `body_coverage_matches_scopes_and_reuses_cache_across_keywords`）；`mcp_stdio` **1/1 通过**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,414 对双语 key）、`tsc -b` 0 错误；`compose-dialog.test.tsx` **18/18**、`mail-shortcuts.test.ts` **3/3**、`App.test.tsx` **104/104**。
+  - 实库只读复测：`pin_order` **4,523.8ms → 0.90ms**、`body_coverage` **1,785.8ms → 32.0ms**、`search 'WPSE26124353'` **17,468ms → 25.9ms**、`search 'Dominika'` **5.2ms**、`search 'booking'` **875ms → 599.5ms**。
+
 ## 2026-12-25 · Batch 21.1（修复写信浮窗偏移出屏、无法横向缩放、重复公司名胶囊与未编辑草稿提示）
 
 - **修复写信浮窗偏移到左上角屏幕外及无法横向拖拉缩放**（`src/components/compose-dialog.tsx`、`src/index.css`、`src/lib/compose-window.ts`）：

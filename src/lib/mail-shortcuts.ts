@@ -131,6 +131,11 @@ export function composeShortcut(
 
   if (!hasPrimaryMod(event)) return;
 
+  // Cmd+W / Ctrl+W closes the compose window (not the entire app window).
+  if (!event.altKey && !event.shiftKey && keyIs(event, "w", "KeyW")) {
+    return "close";
+  }
+
   // Apple Mail: ⌥⌘B Show/Hide Cc & Bcc fields.
   if (event.altKey && !event.shiftKey && keyIs(event, "b", "KeyB")) {
     return "toggleBcc";

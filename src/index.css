@@ -2836,8 +2836,6 @@ kbd {
 }
 .compose-workspace {
   container: compose / inline-size;
-  top: calc(50% + var(--window-titlebar-height) / 2);
-  height: min(860px, calc(100dvh - var(--window-titlebar-height) - 64px));
   display: grid !important;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -2848,6 +2846,8 @@ kbd {
   box-shadow: none;
 }
 .compose-workspace:not(.compose-floating) {
+  top: calc(50% + var(--window-titlebar-height) / 2);
+  height: min(860px, calc(100dvh - var(--window-titlebar-height) - 64px));
   width: calc(100vw - 64px) !important;
   max-width: 1160px !important;
 }
@@ -2864,8 +2864,6 @@ kbd {
   max-height: calc(100dvh - var(--window-titlebar-height) - 12px);
 }
 .compose-workspace.compose-apple-window.compose-floating {
-  translate: none !important;
-  transform: none !important;
   max-width: calc(100vw - 24px) !important;
 }
 .compose-workspace.compose-apple-window .compose-dialog {
@@ -2896,60 +2894,90 @@ kbd {
   touch-action: none;
 }
 .compose-resize-handle-n {
-  top: -4px;
-  left: 10px;
-  right: 10px;
-  height: 8px;
+  top: -5px;
+  left: 12px;
+  right: 12px;
+  height: 10px;
   cursor: ns-resize;
 }
 .compose-resize-handle-s {
-  bottom: -4px;
-  left: 10px;
-  right: 10px;
-  height: 8px;
+  bottom: -5px;
+  left: 12px;
+  right: 12px;
+  height: 10px;
   cursor: ns-resize;
 }
 .compose-resize-handle-e {
-  top: 10px;
-  right: -4px;
-  bottom: 10px;
-  width: 8px;
+  top: 12px;
+  right: -5px;
+  bottom: 12px;
+  width: 10px;
   cursor: ew-resize;
 }
 .compose-resize-handle-w {
-  top: 10px;
-  left: -4px;
-  bottom: 10px;
-  width: 8px;
+  top: 12px;
+  left: -5px;
+  bottom: 12px;
+  width: 10px;
   cursor: ew-resize;
 }
 .compose-resize-handle-nw {
-  top: -5px;
-  left: -5px;
-  width: 14px;
-  height: 14px;
+  z-index: 45;
+  top: -6px;
+  left: -6px;
+  width: 18px;
+  height: 18px;
   cursor: nwse-resize;
 }
 .compose-resize-handle-ne {
-  top: -5px;
-  right: -5px;
-  width: 14px;
-  height: 14px;
+  z-index: 45;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
   cursor: nesw-resize;
 }
 .compose-resize-handle-sw {
-  bottom: -5px;
-  left: -5px;
-  width: 14px;
-  height: 14px;
+  z-index: 45;
+  bottom: -6px;
+  left: -6px;
+  width: 18px;
+  height: 18px;
   cursor: nesw-resize;
 }
 .compose-resize-handle-se {
-  bottom: -5px;
-  right: -5px;
-  width: 14px;
-  height: 14px;
+  z-index: 45;
+  bottom: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
   cursor: nwse-resize;
+}
+.compose-resize-handle-se::after {
+  content: "";
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+  border-right: 1.5px solid color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+  border-bottom-right-radius: 2px;
+}
+body.compose-window-dragging {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+body.compose-window-dragging iframe {
+  pointer-events: none !important;
+}
+.compose-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: transparent;
+  touch-action: none;
 }
 .compose-workspace.compose-expanded {
   width: calc(100vw - 24px) !important;

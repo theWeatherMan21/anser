@@ -448,6 +448,17 @@ fn scope(request: &PageRequest) -> Result<String> {
         Sha256::digest(serde_json::to_vec(&clean).map_err(err)?)
     ))
 }
+fn coverage_scope(request: &PageRequest) -> Result<String> {
+    let mut clean = request.clone();
+    clean.cursor.clear();
+    clean.query.limit = 0;
+    clean.query.search.clear();
+    clean.query.search_field.clear();
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&clean).map_err(err)?)
+    ))
+}
 fn bindings(
     request: &PageRequest,
     from: Option<f64>,
@@ -560,17 +571,369 @@ fn filtered(indexed: bool, readable_all: bool) -> String {
 fn units(request: &PageRequest, materialized: bool) -> String {
     units_ex(request, materialized, false)
 }
+struct ResolvedRoleFilters {
+    helper_ctes: Vec<String>,
+    sent_sql: String,
+    draft_sql: String,
+    extra_params: Vec<Value>,
+}
+
+fn push_param(extra_params: &mut Vec<Value>, base_idx: usize, value: Value) -> String {
+    let idx = base_idx + extra_params.len();
+    extra_params.push(value);
+    format!("?{idx}")
+}
+
+/// Pre-resolves `sent` / `drafts` role-folder sets and small fallback/outbox ID
+/// lists in Rust so SQLite avoids running `json_each` + `remote_folders` +
+/// `outbox` subqueries per matched row. Falls back to the exact CTE predicate
+/// whenever caps are exceeded or sources are quarantined.
+fn resolve_role_predicates(
+    tx: &Connection,
+    readable_all: bool,
+    need_sent: bool,
+    need_drafts: bool,
+    base_param_idx: usize,
+) -> Result<ResolvedRoleFilters> {
+    let sources_table = if readable_all {
+        "sources"
+    } else {
+        "trusted_sources"
+    };
+    let mut helper_ctes: Vec<String> = Vec::new();
+    let mut extra_params: Vec<Value> = Vec::new();
+
+    let ctes_sent = || -> (String, String) {
+        (
+            "sent_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='sent'))".to_string(),
+            format!(
+                "(EXISTS(SELECT 1 FROM {sources_table} s JOIN sent_folders sf ON sf.account_id=s.account_id AND sf.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Sent' AND (NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Sent') OR EXISTS(SELECT 1 FROM {sources_table} s JOIN outbox o ON o.id=s.remote_id WHERE s.mail_id=d.mail_id AND s.folder='Sent' AND o.status='sent'))))"
+            ),
+        )
+    };
+    let ctes_draft = || -> (String, String) {
+        (
+            "draft_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='drafts'))".to_string(),
+            format!(
+                "(EXISTS(SELECT 1 FROM {sources_table} s JOIN draft_folders df ON df.account_id=s.account_id AND df.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Drafts' AND NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Drafts')))"
+            ),
+        )
+    };
+
+    if (!need_sent && !need_drafts) || !readable_all {
+        let sent_sql = if need_sent {
+            let (cte, pred) = ctes_sent();
+            helper_ctes.push(cte);
+            pred
+        } else {
+            "0".to_string()
+        };
+        let draft_sql = if need_drafts {
+            let (cte, pred) = ctes_draft();
+            helper_ctes.push(cte);
+            pred
+        } else {
+            "0".to_string()
+        };
+        return Ok(ResolvedRoleFilters {
+            helper_ctes,
+            sent_sql,
+            draft_sql,
+            extra_params,
+        });
+    }
+
+    let mut sent_pairs: Vec<(String, String)> = Vec::new();
+    let mut draft_pairs: Vec<(String, String)> = Vec::new();
+    let mut accounts_with_sent_row: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut accounts_with_draft_row: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT account_id,name,COALESCE(json_extract(data,'$.roles'),'[]') FROM remote_folders",
+            )
+            .map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let acc: String = row.get(0).map_err(err)?;
+            let name: String = row.get(1).map_err(err)?;
+            let roles_json: String = row.get(2).map_err(err)?;
+            if name == "Sent" {
+                accounts_with_sent_row.insert(acc.clone());
+            }
+            if name == "Drafts" {
+                accounts_with_draft_row.insert(acc.clone());
+            }
+            if let Ok(roles) = serde_json::from_str::<Vec<String>>(&roles_json) {
+                if need_sent
+                    && roles.iter().any(|r| r == "sent")
+                    && !sent_pairs.iter().any(|p| p.0 == acc && p.1 == name)
+                {
+                    sent_pairs.push((acc.clone(), name.clone()));
+                }
+                if need_drafts
+                    && roles.iter().any(|r| r == "drafts")
+                    && !draft_pairs.iter().any(|p| p.0 == acc && p.1 == name)
+                {
+                    draft_pairs.push((acc, name));
+                }
+            }
+        }
+    }
+
+    let accounts: Vec<String> = tx
+        .prepare_cached("SELECT id FROM accounts")
+        .map_err(err)?
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+
+    let sent_sql = if !need_sent {
+        "0".to_string()
+    } else if sent_pairs.len() <= 64 {
+        let mut outbox_sent_ids: Vec<String> = tx
+            .prepare_cached(
+                "SELECT DISTINCT s.mail_id
+                 FROM outbox o
+                 JOIN sources s ON s.remote_id=o.id AND s.folder='Sent' AND s.active=1
+                 JOIN search_documents d0 ON d0.mail_id=s.mail_id
+                 WHERE o.status='sent' AND d0.source_folder='Sent'
+                 LIMIT 501",
+            )
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?;
+        let mut fallback_ids: Vec<String> = Vec::new();
+        let mut overflow = outbox_sent_ids.len() > 500;
+        if !overflow {
+            let mut fstmt = tx
+                .prepare_cached(
+                    "SELECT mail_id FROM search_documents
+                     WHERE account_id=?1 AND source_folder='Sent'
+                     LIMIT 501",
+                )
+                .map_err(err)?;
+            for acc in &accounts {
+                if !accounts_with_sent_row.contains(acc) {
+                    let ids: Vec<String> = fstmt
+                        .query_map([acc], |r| r.get::<_, String>(0))
+                        .map_err(err)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(err)?;
+                    if fallback_ids.len() + ids.len() + outbox_sent_ids.len() > 500 {
+                        overflow = true;
+                        break;
+                    }
+                    fallback_ids.extend(ids);
+                }
+            }
+        }
+        if overflow {
+            let (cte, pred) = ctes_sent();
+            helper_ctes.push(cte);
+            pred
+        } else {
+            let mut id_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            id_set.extend(outbox_sent_ids.drain(..));
+            id_set.extend(fallback_ids.drain(..));
+            let mut ors: Vec<String> = Vec::new();
+            if !sent_pairs.is_empty() {
+                let pairs_sql: Vec<String> = sent_pairs
+                    .into_iter()
+                    .map(|(acc, name)| {
+                        let pa = push_param(&mut extra_params, base_param_idx, acc.into());
+                        let pf = push_param(&mut extra_params, base_param_idx, name.into());
+                        format!("(s.account_id={pa} AND s.folder={pf})")
+                    })
+                    .collect();
+                ors.push(format!(
+                    "EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=d.mail_id AND s.account_id=d.account_id AND s.active=1 AND ({}))",
+                    pairs_sql.join(" OR ")
+                ));
+            }
+            if !id_set.is_empty() {
+                let placeholders: Vec<String> = id_set
+                    .into_iter()
+                    .map(|id| push_param(&mut extra_params, base_param_idx, id.into()))
+                    .collect();
+                ors.push(format!("d.mail_id IN ({})", placeholders.join(",")));
+            }
+            if ors.is_empty() {
+                "0".to_string()
+            } else {
+                format!("({})", ors.join(" OR "))
+            }
+        }
+    } else {
+        let (cte, pred) = ctes_sent();
+        helper_ctes.push(cte);
+        pred
+    };
+
+    let draft_sql = if !need_drafts {
+        "0".to_string()
+    } else if draft_pairs.len() <= 64 {
+        let mut fallback_ids: Vec<String> = Vec::new();
+        let mut overflow = false;
+        let mut fstmt = tx
+            .prepare_cached(
+                "SELECT mail_id FROM search_documents
+                 WHERE account_id=?1 AND source_folder='Drafts'
+                 LIMIT 501",
+            )
+            .map_err(err)?;
+        for acc in &accounts {
+            if !accounts_with_draft_row.contains(acc) {
+                let ids: Vec<String> = fstmt
+                    .query_map([acc], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                if fallback_ids.len() + ids.len() > 500 {
+                    overflow = true;
+                    break;
+                }
+                fallback_ids.extend(ids);
+            }
+        }
+        if overflow {
+            let (cte, pred) = ctes_draft();
+            helper_ctes.push(cte);
+            pred
+        } else {
+            let id_set: std::collections::BTreeSet<String> = fallback_ids.into_iter().collect();
+            let mut ors: Vec<String> = Vec::new();
+            if !draft_pairs.is_empty() {
+                let pairs_sql: Vec<String> = draft_pairs
+                    .into_iter()
+                    .map(|(acc, name)| {
+                        let pa = push_param(&mut extra_params, base_param_idx, acc.into());
+                        let pf = push_param(&mut extra_params, base_param_idx, name.into());
+                        format!("(s.account_id={pa} AND s.folder={pf})")
+                    })
+                    .collect();
+                ors.push(format!(
+                    "EXISTS(SELECT 1 FROM sources s WHERE s.mail_id=d.mail_id AND s.account_id=d.account_id AND s.active=1 AND ({}))",
+                    pairs_sql.join(" OR ")
+                ));
+            }
+            if !id_set.is_empty() {
+                let placeholders: Vec<String> = id_set
+                    .into_iter()
+                    .map(|id| push_param(&mut extra_params, base_param_idx, id.into()))
+                    .collect();
+                ors.push(format!("d.mail_id IN ({})", placeholders.join(",")));
+            }
+            if ors.is_empty() {
+                "0".to_string()
+            } else {
+                format!("({})", ors.join(" OR "))
+            }
+        }
+    } else {
+        let (cte, pred) = ctes_draft();
+        helper_ctes.push(cte);
+        pred
+    };
+
+    Ok(ResolvedRoleFilters {
+        helper_ctes,
+        sent_sql,
+        draft_sql,
+        extra_params,
+    })
+}
+
+fn append_scalar_filter_conds(
+    q: &Query,
+    readable_all: bool,
+    sent_pred: &str,
+    draft_pred: &str,
+    skip_remote_folder_exists: bool,
+    need_listing_join: bool,
+    conds: &mut Vec<String>,
+) {
+    let sources_table = if readable_all {
+        "sources"
+    } else {
+        "trusted_sources"
+    };
+    if !readable_all {
+        conds.push(
+            "(d.saved_locally=1 OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh ON rh.account_id=rs.account_id AND rh.folder=rs.folder WHERE rs.mail_id=d.mail_id AND rs.active=1) OR EXISTS(SELECT 1 FROM trusted_sources rt WHERE rt.mail_id=d.mail_id AND rt.active=1))".to_string(),
+        );
+    }
+    conds.push("(?1='' OR d.account_id=?1)".to_string());
+    conds.push("(?3='' OR d.local_folder=?3 COLLATE NOCASE OR EXISTS(SELECT 1 FROM mail_local_folders mf WHERE mf.mail_id=d.mail_id AND mf.folder=?3 COLLATE NOCASE))".to_string());
+    conds.push(if q.view == "trash" {
+        "d.trashed=1".to_string()
+    } else {
+        "d.trashed=0".to_string()
+    });
+    match q.view.as_str() {
+        "unread" => conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})")),
+        "starred" => conds.push("d.starred=1".to_string()),
+        "sent" => conds.push(sent_pred.to_string()),
+        "local" => conds.push("d.saved_locally=1".to_string()),
+        _ => {}
+    }
+    if q.unread_only && q.view != "unread" {
+        conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})"));
+    }
+    if q.starred_only && q.view != "starred" {
+        conds.push("d.starred=1".to_string());
+    }
+    if q.attachments_only {
+        conds.push("d.has_attachments=1".to_string());
+    }
+    if !skip_remote_folder_exists && !q.remote_folder.is_empty() {
+        conds.push(format!(
+            "EXISTS(SELECT 1 FROM {sources_table} s WHERE s.mail_id=d.mail_id AND s.account_id=d.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))"
+        ));
+    }
+    if q.exclude_sent && q.view != "sent" && q.remote_folder.is_empty() {
+        conds.push(format!("NOT ({sent_pred})"));
+    }
+    if need_listing_join {
+        conds.push(
+            "EXISTS(SELECT 1 FROM json_each(listing.data,'$.tags') WHERE value=?16 COLLATE NOCASE)".to_string(),
+        );
+    }
+    if q.exclude_drafts {
+        conds.push(format!("NOT ({draft_pred})"));
+    }
+    conds.push("(?11 IS NULL OR d.instant>=?11)".to_string());
+    conds.push("(?12 IS NULL OR d.instant<?12)".to_string());
+    // Keep unused bindings referenced cleanly so rusqlite parameter indices ?1..=?16 stay intact.
+    conds.push("(?2 IS NOT NULL AND ?4 IS NOT NULL AND ?5 IS NOT NULL AND ?6 IS NOT NULL AND ?7 IS NOT NULL AND ?8 IS NOT NULL AND ?9 IS NOT NULL AND ?10 IS NOT NULL AND ?13 IS NOT NULL AND ?14 IS NOT NULL AND ?15 IS NOT NULL AND ?16 IS NOT NULL)".to_string());
+}
+
+fn role_needs(q: &Query) -> (bool, bool) {
+    let need_sent = q.view == "sent"
+        || q.view == "unread"
+        || q.unread_only
+        || (q.exclude_sent && q.remote_folder.is_empty());
+    let need_drafts = q.view == "unread" || q.unread_only || q.exclude_drafts;
+    (need_sent, need_drafts)
+}
+
 fn search_units_ex(
+    tx: &Connection,
     request: &PageRequest,
     materialized: bool,
     readable_all: bool,
     has_unsafe_fts: bool,
-) -> String {
+    base_param_idx: usize,
+) -> Result<(String, Vec<Value>)> {
     let q = &request.query;
     let indexed = search::phrase(&q.search).is_some();
     let col = search::field_column(&q.search_field);
     let exact_fts = indexed && col == "all_text" && search::fts_trigram_is_exact(&q.search);
-    let sources_table = if readable_all { "sources" } else { "trusted_sources" };
 
     // Drive directly off `search_fts` when indexed (avoiding double-scanning
     // `search_documents` via `IN (SELECT ...)` and avoiding `all_text LIKE`
@@ -617,101 +980,40 @@ fn search_units_ex(
         ""
     };
 
-    // Pre-materialize role folder sets (typically 1-3 rows) so `json_each` runs
-    // once instead of once per matched message.
-    let need_sent = q.view == "sent"
-        || q.view == "unread"
-        || q.unread_only
-        || (q.exclude_sent && q.remote_folder.is_empty());
-    let need_drafts = q.view == "unread" || q.unread_only || q.exclude_drafts;
-
-    let mut helper_ctes: Vec<String> = Vec::new();
-    if need_sent {
-        helper_ctes.push(
-            "sent_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='sent'))".to_string(),
-        );
-    }
-    if need_drafts {
-        helper_ctes.push(
-            "draft_folders AS MATERIALIZED (SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='drafts'))".to_string(),
-        );
-    }
-
-    let sent_pred = format!(
-        "(EXISTS(SELECT 1 FROM {sources_table} s JOIN sent_folders sf ON sf.account_id=s.account_id AND sf.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Sent' AND (NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Sent') OR EXISTS(SELECT 1 FROM {sources_table} s JOIN outbox o ON o.id=s.remote_id WHERE s.mail_id=d.mail_id AND s.folder='Sent' AND o.status='sent'))))"
+    let (need_sent, need_drafts) = role_needs(q);
+    let role_filters =
+        resolve_role_predicates(tx, readable_all, need_sent, need_drafts, base_param_idx)?;
+    append_scalar_filter_conds(
+        q,
+        readable_all,
+        &role_filters.sent_sql,
+        &role_filters.draft_sql,
+        false,
+        need_listing_join,
+        &mut conds,
     );
-    let draft_pred = format!(
-        "(EXISTS(SELECT 1 FROM {sources_table} s JOIN draft_folders df ON df.account_id=s.account_id AND df.name=s.folder WHERE s.mail_id=d.mail_id AND s.active=1) OR (d.source_folder='Drafts' AND NOT EXISTS(SELECT 1 FROM remote_folders f WHERE f.account_id=d.account_id AND f.name='Drafts')))"
-    );
-
-    if !readable_all {
-        conds.push(
-            "(d.saved_locally=1 OR NOT EXISTS(SELECT 1 FROM sources rs JOIN folder_health rh ON rh.account_id=rs.account_id AND rh.folder=rs.folder WHERE rs.mail_id=d.mail_id AND rs.active=1) OR EXISTS(SELECT 1 FROM trusted_sources rt WHERE rt.mail_id=d.mail_id AND rt.active=1))".to_string(),
-        );
-    }
-    conds.push("(?1='' OR d.account_id=?1)".to_string());
-    conds.push("(?3='' OR d.local_folder=?3 COLLATE NOCASE OR EXISTS(SELECT 1 FROM mail_local_folders mf WHERE mf.mail_id=d.mail_id AND mf.folder=?3 COLLATE NOCASE))".to_string());
-    conds.push(if q.view == "trash" {
-        "d.trashed=1".to_string()
-    } else {
-        "d.trashed=0".to_string()
-    });
-    match q.view.as_str() {
-        "unread" => conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})")),
-        "starred" => conds.push("d.starred=1".to_string()),
-        "sent" => conds.push(sent_pred.clone()),
-        "local" => conds.push("d.saved_locally=1".to_string()),
-        _ => {}
-    }
-    if q.unread_only && q.view != "unread" {
-        conds.push(format!("d.is_read=0 AND NOT ({sent_pred} OR {draft_pred})"));
-    }
-    if q.starred_only && q.view != "starred" {
-        conds.push("d.starred=1".to_string());
-    }
-    if q.attachments_only {
-        conds.push("d.has_attachments=1".to_string());
-    }
-    if !q.remote_folder.is_empty() {
-        conds.push(format!(
-            "EXISTS(SELECT 1 FROM {sources_table} s WHERE s.mail_id=d.mail_id AND s.account_id=d.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))"
-        ));
-    }
-    if q.exclude_sent && q.view != "sent" && q.remote_folder.is_empty() {
-        conds.push(format!("NOT ({sent_pred})"));
-    }
-    if need_listing_join {
-        conds.push(
-            "EXISTS(SELECT 1 FROM json_each(listing.data,'$.tags') WHERE value=?16 COLLATE NOCASE)".to_string(),
-        );
-    }
-    if q.exclude_drafts {
-        conds.push(format!("NOT ({draft_pred})"));
-    }
-    conds.push("(?11 IS NULL OR d.instant>=?11)".to_string());
-    conds.push("(?12 IS NULL OR d.instant<?12)".to_string());
-    // Keep unused bindings referenced cleanly so rusqlite parameter indices ?1..=?16 stay intact.
-    conds.push("(?2 IS NOT NULL AND ?4 IS NOT NULL AND ?5 IS NOT NULL AND ?6 IS NOT NULL AND ?7 IS NOT NULL AND ?8 IS NOT NULL AND ?9 IS NOT NULL AND ?13 IS NOT NULL AND ?14 IS NOT NULL AND ?15 IS NOT NULL AND ?16 IS NOT NULL)".to_string());
 
     let where_sql = conds.join(" AND ");
-    let prefix = if helper_ctes.is_empty() {
+    let prefix = if role_filters.helper_ctes.is_empty() {
         String::from("WITH ")
     } else {
-        format!("WITH {}, ", helper_ctes.join(", "))
+        format!("WITH {}, ", role_filters.helper_ctes.join(", "))
     };
     let mat = if materialized { "MATERIALIZED " } else { "" };
 
-    if q.list_mode == ListMode::Messages {
-        return format!(
+    let sql = if q.list_mode == ListMode::Messages {
+        format!(
             "{prefix}units AS {mat}(SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count {from_clause}{listing_join} WHERE {where_sql})"
-        );
-    }
-    format!(
-        "{prefix}eligible AS MATERIALIZED (SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root {from_clause}{listing_join} JOIN conversation_members cm ON cm.mail_id=d.mail_id WHERE {where_sql}),
+        )
+    } else {
+        format!(
+            "{prefix}eligible AS MATERIALIZED (SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root {from_clause}{listing_join} JOIN conversation_members cm ON cm.mail_id=d.mail_id WHERE {where_sql}),
         grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
         ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible),
         units AS {mat}(SELECT r.id,r.instant,g.is_read,g.starred,g.has_attachments,r.root,c.count FROM ranked r JOIN grouped g ON g.root=r.root JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed WHERE n=1)"
-    )
+        )
+    };
+    Ok((sql, role_filters.extra_params))
 }
 fn units_ex(request: &PageRequest, materialized: bool, readable_all: bool) -> String {
     let indexed = search::phrase(&request.query.search).is_some();
@@ -1585,8 +1887,20 @@ fn apply_pin_order_for_conversations(
         messages.retain(|m| !m.pinned);
         return Ok(());
     }
-    let cte = units_ex(request, false, readable_all);
-    let mut vals = bindings(request, from, before, false);
+    let searching = !request.query.search.trim().is_empty();
+    let q = &request.query;
+    let col = search::field_column(&q.search_field);
+    let need_listing_join = !q.tag.trim().is_empty();
+    let listing_join = if need_listing_join {
+        " JOIN message_listing listing ON listing.id=d.mail_id"
+    } else {
+        ""
+    };
+    let (need_sent, need_drafts) = role_needs(q);
+    let mut vals = bindings(request, from, before, searching);
+    let role_filters = resolve_role_predicates(tx, readable_all, need_sent, need_drafts, 17)?;
+    vals.extend(role_filters.extra_params);
+    let mut conds: Vec<String> = Vec::new();
     let root_placeholders = pinned_roots
         .keys()
         .enumerate()
@@ -1596,10 +1910,40 @@ fn apply_pin_order_for_conversations(
     for root in pinned_roots.keys() {
         vals.push(root.clone().into());
     }
+    conds.push(format!("cm.root IN ({root_placeholders})"));
+    if searching {
+        conds.push(search::substring_match(&format!("d.{col}")));
+    }
+    append_scalar_filter_conds(
+        q,
+        readable_all,
+        &role_filters.sent_sql,
+        &role_filters.draft_sql,
+        false,
+        need_listing_join,
+        &mut conds,
+    );
+    let prefix = if role_filters.helper_ctes.is_empty() {
+        String::from("WITH ")
+    } else {
+        format!("WITH {}, ", role_filters.helper_ctes.join(", "))
+    };
+    let where_sql = conds.join(" AND ");
     let sql = format!(
-        "{cte} SELECT listing.data,u.is_read,u.starred,u.has_attachments,u.root,u.count \
-         FROM units u JOIN message_listing listing ON listing.id=u.id \
-         WHERE u.root IN ({root_placeholders})"
+        "{prefix}eligible AS MATERIALIZED (
+            SELECT d.mail_id AS id,d.instant,d.is_read,d.starred,d.has_attachments,d.trashed,cm.root
+            FROM conversation_members cm
+            JOIN search_documents d ON d.mail_id=cm.mail_id{listing_join}
+            WHERE {where_sql}
+        ),
+        grouped AS (SELECT root,MIN(is_read) AS is_read,MAX(starred) AS starred,MAX(has_attachments) AS has_attachments FROM eligible GROUP BY root),
+        ranked AS (SELECT id,instant,root,trashed,ROW_NUMBER() OVER(PARTITION BY root ORDER BY instant DESC,id ASC) AS n FROM eligible)
+        SELECT listing.data,g.is_read,g.starred,g.has_attachments,r.root,c.count
+        FROM ranked r
+        JOIN grouped g ON g.root=r.root
+        JOIN conversation_counts c ON c.root=r.root AND c.trashed=r.trashed
+        JOIN message_listing listing ON listing.id=r.id
+        WHERE r.n=1"
     );
     let mut stmt = tx.prepare(&sql).map_err(err)?;
     let mut rows = stmt.query(params_from_iter(vals.iter())).map_err(err)?;
@@ -1687,8 +2031,14 @@ fn apply_pin_order_for_messages(
         messages.retain(|m| !pin_time.contains_key(&m.id));
         return Ok(());
     }
-    let cte = units_ex(request, false, readable_all);
-    let mut vals = bindings(request, from, before, false);
+    let searching = !request.query.search.trim().is_empty();
+    let q = &request.query;
+    let col = search::field_column(&q.search_field);
+    let (need_sent, need_drafts) = role_needs(q);
+    let mut vals = bindings(request, from, before, searching);
+    let role_filters = resolve_role_predicates(tx, readable_all, need_sent, need_drafts, 17)?;
+    vals.extend(role_filters.extra_params);
+    let mut conds: Vec<String> = Vec::new();
     let id_placeholders = pinned
         .iter()
         .enumerate()
@@ -1698,10 +2048,30 @@ fn apply_pin_order_for_messages(
     for (id, _) in &pinned {
         vals.push(id.clone().into());
     }
+    conds.push(format!("d.mail_id IN ({id_placeholders})"));
+    if searching {
+        conds.push(search::substring_match(&format!("d.{col}")));
+    }
+    let need_listing_join = !q.tag.trim().is_empty();
+    append_scalar_filter_conds(
+        q,
+        readable_all,
+        &role_filters.sent_sql,
+        &role_filters.draft_sql,
+        false,
+        need_listing_join,
+        &mut conds,
+    );
+    let prefix = if role_filters.helper_ctes.is_empty() {
+        String::new()
+    } else {
+        format!("WITH {} ", role_filters.helper_ctes.join(", "))
+    };
+    let where_sql = conds.join(" AND ");
     let sql = format!(
-        "{cte} SELECT listing.data,u.is_read,u.starred,u.has_attachments,u.root,u.count \
-         FROM units u JOIN message_listing listing ON listing.id=u.id \
-         WHERE u.id IN ({id_placeholders})"
+        "{prefix}SELECT listing.data,d.is_read,d.starred,d.has_attachments,'' AS root,1 AS count \
+         FROM search_documents d JOIN message_listing listing ON listing.id=d.mail_id \
+         WHERE {where_sql}"
     );
     let mut stmt = tx.prepare(&sql).map_err(err)?;
     let mut rows = stmt.query(params_from_iter(vals.iter())).map_err(err)?;
@@ -2356,7 +2726,7 @@ impl Store {
                     &format!("mail_page.env readable_all={readable_all} {diag_pragmas}"),
                 );
             }
-            let cte = if searching {
+            let (cte, role_extra_params) = if searching {
                 let has_unsafe_fts: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM search_documents WHERE fts_safe=0)",
@@ -2364,9 +2734,9 @@ impl Store {
                         |r| r.get(0),
                     )
                     .unwrap_or(true);
-                search_units_ex(request, true, readable_all, has_unsafe_fts)
+                search_units_ex(&tx, request, true, readable_all, has_unsafe_fts, 21)?
             } else {
-                units_ex(request, true, readable_all)
+                (units_ex(request, true, readable_all), Vec::new())
             };
             let size = request.query.limit.clamp(1, 200) as usize;
             if !searching
@@ -2393,6 +2763,7 @@ impl Store {
                 cursor.map(|c| c.id.clone()).unwrap_or_default().into(),
                 ((size + 1) as i64).into(),
             ]);
+            page_values.extend(role_extra_params);
             // Evaluate the expensive scope/grouping once. The summary row
             // survives an empty page so it still validates the anchor and total.
             let sql = format!("{cte},
@@ -2513,7 +2884,8 @@ impl Store {
                 // 覆盖率描述「本次搜索范围」：同一个范围翻到第几页答案都一样，
                 // 也不能只数当前页（那样第一页永远看着"完整"）。范围里正文
                 // 不全的邮件即使没命中正文检索，也要计入 unknown。
-                self.body_coverage(&tx, request, from, before, readable_all, revision, &fingerprint)?
+                let cov_key = coverage_scope(request)?;
+                self.body_coverage(&tx, request, from, before, readable_all, revision, &cov_key)?
             } else {
                 Coverage {
                     known: 0,
@@ -2586,56 +2958,69 @@ impl Store {
         before: Option<f64>,
         readable_all: bool,
         revision: i64,
-        fingerprint: &str,
+        cov_key: &str,
     ) -> Result<Coverage> {
         if let Some((key, cached_revision, coverage)) =
             self.coverage_cache.lock().map_err(err)?.as_ref()
         {
-            if *cached_revision == revision && key.as_str() == fingerprint {
+            if *cached_revision == revision && key.as_str() == cov_key {
                 return Ok(coverage.clone());
             }
         }
         // 覆盖率描述的是范围里"本机有没有正文"，不跟着检索词走：正文缺失的
         // 邮件本来就不可能命中正文检索，把它排除会让 unknown 永远为 0。
         // 因此这里用 searching=false 的绑定（?2/?10 为空）只保留其它筛选。
-        let mut where_sql = filtered_where_ex(false, readable_all);
-        let values = bindings(request, from, before, false);
-        // 服务器文件夹范围：原来从账号下的整张 search_documents 起步（33 万行），
-        // 逐行展开 trusted_sources 视图，夹内搜索实测 11–15 秒（应用日志里
-        // 「3 字符搜索 8.8 秒」就是这一段）。改成从本夹活跃来源的
-        // (account,folder,active,mail_id) 覆盖索引起步，把已经由成员集合表达的
-        // 文件夹 EXISTS 换成 1=1；只剩视图才有的隔离判断——readable_all 时
-        // trusted_sources 等价于 sources，所以这个替换在 readable_all 下才做。
-        // 锚点对不上就退回原 SQL：宁可慢，也不静默改语义。
-        let folder_scope = !request.query.remote_folder.trim().is_empty()
-            && !request.query.account_id.trim().is_empty()
+        // 只查询 search_documents（优先走 search_listing_meta 覆盖索引），
+        // 避免无意义地 JOIN 6GB 的 message_listing 做逐行 json_extract。
+        let q = &request.query;
+        let need_listing_join = !q.tag.trim().is_empty();
+        let (need_sent, need_drafts) = role_needs(q);
+        let mut values = bindings(request, from, before, false);
+        let role_filters = resolve_role_predicates(db, readable_all, need_sent, need_drafts, 17)?;
+        values.extend(role_filters.extra_params);
+        let folder_scope = !q.remote_folder.trim().is_empty()
+            && !q.account_id.trim().is_empty()
             && readable_all;
-        let slow_folder = "EXISTS(SELECT 1 FROM trusted_sources s WHERE s.mail_id=listing.id AND s.account_id=listing.account_id AND s.active=1 AND (s.folder=?9 OR (?13=1 AND ?14!='' AND substr(s.folder,1,length(?9||?14))=?9||?14)))";
-        // 子文件夹范围（tree+分隔符）才需要 OR 前缀；单夹必须只写 `s.folder=?9`：
-        // 带 OR 时规划器用不上 (account,folder,active,mail_id) 覆盖索引，退化成
-        // 按 active 扫 36 万行（实测 0.36 秒 vs 0.024 秒）。
-        let members_folder = if request.query.remote_folder_tree
-            && !request.query.remote_folder_delimiter.is_empty()
-        {
-            "(s.folder=?9 OR substr(s.folder,1,length(?9||?14))=?9||?14)"
+        let members_folder =
+            if q.remote_folder_tree && !q.remote_folder_delimiter.is_empty() {
+                "(s.folder=?9 OR substr(s.folder,1,length(?9||?14))=?9||?14)"
+            } else {
+                "s.folder=?9"
+            };
+        let listing_join = if need_listing_join {
+            " JOIN message_listing listing ON listing.id=d.mail_id"
         } else {
-            "s.folder=?9"
+            ""
         };
-        let from_sql = if folder_scope && where_sql.contains(slow_folder) {
-            where_sql = where_sql.replace(slow_folder, "1=1");
+        let from_sql = if folder_scope {
             format!(
                 "(SELECT DISTINCT s.mail_id AS mid FROM sources s WHERE s.account_id=?1 AND s.active=1 \
                   AND {members_folder}) m \
-                 JOIN search_documents d ON d.mail_id=m.mid \
-                 JOIN message_listing listing ON listing.id=d.mail_id"
+                 JOIN search_documents d ON d.mail_id=m.mid{listing_join}"
             )
         } else {
-            "search_documents d JOIN message_listing listing ON listing.id=d.mail_id".to_string()
+            format!("search_documents d{listing_join}")
         };
+        let mut conds: Vec<String> = Vec::new();
+        append_scalar_filter_conds(
+            q,
+            readable_all,
+            &role_filters.sent_sql,
+            &role_filters.draft_sql,
+            folder_scope,
+            need_listing_join,
+            &mut conds,
+        );
+        let prefix = if role_filters.helper_ctes.is_empty() {
+            String::new()
+        } else {
+            format!("WITH {} ", role_filters.helper_ctes.join(", "))
+        };
+        let where_sql = conds.join(" AND ");
         let coverage = db
             .query_row(
                 &format!(
-                    "SELECT COALESCE(SUM(d.body_known),0),COUNT(*)-COALESCE(SUM(d.body_known),0)
+                    "{prefix}SELECT COALESCE(SUM(d.body_known),0),COUNT(*)-COALESCE(SUM(d.body_known),0)
                      FROM {from_sql}
                      WHERE {where_sql}"
                 ),
@@ -2649,7 +3034,7 @@ impl Store {
             )
             .map_err(err)?;
         *self.coverage_cache.lock().map_err(err)? =
-            Some((fingerprint.to_string(), revision, coverage.clone()));
+            Some((cov_key.to_string(), revision, coverage.clone()));
         Ok(coverage)
     }
     #[allow(dead_code)]
@@ -5137,5 +5522,95 @@ mod tests {
         };
         let err_msg = store.save_rules(&[bad]).unwrap_err();
         assert!(err_msg.contains("admin"), "err_msg={err_msg}");
+    }
+
+    #[test]
+    fn pinned_items_promote_only_when_matching_active_search() {
+        let (_dir, store) = seed_with_distribution(40, true);
+        let db = store.db().unwrap();
+        let target_id: String = db
+            .query_row(
+                "SELECT id FROM message_listing WHERE json_extract(data,'$.subject') LIKE '稀有预算审核%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let nonmatch_id: String = db
+            .query_row(
+                "SELECT id FROM message_listing WHERE id!=?1 ORDER BY json_extract(data,'$.date') ASC LIMIT 1",
+                [&target_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store.change_mail(&target_id, "pin", "true").unwrap();
+        store.change_mail(&nonmatch_id, "pin", "true").unwrap();
+
+        for mode in [ListMode::Conversations, ListMode::Messages] {
+            // Unfiltered page promotes both pinned items to the top.
+            let mut req = request(mode, 10);
+            req.query.view = "all".into();
+            let page = store.mail_page(&req).unwrap();
+            assert!(
+                page.snapshot.messages.iter().take(2).all(|m| m.pinned),
+                "expected pinned items at top in mode={mode:?}"
+            );
+
+            // Searching for a term that matches only target_id must NOT promote nonmatch_id.
+            let mut sreq = request(mode, 10);
+            sreq.query.view = "all".into();
+            sreq.query.search = "稀有预算审核".into();
+            let spage = store.mail_page(&sreq).unwrap();
+            assert_eq!(spage.snapshot.messages.len(), 1, "mode={mode:?}");
+            assert_eq!(spage.snapshot.messages[0].id, target_id, "mode={mode:?}");
+            assert!(spage.snapshot.messages[0].pinned, "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn body_coverage_matches_scopes_and_reuses_cache_across_keywords() {
+        let (_dir, store) = seed_with_distribution(60, true);
+        let mut req1 = request(ListMode::Conversations, 20);
+        req1.query.view = "all".into();
+        req1.query.search = "稀有预算审核".into();
+        let page1 = store.mail_page(&req1).unwrap();
+        assert_eq!(
+            (page1.body_coverage.known, page1.body_coverage.unknown),
+            (40, 20)
+        );
+        let cache_key_1 = store
+            .coverage_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(k, _, _)| k.clone())
+            .unwrap();
+
+        // Changing only the search keyword hits the exact same coverage_scope key.
+        let mut req2 = request(ListMode::Conversations, 20);
+        req2.query.view = "all".into();
+        req2.query.search = "项目通知".into();
+        let page2 = store.mail_page(&req2).unwrap();
+        assert_eq!(
+            (page2.body_coverage.known, page2.body_coverage.unknown),
+            (40, 20)
+        );
+        let cache_key_2 = store
+            .coverage_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(k, _, _)| k.clone())
+            .unwrap();
+        assert_eq!(cache_key_1, cache_key_2);
+
+        // Local view contains only saved_locally=1 rows.
+        let mut lreq = request(ListMode::Conversations, 20);
+        lreq.query.view = "local".into();
+        lreq.query.search = "项目通知".into();
+        let lpage = store.mail_page(&lreq).unwrap();
+        assert_eq!(
+            (lpage.body_coverage.known, lpage.body_coverage.unknown),
+            (40, 0)
+        );
     }
 }

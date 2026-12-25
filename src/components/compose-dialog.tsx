@@ -80,6 +80,7 @@ import {
   initialComposeRect,
   persistComposeSize,
   resizeComposeRect,
+  resizeCursor,
   type ComposeWindowRect,
   type ResizeEdge,
 } from "@/lib/compose-window";
@@ -213,7 +214,12 @@ export function ComposeDialog({
     [planTime, setPlanTime] = useState(localDateTime),
     [showFormatBar, setShowFormatBar] = useState(true),
     [closePromptOpen, setClosePromptOpen] = useState(false),
+    [windowDragMode, setWindowDragMode] = useState<ResizeEdge | "move" | null>(
+      null,
+    ),
     [winRect, setWinRect] = useState<ComposeWindowRect>(initialComposeRect);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const requestCloseRef = useRef<(viaShortcut?: boolean) => void>(() => {});
   const persistence = useRef<Promise<void>>(Promise.resolve());
   const closingNow = useRef(false);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -434,6 +440,42 @@ export function ComposeDialog({
     return () => window.removeEventListener("resize", onResize);
   }, [draft]);
   useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (!native || isDemo()) return;
+    const open = !!draft;
+    void call<void>("set_compose_open", { open }).catch(() => {});
+    return () => {
+      if (open) {
+        void call<void>("set_compose_open", { open: false }).catch(() => {});
+      }
+    };
+  }, [!!draft]);
+  useEffect(() => {
+    if (!draft || !native || isDemo()) return;
+    let live = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("compose-close-requested", () => {
+          if (live) requestCloseRef.current(true);
+        }),
+      )
+      .then((stop) => {
+        if (!live) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [!!draft]);
+  useEffect(() => {
     if (!value?.accountId || value.signature?.accountId === value.accountId)
       return;
     setSignatureError("");
@@ -543,61 +585,98 @@ export function ComposeDialog({
       return { ...current, [target]: next };
     });
   }
+  function beginWindowDrag(
+    mode: ResizeEdge | "move",
+    event: React.PointerEvent<HTMLDivElement>,
+    onDragMove: (dx: number, dy: number) => void,
+    onDragEnd?: () => void,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    dragCleanupRef.current?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const handleEl = event.currentTarget;
+    const pointerId = event.pointerId;
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // ignore if capture unavailable (e.g. jsdom / synthetic events)
+    }
+    document.body.classList.add("compose-window-dragging");
+    setWindowDragMode(mode);
+    let finished = false;
+    const onMove = (ev: PointerEvent) => {
+      if (finished) return;
+      onDragMove(ev.clientX - startX, ev.clientY - startY);
+    };
+    const cleanup = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      try {
+        if (handleEl.hasPointerCapture?.(pointerId)) {
+          handleEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      document.body.classList.remove("compose-window-dragging");
+      setWindowDragMode(null);
+      if (dragCleanupRef.current === forceCancel) {
+        dragCleanupRef.current = null;
+      }
+      if (commit) onDragEnd?.();
+    };
+    const onUp = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const forceCancel = () => cleanup(false);
+    dragCleanupRef.current = forceCancel;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+  }
   function startWindowMove(event: React.PointerEvent<HTMLDivElement>) {
-    if (expanded || event.button !== 0) return;
+    if (!isFloating || event.button !== 0) return;
     if (
       (event.target as HTMLElement).closest(
         "button, input, select, textarea, [role='button']",
       )
     )
       return;
-    event.preventDefault();
-    const startX = event.clientX;
-    const startY = event.clientY;
     const origin = winRect;
-    const onMove = (ev: PointerEvent) => {
+    beginWindowDrag("move", event, (dx, dy) => {
       setWinRect(
         clampComposeRect({
           ...origin,
-          x: origin.x + (ev.clientX - startX),
-          y: origin.y + (ev.clientY - startY),
+          x: origin.x + dx,
+          y: origin.y + dy,
         }),
       );
-    };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    });
   }
   function startWindowResize(
     edge: ResizeEdge,
     event: React.PointerEvent<HTMLDivElement>,
   ) {
-    if (expanded || event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const startX = event.clientX;
-    const startY = event.clientY;
+    if (!isFloating || event.button !== 0) return;
     const origin = winRect;
     let latestRect = origin;
-    const onMove = (ev: PointerEvent) => {
-      latestRect = resizeComposeRect(
-        origin,
-        edge,
-        ev.clientX - startX,
-        ev.clientY - startY,
-      );
-      setWinRect(latestRect);
-    };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      persistComposeSize(latestRect.width, latestRect.height);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    beginWindowDrag(
+      edge,
+      event,
+      (dx, dy) => {
+        latestRect = resizeComposeRect(origin, edge, dx, dy);
+        setWinRect(latestRect);
+      },
+      () => {
+        persistComposeSize(latestRect.width, latestRect.height);
+      },
+    );
   }
   const attachmentReminder = useMemo(
     () => (value ? detectAttachmentReminder(value) : null),
@@ -684,6 +763,7 @@ export function ComposeDialog({
     }
     void close(viaShortcut ? "keep" : "save");
   }
+  requestCloseRef.current = requestClose;
   async function valid() {
     if (imageBusy.current) {
       toast.error(t("compose.bodyImagesLoadingWaitSending"));
@@ -1154,14 +1234,18 @@ export function ComposeDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.repeat) return;
       if (interactionLocked.current) return;
-      if (
-        document.querySelector(
-          '[role="alertdialog"], [role="menu"], [role="listbox"]',
-        )
-      )
-        return;
       const action = composeShortcut(event);
       if (!action) return;
+      const overlayOpen = !!document.querySelector(
+        '[role="alertdialog"], [role="menu"], [role="listbox"]',
+      );
+      if (action === "close") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!overlayOpen) requestClose(true);
+        return;
+      }
+      if (overlayOpen) return;
       if (action === "send") {
         const current = latest.current;
         if (
@@ -1209,13 +1293,10 @@ export function ComposeDialog({
           if (next) requestAnimationFrame(() => document.getElementById("cc")?.focus());
           return next;
         });
-      } else if (action === "close") {
-        event.preventDefault();
-        requestClose(true);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   });
   async function attach() {
     if (!native || isDemo()) {
@@ -1258,8 +1339,6 @@ export function ComposeDialog({
         top: `${winRect.y}px`,
         width: `${winRect.width}px`,
         height: `${winRect.height}px`,
-        translate: "none",
-        transform: "none",
       } as React.CSSProperties)
     : undefined;
   return (
@@ -1271,7 +1350,9 @@ export function ComposeDialog({
       }}
     >
       <DialogContent
+        floating={isFloating}
         showOverlay={false}
+        data-tauri-drag-region="false"
         style={floatingStyle}
         className={`compose-workspace compose-apple-window${isFloating ? " compose-floating" : ""}${expanded ? " compose-expanded" : ""}`}
         showCloseButton={false}
@@ -1299,13 +1380,21 @@ export function ComposeDialog({
           }
         }}
       >
-        {!expanded && (
+        {windowDragMode && (
+          <div
+            className="compose-drag-shield"
+            style={{ cursor: resizeCursor(windowDragMode) }}
+            aria-hidden="true"
+          />
+        )}
+        {isFloating && (
           <>
             {(["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const).map(
               (edge) => (
                 <div
                   key={edge}
                   data-resize-edge={edge}
+                  data-tauri-drag-region="false"
                   className={`compose-resize-handle compose-resize-handle-${edge}`}
                   onPointerDown={(e) => startWindowResize(edge, e)}
                 />

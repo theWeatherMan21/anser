@@ -16,6 +16,25 @@ export interface ComposeWindowRect {
 
 export type ResizeEdge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
+export function resizeCursor(mode: ResizeEdge | "move"): string {
+  switch (mode) {
+    case "n":
+    case "s":
+      return "ns-resize";
+    case "e":
+    case "w":
+      return "ew-resize";
+    case "nw":
+    case "se":
+      return "nwse-resize";
+    case "ne":
+    case "sw":
+      return "nesw-resize";
+    case "move":
+      return "grabbing";
+  }
+}
+
 export function clampComposeRect(
   rect: ComposeWindowRect,
   viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -96,10 +115,18 @@ export function resizeComposeRect(
   let { x, y, width, height } = start;
 
   if (edge.includes("e")) {
-    width = Math.min(maxWidth, Math.max(MIN_WIDTH, start.width + dx));
+    const rightCap = Math.min(
+      maxWidth,
+      Math.max(MIN_WIDTH, viewportWidth - 12 - start.x),
+    );
+    width = Math.min(rightCap, Math.max(MIN_WIDTH, start.width + dx));
   }
   if (edge.includes("s")) {
-    height = Math.min(maxHeight, Math.max(MIN_HEIGHT, start.height + dy));
+    const bottomCap = Math.min(
+      maxHeight,
+      Math.max(MIN_HEIGHT, viewportHeight - 12 - start.y),
+    );
+    height = Math.min(bottomCap, Math.max(MIN_HEIGHT, start.height + dy));
   }
   if (edge.includes("w")) {
     const right = start.x + start.width;
