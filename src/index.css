@@ -2836,8 +2836,6 @@ kbd {
 }
 .compose-workspace {
   container: compose / inline-size;
-  width: calc(100vw - 64px) !important;
-  max-width: 1160px !important;
   top: calc(50% + var(--window-titlebar-height) / 2);
   height: min(860px, calc(100dvh - var(--window-titlebar-height) - 64px));
   display: grid !important;
@@ -2849,6 +2847,10 @@ kbd {
   background: transparent;
   box-shadow: none;
 }
+.compose-workspace:not(.compose-floating) {
+  width: calc(100vw - 64px) !important;
+  max-width: 1160px !important;
+}
 .compose-workspace:has(.compose-assistant-host > *) {
   max-width: 1512px !important;
   grid-template-columns: minmax(0, 1fr) clamp(17rem, 28%, 21.25rem);
@@ -2859,10 +2861,12 @@ kbd {
 }
 .compose-workspace.compose-apple-window {
   max-width: calc(100vw - 24px) !important;
-  max-height: calc(100dvh - 40px);
+  max-height: calc(100dvh - var(--window-titlebar-height) - 12px);
 }
-.compose-workspace.compose-apple-window:not(.compose-expanded):not(:has(.compose-assistant-host > *)):not(:has(.compose-preview-panel)) {
-  max-width: none !important;
+.compose-workspace.compose-apple-window.compose-floating {
+  translate: none !important;
+  transform: none !important;
+  max-width: calc(100vw - 24px) !important;
 }
 .compose-workspace.compose-apple-window .compose-dialog {
   padding-top: 12px;
@@ -3172,7 +3176,7 @@ kbd {
   padding: 12px 0 0;
 }
 @media (max-width: 760px) {
-  .compose-workspace {
+  .compose-workspace:not(.compose-floating) {
     width: calc(100vw - 24px) !important;
     height: calc(100dvh - var(--window-titlebar-height) - 24px);
     max-height: calc(100dvh - var(--window-titlebar-height) - 24px);
@@ -3431,6 +3435,8 @@ kbd {
   align-items: center;
   gap: 4px 5px;
   min-height: 28px;
+  max-height: 92px;
+  overflow-y: auto;
   padding: 2px 4px;
   border-radius: 6px;
   cursor: text;

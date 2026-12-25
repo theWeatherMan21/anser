@@ -3,6 +3,16 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 21.1（修复写信浮窗偏移出屏、无法横向缩放、重复公司名胶囊与未编辑草稿提示）
+
+- **修复写信浮窗偏移到左上角屏幕外及无法横向拖拉缩放**（`src/components/compose-dialog.tsx`、`src/index.css`、`src/lib/compose-window.ts`）：
+  - 根因一：Tailwind v4 的 `translate-x-[-50%] translate-y-[-50%]` 编译为独立 CSS 属性 `translate: -50% -50%`，仅设置 `transform: none` 无法覆盖，导致按 `(x, y)` 定位的浮窗又被向左上方多偏移半个宽高，顶部与左侧被裁出屏幕。现为浮窗态增加 `.compose-floating` 并显式设置 `translate: none !important; transform: none !important;`，且 `MIN_TOP = 40px` 避免触碰 macOS 红绿灯标题栏。
+  - 根因二：旧 `.compose-workspace` 的 `width: calc(100vw - 64px) !important` 优先级高于内联 `style.width`，导致默认宽度拉满整屏且左右边框拖动缩放失效。现限定仅非浮窗态生效，浮窗态可自由 8 向调整尺寸并持久化。
+- **修复同公司多名收件人显示名重复与多行溢出**（`src/components/recipient-input.tsx`、`src/index.css`）：
+  - 同一栏内多个收件人显示名完全相同时（如多位同事头里都写 `WINPAX GLOBAL LOGISTICS CO. LTD`），自动改以各自邮箱展示（悬停仍显示完整姓名与邮箱）；`.recipient-input` 增加 `max-height: 92px; overflow-y: auto` 防止全部回复大量收件人挤占正文编辑区。
+- **修复未编辑回信窗口底部常驻「正在保存草稿…」**（`src/components/compose-dialog.tsx`）：仅在真正触发自动保存时展示保存中状态。
+- **验证通过**：`check-ui.mjs`、`check-i18n.mjs`、`tsc -b`、`compose-dialog.test.tsx` **17/17**、`compose-forward-files.test.tsx` **6/6**、`recipient-input.test.tsx` **4/4**。
+
 ## 2026-12-24 · Batch 21（Apple Mail 地址胶囊、自由缩放无遮罩写信窗口与 `Alt+W` 草稿询问、单封历史折叠、35.8 万封搜索提速与往来通讯录自动收录）
 
 - **收件人 / 抄送 / 密送 Apple Mail 式蓝底地址胶囊**（`src/components/recipient-input.tsx`、`src/index.css`、`src/components/recipient-input.test.tsx`）：

@@ -161,6 +161,7 @@ export function ComposeDialog({
     useConfirmation();
   const [value, setValue] = useState<Compose | null>(null),
     [saved, setSaved] = useState(false),
+    [savingDraft, setSavingDraft] = useState(false),
     [sending, setSending] = useState(false),
     [closing, setClosing] = useState(false),
     [extra, setExtra] = useState(false);
@@ -411,6 +412,7 @@ export function ComposeDialog({
     setWinRect(initialComposeRect());
     setMarkdownSource(false);
     setSaved(false);
+    setSavingDraft(false);
     setSignatureError("");
     setForwardError("");
     setForwardLoading(false);
@@ -488,14 +490,24 @@ export function ComposeDialog({
   useEffect(() => {
     if (!value || sending || closing) return;
     setSaved(false);
-    if (!hasDraftContent(value) || !userEditedRef.current) return;
+    if (!hasDraftContent(value) || !userEditedRef.current) {
+      setSavingDraft(false);
+      return;
+    }
+    setSavingDraft(true);
     const snapshot = value;
     const t = setTimeout(() => {
       void persist(async () => {
         if (closingNow.current || latest.current?.id !== snapshot.id) return;
         await call("save_draft", { draft: snapshot });
-        if (latest.current === snapshot && !closingNow.current) setSaved(true);
-      }).catch((e) => toast.error(String(e)));
+        if (latest.current === snapshot && !closingNow.current) {
+          setSavingDraft(false);
+          setSaved(true);
+        }
+      }).catch((e) => {
+        if (latest.current?.id === snapshot.id) setSavingDraft(false);
+        toast.error(String(e));
+      });
     }, 600);
     autosaveTimer.current = t;
     return () => {
@@ -1239,16 +1251,17 @@ export function ComposeDialog({
     }
   }
   const hasSidePanel = deliveryPreview || (assistantHost?.childElementCount ?? 0) > 0;
-  const floatingStyle =
-    !expanded && !hasSidePanel
-      ? ({
-          left: `${winRect.x}px`,
-          top: `${winRect.y}px`,
-          width: `${winRect.width}px`,
-          height: `${winRect.height}px`,
-          transform: "none",
-        } as React.CSSProperties)
-      : undefined;
+  const isFloating = !expanded && !hasSidePanel;
+  const floatingStyle = isFloating
+    ? ({
+        left: `${winRect.x}px`,
+        top: `${winRect.y}px`,
+        width: `${winRect.width}px`,
+        height: `${winRect.height}px`,
+        translate: "none",
+        transform: "none",
+      } as React.CSSProperties)
+    : undefined;
   return (
     <Dialog
       open={!!draft}
@@ -1260,7 +1273,7 @@ export function ComposeDialog({
       <DialogContent
         showOverlay={false}
         style={floatingStyle}
-        className={`compose-workspace compose-apple-window ${expanded ? "compose-expanded" : ""}`}
+        className={`compose-workspace compose-apple-window${isFloating ? " compose-floating" : ""}${expanded ? " compose-expanded" : ""}`}
         showCloseButton={false}
         onInteractOutside={(e) => e.preventDefault()}
         onPointerDownOutside={(e) => e.preventDefault()}
@@ -2017,7 +2030,9 @@ export function ComposeDialog({
                       ? t("compose.emptyMessagesNotSaved")
                       : saved
                         ? t("compose.draftSaved")
-                        : t("compose.savingDraft")}
+                        : savingDraft
+                          ? t("compose.savingDraft")
+                          : ""}
                 </span>
                 {isDemo() && <small>{t("compose.demoModeNotSend")}</small>}
               </div>

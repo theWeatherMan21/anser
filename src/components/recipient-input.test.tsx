@@ -153,3 +153,29 @@ it("tokenizes typed addresses on Enter/blur, selects on first Backspace, removes
   expect(host.querySelectorAll(".recipient-token")).toHaveLength(0);
   expect(input.value).toBe("first@example.com");
 });
+
+it("disambiguates multiple recipients that share the same display name by showing their emails", async () => {
+  const dupHost = document.createElement("div");
+  document.body.append(dupHost);
+  const dupRoot = createRoot(dupHost);
+  try {
+    await act(async () =>
+      dupRoot.render(
+        <RecipientInput
+          id="dup-test"
+          value='"ACME CORP" <alice@acme.test>, "ACME CORP" <bob@acme.test>, "Unique Name" <carol@acme.test>'
+          onChange={() => {}}
+          suggestions={[]}
+        />,
+      ),
+    );
+    expect(
+      [...dupHost.querySelectorAll(".recipient-token-label")].map(
+        (n) => n.textContent,
+      ),
+    ).toEqual(["alice@acme.test", "bob@acme.test", "Unique Name"]);
+  } finally {
+    await act(async () => dupRoot.unmount());
+    dupHost.remove();
+  }
+});

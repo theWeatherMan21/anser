@@ -3,6 +3,7 @@ import type { Compose } from "./types";
 const WINDOW_SIZE_KEY = "anser-compose-window-size";
 const MIN_WIDTH = 480;
 const MIN_HEIGHT = 400;
+const MIN_TOP = 40;
 const DEFAULT_WIDTH = 760;
 const DEFAULT_HEIGHT = 660;
 
@@ -21,16 +22,16 @@ export function clampComposeRect(
   viewportHeight = typeof window !== "undefined" ? window.innerHeight : 860,
 ): ComposeWindowRect {
   const maxWidth = Math.max(MIN_WIDTH, viewportWidth - 24);
-  const maxHeight = Math.max(MIN_HEIGHT, viewportHeight - 40);
+  const maxHeight = Math.max(MIN_HEIGHT, viewportHeight - MIN_TOP - 12);
   const width = Math.min(maxWidth, Math.max(MIN_WIDTH, Math.round(rect.width)));
   const height = Math.min(
     maxHeight,
     Math.max(MIN_HEIGHT, Math.round(rect.height)),
   );
   const maxX = Math.max(12, viewportWidth - width - 12);
-  const maxY = Math.max(28, viewportHeight - height - 12);
+  const maxY = Math.max(MIN_TOP, viewportHeight - height - 12);
   const x = Math.min(maxX, Math.max(12, Math.round(rect.x)));
-  const y = Math.min(maxY, Math.max(28, Math.round(rect.y)));
+  const y = Math.min(maxY, Math.max(MIN_TOP, Math.round(rect.y)));
   return { width, height, x, y };
 }
 
@@ -91,7 +92,7 @@ export function resizeComposeRect(
   viewportHeight = typeof window !== "undefined" ? window.innerHeight : 860,
 ): ComposeWindowRect {
   const maxWidth = Math.max(MIN_WIDTH, viewportWidth - 24);
-  const maxHeight = Math.max(MIN_HEIGHT, viewportHeight - 40);
+  const maxHeight = Math.max(MIN_HEIGHT, viewportHeight - MIN_TOP - 12);
   let { x, y, width, height } = start;
 
   if (edge.includes("e")) {
@@ -112,7 +113,7 @@ export function resizeComposeRect(
   if (edge.includes("n")) {
     const bottom = start.y + start.height;
     const nextHeight = Math.min(
-      Math.min(maxHeight, bottom - 28),
+      Math.min(maxHeight, bottom - MIN_TOP),
       Math.max(MIN_HEIGHT, start.height - dy),
     );
     height = nextHeight;

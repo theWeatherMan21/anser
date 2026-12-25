@@ -242,6 +242,15 @@ export function RecipientInput({
     ] as const
   ).filter((item) => item.target !== fieldName);
 
+  const duplicateNames = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const chip of chips) {
+    if (!hasAddressName(chip)) continue;
+    const key = chip.name.trim().toLowerCase();
+    if (seenNames.has(key)) duplicateNames.add(key);
+    else seenNames.add(key);
+  }
+
   return (
     <Popover open={open && options.length > 0} onOpenChange={setOpen}>
       <PopoverAnchor asChild>
@@ -291,7 +300,11 @@ export function RecipientInput({
           }}
         >
           {chips.map((addr, index) => {
-            const label = hasAddressName(addr) ? addr.name : addr.email;
+            const label =
+              hasAddressName(addr) &&
+              !duplicateNames.has(addr.name.trim().toLowerCase())
+                ? addr.name
+                : addr.email;
             const selected = selectedIndex === index;
             return (
               <span

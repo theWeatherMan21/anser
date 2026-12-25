@@ -668,6 +668,17 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
   it("renders modeless resizable Apple Mail compose window without dimmed overlay and handles Alt+W draft prompt", async () => {
     // No dimmed modal backdrop / spotlight highlight
     expect(document.querySelector('[data-slot="dialog-overlay"]')).toBeNull();
+    // Floating window explicitly disables Tailwind v4 translate-x/y(-50%) so it never shifts off-screen
+    const workspace = document.querySelector<HTMLElement>(".compose-workspace")!;
+    expect(workspace.classList.contains("compose-floating")).toBe(true);
+    expect(workspace.style.translate).toBe("none");
+    expect(Number.parseInt(workspace.style.top, 10)).toBeGreaterThanOrEqual(40);
+    expect(Number.parseInt(workspace.style.left, 10)).toBeGreaterThanOrEqual(12);
+    expect(Number.parseInt(workspace.style.width, 10)).toBeGreaterThanOrEqual(480);
+    // Untouched reply/compose window must not get stuck displaying "正在保存草稿…"
+    expect(document.querySelector(".compose-footer")?.textContent).not.toContain(
+      "正在保存草稿",
+    );
     // All 8 edge/corner resize handles are present
     expect(document.querySelectorAll("[data-resize-edge]")).toHaveLength(8);
 
