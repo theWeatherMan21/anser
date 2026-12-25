@@ -3744,4 +3744,30 @@ describe("message row context menu", () => {
       ?.textContent?.trim();
     expect(updatedPreview).toContain("DG surcharge USD400/TEU");
   });
+
+  it("defaults new search to whole account and preserves search text when clicking a folder to narrow scope", async () => {
+    await click(nav("星标邮件"));
+    expect(host.querySelector(".list-heading h1")?.textContent).toBe("星标邮件");
+    const searchInput = host.querySelector<HTMLInputElement>(
+      'input[aria-label="搜索邮件"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(searchInput, "invoice");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 220));
+    });
+    // Starting a search switches from 星标邮件 to 全部邮件 (whole-account search)
+    expect(host.querySelector(".list-heading h1")?.textContent).toBe("全部邮件");
+    expect(searchInput.value).toBe("invoice");
+
+    // Clicking a folder while searching preserves the search text and narrows scope
+    await click(nav("本地存档"));
+    expect(host.querySelector(".list-heading h1")?.textContent).toBe("本地存档");
+    expect(searchInput.value).toBe("invoice");
+  });
 });

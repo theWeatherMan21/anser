@@ -1263,9 +1263,28 @@ export default function App({
     if (search === queryRef.current.search) return;
     const timer = setTimeout(
       () =>
-        setQuery((q) =>
-          q.search === search ? q : { ...q, search, limit: 200 },
-        ),
+        setQuery((q) => {
+          if (q.search === search) return q;
+          const prev = q.search.trim();
+          const next = search.trim();
+          if (!prev && next) {
+            // Entering a new search defaults to whole-account search (clears active folder filter).
+            return {
+              ...q,
+              view: "all",
+              folder: "",
+              remoteFolder: "",
+              remoteFolderTree: false,
+              remoteFolderDelimiter: "",
+              tag: "",
+              unreadOnly: false,
+              excludeSent: true,
+              search,
+              limit: 200,
+            };
+          }
+          return { ...q, search, limit: 200 };
+        }),
       140,
     );
     return () => clearTimeout(timer);
@@ -1974,13 +1993,15 @@ export default function App({
     remoteFolderTree = false,
     remoteFolderDelimiter = "",
     tag = "",
+    clearSearch = false,
   ) {
     ++notificationGeneration.current;
     setNotificationToken(null);
     setNotificationSelected(null);
     notificationReading.current = "";
+    const activeSearch = clearSearch ? "" : search.trim();
     setPage("mail");
-    setSearch("");
+    if (!activeSearch) setSearch("");
     setSelected("");
     setChecked([]);
     setQuery({
@@ -1991,7 +2012,7 @@ export default function App({
       remoteFolderTree,
       remoteFolderDelimiter,
       tag,
-      search: "",
+      search: activeSearch,
       limit: 200,
       unreadOnly: false,
       excludeSent: !tag,
@@ -2004,7 +2025,16 @@ export default function App({
     )
       ? activityScope.accountId
       : "";
-    navigate(activityScope.direction === "sent" ? "sent" : "all", accountId);
+    navigate(
+      activityScope.direction === "sent" ? "sent" : "all",
+      accountId,
+      "",
+      "",
+      false,
+      "",
+      "",
+      true,
+    );
     setQuery((current) => ({
       ...current,
       ...activityDayBounds(day),
@@ -4410,7 +4440,6 @@ export default function App({
                     <div
                       className="sync-overlay-totals"
                       title={
-                        !syncProgress.totals_pending &&
                         syncProgress.all_server_total > 0
                           ? t("app.syncTotals", {
                               value0:
@@ -4428,8 +4457,7 @@ export default function App({
                             : t("app.syncTotalsPending")
                       }
                     >
-                      {!syncProgress.totals_pending &&
-                      syncProgress.all_server_total > 0
+                      {syncProgress.all_server_total > 0
                         ? t("app.syncTotals", {
                             value0:
                               syncProgress.all_local_total.toLocaleString(),

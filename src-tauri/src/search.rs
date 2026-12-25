@@ -24,7 +24,9 @@ pub fn initialize(db: &Connection) -> Result<()> {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS search_local_time ON search_documents(saved_locally,trashed,instant DESC,mail_id);
              CREATE INDEX IF NOT EXISTS search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);
-             CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;",
+             CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;
+             CREATE INDEX IF NOT EXISTS search_starred_active ON search_documents(instant DESC,mail_id,account_id) WHERE starred=1 AND trashed=0;
+             CREATE INDEX IF NOT EXISTS search_trashed_time ON search_documents(instant DESC,mail_id,account_id) WHERE trashed=1;",
         )
         .map_err(err)?;
         return tx.commit().map_err(err);
@@ -54,6 +56,8 @@ pub fn initialize(db: &Connection) -> Result<()> {
         CREATE INDEX search_local_time ON search_documents(saved_locally,trashed,instant DESC,mail_id);
         CREATE INDEX search_listing_meta ON search_documents(mail_id,account_id,instant,is_read,starred,trashed,has_attachments,saved_locally,local_folder,body_known,size);
         CREATE INDEX search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;
+        CREATE INDEX search_starred_active ON search_documents(instant DESC,mail_id,account_id) WHERE starred=1 AND trashed=0;
+        CREATE INDEX search_trashed_time ON search_documents(instant DESC,mail_id,account_id) WHERE trashed=1;
         CREATE INDEX search_unindexable ON search_documents(rowid) WHERE fts_safe=0;
         CREATE VIRTUAL TABLE search_fts USING fts5(all_text,content='search_documents',content_rowid='rowid',tokenize='trigram');
         CREATE VIEW search_source AS WITH projected AS (SELECT id AS mail_id,account_id,

@@ -78,7 +78,7 @@ import {
   clampComposeRect,
   composeDirtyFingerprint,
   initialComposeRect,
-  persistComposeSize,
+  persistComposeRect,
   resizeComposeRect,
   resizeCursor,
   type ComposeWindowRect,
@@ -652,15 +652,22 @@ export function ComposeDialog({
     )
       return;
     const origin = winRect;
-    beginWindowDrag("move", event, (dx, dy) => {
-      setWinRect(
-        clampComposeRect({
+    let latestRect = origin;
+    beginWindowDrag(
+      "move",
+      event,
+      (dx, dy) => {
+        latestRect = clampComposeRect({
           ...origin,
           x: origin.x + dx,
           y: origin.y + dy,
-        }),
-      );
-    });
+        });
+        setWinRect(latestRect);
+      },
+      () => {
+        persistComposeRect(latestRect);
+      },
+    );
   }
   function startWindowResize(
     edge: ResizeEdge,
@@ -677,7 +684,7 @@ export function ComposeDialog({
         setWinRect(latestRect);
       },
       () => {
-        persistComposeSize(latestRect.width, latestRect.height);
+        persistComposeRect(latestRect);
       },
     );
   }

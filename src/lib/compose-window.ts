@@ -59,18 +59,31 @@ export function initialComposeRect(): ComposeWindowRect {
   const vh = typeof window !== "undefined" ? window.innerHeight : 860;
   let width = DEFAULT_WIDTH;
   let height = DEFAULT_HEIGHT;
+  let x: number | undefined;
+  let y: number | undefined;
   try {
     const raw =
       typeof localStorage !== "undefined"
         ? localStorage.getItem(WINDOW_SIZE_KEY)
         : null;
     if (raw) {
-      const parsed = JSON.parse(raw) as { width?: number; height?: number };
+      const parsed = JSON.parse(raw) as {
+        width?: number;
+        height?: number;
+        x?: number;
+        y?: number;
+      };
       if (typeof parsed.width === "number" && Number.isFinite(parsed.width)) {
         width = parsed.width;
       }
       if (typeof parsed.height === "number" && Number.isFinite(parsed.height)) {
         height = parsed.height;
+      }
+      if (typeof parsed.x === "number" && Number.isFinite(parsed.x)) {
+        x = parsed.x;
+      }
+      if (typeof parsed.y === "number" && Number.isFinite(parsed.y)) {
+        y = parsed.y;
       }
     }
   } catch {
@@ -80,8 +93,8 @@ export function initialComposeRect(): ComposeWindowRect {
     {
       width,
       height,
-      x: Math.round((vw - width) / 2),
-      y: Math.round(Math.max(36, (vh - height) / 2)),
+      x: x ?? Math.round((vw - width) / 2),
+      y: y ?? Math.round(Math.max(MIN_TOP, (vh - height) / 2)),
     },
     vw,
     vh,
@@ -89,12 +102,43 @@ export function initialComposeRect(): ComposeWindowRect {
   return clamped;
 }
 
-export function persistComposeSize(width: number, height: number) {
+export function persistComposeRect(rect: ComposeWindowRect) {
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(
         WINDOW_SIZE_KEY,
-        JSON.stringify({ width: Math.round(width), height: Math.round(height) }),
+        JSON.stringify({
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
+        }),
+      );
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function persistComposeSize(width: number, height: number) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      let existing: { x?: number; y?: number } = {};
+      const raw = localStorage.getItem(WINDOW_SIZE_KEY);
+      if (raw) {
+        try {
+          existing = JSON.parse(raw) as { x?: number; y?: number };
+        } catch {
+          existing = {};
+        }
+      }
+      localStorage.setItem(
+        WINDOW_SIZE_KEY,
+        JSON.stringify({
+          ...existing,
+          width: Math.round(width),
+          height: Math.round(height),
+        }),
       );
     }
   } catch {

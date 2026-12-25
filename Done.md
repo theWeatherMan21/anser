@@ -3,6 +3,26 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-25 · Batch 22（整账户同步进度统计、默认全账户搜索+点夹收窄、写信浮窗位置记忆、未读切换与全栈性能大优化）
+
+- **同步提示窗显示整账户「已同步 / IMAP 服务器总量」且计数不换行**（`src-tauri/src/network.rs`、`src-tauri/src/store.rs`、`src-tauri/src/lib.rs`、`src/App.tsx`、`src/index.css`）：
+  - 根因：空 IMAP 文件夹（如草稿箱/`Notes`）在 `EXISTS=0` 早退时未写入 `server-total:<acc>:<folder>=0`，导致 `totals_pending` 常驻为真，界面退回单文件夹数；且 `sync_progress_totals` 每 5 秒全扫 38.9 万行 `sources`（`318.8ms`）。
+  - 修复：空夹写入 `server-total=0`；`SyncProgress` 携带 `account_id` 并按当前同步账号计算整账户总量（同时在 `increment_folder_local` 实时累加 `all_local_total`）；新增 `sync_totals_cache` 按 `(query_revision, account_id, server_totals_fp)` 缓存（**318.8ms → <0.01ms**），既有更新零滞后又免去重复扫描；`src/App.tsx` 优先显示整账户总量且保留顶部当前文件夹名，`.sync-overlay-text > span:last-child` 加 `white-space: nowrap` 避免 `12 / 13` 折行。
+- **默认全账户搜索 + 输入后点击文件夹收窄为精准夹内搜索**（`src/App.tsx`）：
+  - 输入新搜索词时自动切换至全账户范围（保留 `accountId`，清空原 `remoteFolder`/`folder`/`tag`/`unreadOnly`）；修改已有搜索词时保留当前范围。
+  - 点击侧栏任意文件夹/视图时若搜索框非空，保留搜索词并携带至目标文件夹精准筛选。
+- **写信浮窗记忆上次位置与尺寸**（`src/lib/compose-window.ts`、`src/components/compose-dialog.tsx`）：
+  - `localStorage` 持久化字段扩展为 `{ width, height, x, y }`，移动与缩放结束均自动落盘，重新打开按视口限幅恢复上次位置与尺寸，不再重置居中。
+- **未读切换 `10.7s → <5ms` 与全栈性能全面提速（不升 `SCHEMA_VERSION`）**（`src-tauri/src/search.rs`、`src-tauri/src/store.rs`、`src-tauri/src/local_folders.rs`、`src-tauri/src/paging.rs`）：
+  - 新增轻量部分覆盖索引 `search_starred_active`（`WHERE starred=1 AND trashed=0`）与 `search_trashed_time`（`WHERE trashed=1`），并在启动延迟索引检测中补齐。
+  - `local_folders::merged_names` 将 `!= '全部存档'` 改为 `< '全部存档' UNION > '全部存档'`，实库 **`550ms` → `0.06ms`（9,000× 提速）**。
+  - 新增 `is_selective_filter_scope` 与 `conv_filtered_reps_and_total`：未读/星标/废纸篓/本地存档/已发送视图直接走部分索引（跳过 35.8 万行 `message_listing` 关联与 `CASE ?4` 全扫）并在 `<= 20,000` 候选时一次遍历同步算出精确总数（实库未读 847 行 **`10,749ms → 3.4ms`**）；`conv_aggregate` 与 `compute_conv_total` 同步去除无标签时的 `message_listing` 关联。
+  - `body_coverage` 新增 `all - sent` 减法快路径（`exclude_sent=true` 实库 **`391–2,113ms → 21.1ms`**），并使用 `IN (...)` 避免触发 SQLite 500 项 `UNION` 上限。
+  - `search_units_ex` 新增自适应夹优先检索（`<= 25,000` 封的文件夹先取夹内成员再与 FTS 交集，实库 `The Great Baltic` 搜 `booking` **`480ms → 17.8ms`**、搜 `winpax` **`1,946ms → 216.7ms`**）。
+- **验证通过（零警告、零失败）**：
+  - Rust：`cargo check --all-targets` **0 警告**；`paging::tests` **38/38**（7 ignored，含筛选视图、减法覆盖率与夹优先搜索新测试）、`store::progress_count_tests` **22/22**（含单账户缓存新测试）、`mcp_stdio` **1/1**。
+  - 前端：`check-ui.mjs`、`check-i18n.mjs`（2,417 键）、`tsc -b` 0 错误；`compose-dialog.test.tsx` **20/20**（含位置与尺寸记忆）、`preview-backfill.test.tsx` **1/1**、`App.test.tsx` **105/105**（含全账户搜索与点夹收窄）。
+
 ## 2026-12-25 · Batch 21.4（Apple Mail 紧凑写信头部与单行可折叠格式工具栏）
 
 - **对标 Apple Mail 紧凑重构收/发/抄写信头部**（`src/components/compose-dialog.tsx`、`src/components/recipient-input.tsx`、`src/index.css`）：

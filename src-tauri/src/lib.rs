@@ -1543,9 +1543,10 @@ async fn sync_progress(state: tauri::State<'_, AppState>) -> Result<network::Syn
 }
 fn sync_progress_inner(store: &crate::store::Store) -> network::SyncProgress {
     let mut progress = network::sync_progress();
+    let target_account = (!progress.account_id.is_empty()).then_some(progress.account_id.as_str());
     // 知澜 912：两边必须来自同一读快照，且要判断统计是否完整——
     // 有账号还没刷新（没写 server-total 键）时部分合计不能当全量。
-    match store.sync_progress_totals() {
+    match store.sync_progress_totals_for_account(target_account) {
         Ok(totals) => {
             progress.all_local_total = totals.local_count;
             progress.all_server_total = totals.server_total;

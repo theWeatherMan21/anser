@@ -1609,6 +1609,7 @@ fn sync_imap_scope_core<T: std::io::Read + Write>(
     let mut server_mail_total: u32 = 0;
     let folder_count = folders.len() as u32;
     if only.is_none() && folder_count > 0 {
+        set_sync_account(&a.id);
         begin_folder_progress("", 0, folder_count);
     }
     for (position, folder) in folders.into_iter().enumerate() {
@@ -1742,6 +1743,8 @@ fn sync_imap_scope_core<T: std::io::Read + Write>(
                     "{} 文件夹「{folder}」目录为空（EXISTS={exists}，UID SEARCH 0 项），来源对齐为空",
                     a.email
                 ))?;
+                let _ = store.set_setting(&format!("server-total:{}:{}", a.id, folder), "0");
+                let _ = store.clear_setting(&format!("server-total:{folder}"));
                 store.reconcile_folder(&a.id, &folder, &[])?;
                 return store.restore_folder_trust(a, &folder);
             }
@@ -8379,6 +8382,8 @@ const FULL_PARALLEL_MAX_CONNS: usize = 8;
 /// the UI through the `sync_progress` command.
 #[derive(Clone, serde::Serialize)]
 pub struct SyncProgress {
+    #[serde(default)]
+    pub account_id: String,
     pub active: bool,
     pub folder: String,
     /// 1-based position of the folder being swept, and how many folders the
@@ -8410,6 +8415,7 @@ pub fn sync_progress() -> SyncProgress {
         .ok()
         .and_then(|slot| slot.clone())
         .unwrap_or(SyncProgress {
+            account_id: String::new(),
             active: false,
             folder: String::new(),
             index: 0,
@@ -8430,6 +8436,7 @@ pub fn begin_sync_connecting() {
     if let Ok(mut slot) = SYNC_PROGRESS.lock() {
         let previous = slot.clone();
         *slot = Some(SyncProgress {
+            account_id: previous.as_ref().map_or_else(String::new, |p| p.account_id.clone()),
             active: true,
             folder: String::new(),
             index: 0,
@@ -8448,6 +8455,32 @@ pub fn clear_sync_progress() {
     clear_folder_progress();
 }
 
+pub fn set_sync_account(account_id: &str) {
+    if let Ok(mut slot) = SYNC_PROGRESS.lock() {
+        if let Some(state) = slot.as_mut() {
+            if state.account_id != account_id {
+                state.account_id = account_id.to_string();
+                state.all_server_total = 0;
+                state.all_local_total = 0;
+            }
+        } else {
+            *slot = Some(SyncProgress {
+                account_id: account_id.to_string(),
+                active: true,
+                folder: String::new(),
+                index: 0,
+                folders: 0,
+                round: SYNC_ROUND.load(std::sync::atomic::Ordering::Relaxed),
+                server_total: 0,
+                local_total: 0,
+                all_server_total: 0,
+                all_local_total: 0,
+                totals_pending: false,
+            });
+        }
+    }
+}
+
 fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
     use std::sync::atomic::Ordering;
     let round = if index <= 1 {
@@ -8458,6 +8491,7 @@ fn begin_folder_progress(folder: &str, index: u32, folders: u32) {
     if let Ok(mut slot) = SYNC_PROGRESS.lock() {
         let previous = slot.clone();
         *slot = Some(SyncProgress {
+            account_id: previous.as_ref().map_or_else(String::new, |p| p.account_id.clone()),
             active: true,
             folder: folder.to_string(),
             index,
@@ -8491,6 +8525,7 @@ fn increment_folder_local(delta: u32) {
     if let Ok(mut slot) = SYNC_PROGRESS.lock() {
         if let Some(state) = slot.as_mut() {
             state.local_total = state.local_total.saturating_add(delta).min(state.server_total);
+            state.all_local_total = state.all_local_total.saturating_add(delta);
         }
     }
 }

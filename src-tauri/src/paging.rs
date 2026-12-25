@@ -971,43 +971,78 @@ fn search_units_ex(
     let col = search::field_column(&q.search_field);
     let exact_fts = indexed && col == "all_text" && search::fts_trigram_is_exact(&q.search);
 
+    // Adaptive folder-first scoped search: when searching inside a single folder
+    // with <= 25,000 messages, intersect folder members with FTS rowids instead
+    // of scanning 358k FTS hits (e.g. "booking" / "winpax" drops 9x–27x).
+    let folder_first_cap: i64 = 25_000;
+    let use_folder_first = indexed
+        && !has_unsafe_fts
+        && readable_all
+        && !q.remote_folder.is_empty()
+        && !q.account_id.is_empty()
+        && !q.remote_folder_tree
+        && tx
+            .query_row(
+                "SELECT COUNT(*) FROM sources WHERE account_id=?1 AND folder=?2 AND active=1",
+                params![&q.account_id, &q.remote_folder],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n <= folder_first_cap)
+            .unwrap_or(false);
+
     // Drive directly off `search_fts` when indexed (avoiding double-scanning
     // `search_documents` via `IN (SELECT ...)` and avoiding `all_text LIKE`
     // when FTS5 trigram is mathematically exact).
-    let (from_clause, mut conds): (String, Vec<String>) = if indexed {
-        if !has_unsafe_fts {
-            let mut c = vec!["search_fts MATCH ?10".to_string()];
+    let (from_clause, mut conds, skip_remote_exists): (String, Vec<String>, bool) =
+        if use_folder_first {
+            let mut c = vec![
+                "d.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?10)".to_string(),
+            ];
             if !exact_fts {
                 c.push(search::substring_match(&format!("d.{col}")));
             }
             (
-                "FROM search_fts f JOIN search_documents d ON d.rowid=f.rowid".to_string(),
+                "FROM (SELECT DISTINCT s.mail_id AS mid FROM sources s WHERE s.account_id=?1 AND s.folder=?9 AND s.active=1) fm JOIN search_documents d ON d.mail_id=fm.mid".to_string(),
                 c,
+                true,
             )
-        } else {
-            let mut c = Vec::new();
-            if exact_fts {
-                c.push(format!(
-                    "(d.fts_safe=1 OR {})",
-                    search::substring_match("d.all_text")
-                ));
+        } else if indexed {
+            if !has_unsafe_fts {
+                let mut c = vec!["search_fts MATCH ?10".to_string()];
+                if !exact_fts {
+                    c.push(search::substring_match(&format!("d.{col}")));
+                }
+                (
+                    "FROM search_fts f JOIN search_documents d ON d.rowid=f.rowid".to_string(),
+                    c,
+                    false,
+                )
             } else {
-                c.push(search::substring_match(&format!("d.{col}")));
+                let mut c = Vec::new();
+                if exact_fts {
+                    c.push(format!(
+                        "(d.fts_safe=1 OR {})",
+                        search::substring_match("d.all_text")
+                    ));
+                } else {
+                    c.push(search::substring_match(&format!("d.{col}")));
+                }
+                (
+                    "FROM (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand JOIN search_documents d ON d.rowid=cand.rid".to_string(),
+                    c,
+                    false,
+                )
             }
+        } else {
             (
-                "FROM (SELECT rowid AS rid FROM search_fts WHERE search_fts MATCH ?10 UNION ALL SELECT rowid FROM search_documents WHERE fts_safe=0) cand JOIN search_documents d ON d.rowid=cand.rid".to_string(),
-                c,
+                "FROM search_documents d".to_string(),
+                vec![
+                    search::substring_match(&format!("d.{col}")),
+                    "?10=''".to_string(),
+                ],
+                false,
             )
-        }
-    } else {
-        (
-            "FROM search_documents d".to_string(),
-            vec![
-                search::substring_match(&format!("d.{col}")),
-                "?10=''".to_string(),
-            ],
-        )
-    };
+        };
 
     let need_listing_join = !q.tag.trim().is_empty();
     let listing_join = if need_listing_join {
@@ -1024,7 +1059,7 @@ fn search_units_ex(
         readable_all,
         &role_filters.sent_sql,
         &role_filters.draft_sql,
-        false,
+        skip_remote_exists,
         need_listing_join,
         &mut conds,
     );
@@ -1536,6 +1571,57 @@ fn conv_aggregate(
     let mut out: std::collections::HashMap<String, ConvAgg> =
         if let Some(fast) = try_simple_global_conv_flags(tx, request, from, before, readable_all, roots)? {
             fast
+        } else if readable_all && request.query.tag.trim().is_empty() && request.query.search.trim().is_empty() {
+            let q = &request.query;
+            let (need_sent, need_drafts) = role_needs(q);
+            let mut values = bindings(request, from, before, false);
+            let role_filters = resolve_role_predicates(tx, readable_all, need_sent, need_drafts, 17)?;
+            values.extend(role_filters.extra_params);
+            let in_list = (0..roots.len())
+                .map(|i| format!("?{}", values.len() + i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            values.extend(roots.iter().cloned().map(Value::from));
+            let mut conds = vec![format!("cm3.root IN ({in_list})")];
+            append_scalar_filter_conds(
+                q,
+                readable_all,
+                &role_filters.sent_sql,
+                &role_filters.draft_sql,
+                false,
+                false,
+                &mut conds,
+            );
+            let prefix = if role_filters.helper_ctes.is_empty() {
+                String::new()
+            } else {
+                format!("WITH {} ", role_filters.helper_ctes.join(", "))
+            };
+            let sql = format!(
+                "{prefix}SELECT cm3.root,MIN(d.is_read),MAX(d.starred),MAX(d.has_attachments)
+                 FROM conversation_members cm3
+                 CROSS JOIN search_documents d ON d.mail_id=cm3.mail_id
+                 WHERE {} AND EXISTS(SELECT 1 FROM conversation_counts cc WHERE cc.root=cm3.root AND cc.trashed=d.trashed)
+                 GROUP BY cm3.root",
+                conds.join(" AND ")
+            );
+            let mut map: std::collections::HashMap<String, ConvAgg> =
+                std::collections::HashMap::new();
+            let mut flags = tx.prepare(&sql).map_err(err)?;
+            let mut rows = flags.query(params_from_iter(values.iter())).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let root: String = row.get(0).map_err(err)?;
+                map.insert(
+                    root,
+                    ConvAgg {
+                        is_read: row.get(1).map_err(err)?,
+                        starred: row.get(2).map_err(err)?,
+                        has_attachments: row.get(3).map_err(err)?,
+                        count: 0,
+                    },
+                );
+            }
+            map
         } else {
             let mut map: std::collections::HashMap<String, ConvAgg> =
                 std::collections::HashMap::new();
@@ -1753,6 +1839,116 @@ fn folder_conv_total_with_primary(
 }
 /// Exact count of distinct eligible conversation roots. Used only for small
 /// libraries where the scan is instant, and by the background warmer for big ones.
+fn is_selective_filter_scope(q: &Query, readable_all: bool) -> bool {
+    readable_all
+        && q.search.trim().is_empty()
+        && q.tag.trim().is_empty()
+        && (q.unread_only
+            || q.view == "unread"
+            || q.starred_only
+            || q.view == "starred"
+            || q.view == "trash"
+            || q.view == "local"
+            || q.view == "sent")
+}
+
+/// Fast concrete-predicate path for selective filtered views (`unread`,
+/// `starred`, `trash`, `local`, `sent`). Emits bare `d.is_read=0 AND d.trashed=0`
+/// etc. so SQLite hits partial indexes (`search_unread_active`,
+/// `search_starred_active`, `search_trashed_time`, `search_local_time`) instead
+/// of scanning all 358k rows with `CASE ?4 WHEN ...`. When `cursor` is `None`
+/// and candidate count <= 20,000, computes exact total inline in the same pass.
+#[allow(clippy::too_many_arguments)]
+fn conv_filtered_reps_and_total(
+    tx: &Connection,
+    request: &PageRequest,
+    from: Option<f64>,
+    before: Option<f64>,
+    readable_all: bool,
+    cursor: Option<&Cursor>,
+    size: usize,
+    unread_index_ready: bool,
+) -> Result<(Vec<ConvRow>, Option<u64>)> {
+    let q = &request.query;
+    let resume = cursor.is_some();
+    let (need_sent, need_drafts) = role_needs(q);
+    let mut values = bindings(request, from, before, false);
+    let role_filters = resolve_role_predicates(tx, readable_all, need_sent, need_drafts, 17)?;
+    values.extend(role_filters.extra_params);
+    let mut conds: Vec<String> = Vec::new();
+    append_scalar_filter_conds(
+        q,
+        readable_all,
+        &role_filters.sent_sql,
+        &role_filters.draft_sql,
+        false,
+        false,
+        &mut conds,
+    );
+    let use_unread_hint =
+        unread_index_ready && (q.unread_only || q.view == "unread") && q.view != "trash";
+    let from_clause = if use_unread_hint {
+        "FROM search_documents d INDEXED BY search_unread_active JOIN conversation_members cm ON cm.mail_id=d.mail_id"
+    } else {
+        "FROM search_documents d JOIN conversation_members cm ON cm.mail_id=d.mail_id"
+    };
+    let prefix = if role_filters.helper_ctes.is_empty() {
+        String::new()
+    } else {
+        format!("WITH {} ", role_filters.helper_ctes.join(", "))
+    };
+    let sql = format!(
+        "{prefix}SELECT d.mail_id,d.instant,cm.root {from_clause}
+         WHERE {} AND {CONV_COUNT_EXISTS}
+         ORDER BY d.instant DESC,d.mail_id ASC",
+        conds.join(" AND ")
+    );
+    let mut stmt = tx.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(values.iter())).map_err(err)?;
+    let mut reps: Vec<ConvRow> = Vec::with_capacity(size + 1);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_scanned = 0usize;
+    let inline_count_cap = 20_000usize;
+    let mut count_overflow = false;
+    let cursor_row = cursor.map(|c| ConvRow {
+        id: c.id.clone(),
+        instant: c.instant,
+        root: String::new(),
+    });
+    while let Some(row) = rows.next().map_err(err)? {
+        total_scanned += 1;
+        let id: String = row.get(0).map_err(err)?;
+        let instant: Option<f64> = row.get(1).map_err(err)?;
+        let root: String = row.get(2).map_err(err)?;
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        let cand = ConvRow { id, instant, root };
+        if let Some(cur) = cursor_row.as_ref() {
+            if !conv_orders_before(cur, &cand) {
+                continue;
+            }
+        }
+        if reps.len() < size + 1 {
+            reps.push(cand);
+        }
+        if total_scanned >= inline_count_cap {
+            count_overflow = true;
+            if reps.len() >= size + 1 {
+                break;
+            }
+        }
+    }
+    let total = if !count_overflow && !resume {
+        Some(seen.len() as u64)
+    } else if !count_overflow && resume {
+        Some(seen.len() as u64)
+    } else {
+        None
+    };
+    Ok((reps, total))
+}
+
 fn compute_conv_total(
     db: &Connection,
     request: &PageRequest,
@@ -1760,6 +1956,41 @@ fn compute_conv_total(
     before: Option<f64>,
     readable_all: bool,
 ) -> Result<u64> {
+    if readable_all && request.query.tag.trim().is_empty() {
+        let q = &request.query;
+        let (need_sent, need_drafts) = role_needs(q);
+        let mut values = bindings(request, from, before, false);
+        let role_filters = resolve_role_predicates(db, readable_all, need_sent, need_drafts, 17)?;
+        values.extend(role_filters.extra_params);
+        let mut conds: Vec<String> = Vec::new();
+        append_scalar_filter_conds(
+            q,
+            readable_all,
+            &role_filters.sent_sql,
+            &role_filters.draft_sql,
+            false,
+            false,
+            &mut conds,
+        );
+        let prefix = if role_filters.helper_ctes.is_empty() {
+            String::new()
+        } else {
+            format!("WITH {} ", role_filters.helper_ctes.join(", "))
+        };
+        return db
+            .query_row(
+                &format!(
+                    "{prefix}SELECT COUNT(DISTINCT cm.root) FROM search_documents d \
+                     JOIN conversation_members cm ON cm.mail_id=d.mail_id \
+                     WHERE {} AND {CONV_COUNT_EXISTS}",
+                    conds.join(" AND ")
+                ),
+                params_from_iter(values.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u64)
+            .map_err(err);
+    }
     let where_sql = conv_where(readable_all);
     let values = bindings(request, from, before, false);
     db.query_row(
@@ -2550,22 +2781,57 @@ impl Store {
         reset: bool,
     ) -> Result<Page> {
         let t0 = std::time::Instant::now();
-        let total = self.conv_total(
-            tx,
-            request,
-            from,
-            before,
-            readable_all,
-            revision,
-            fingerprint,
-        )?;
-        let t_total = t0.elapsed().as_millis();
         let scope = folder_scan_scope(request, readable_all);
-        let mut reps = match &scope {
-            Some((folder, trashed)) => self.folder_conv_reps(
-                tx, request, folder, *trashed, from, before, cursor, size, revision,
-            )?,
-            None => conv_fast_reps(tx, request, from, before, readable_all, cursor, size)?,
+        let (total, t_total, mut reps) = if scope.is_none()
+            && is_selective_filter_scope(&request.query, readable_all)
+        {
+            let unread_ready = self
+                .unread_index_ready
+                .load(std::sync::atomic::Ordering::Acquire);
+            let (filtered_reps, inline_total) = conv_filtered_reps_and_total(
+                tx,
+                request,
+                from,
+                before,
+                readable_all,
+                cursor,
+                size,
+                unread_ready,
+            )?;
+            let tot = match inline_total {
+                Some(t) => {
+                    cache_put_total(&self.conv_total_cache, revision, fingerprint, t);
+                    Some(t)
+                }
+                None => self.conv_total(
+                    tx,
+                    request,
+                    from,
+                    before,
+                    readable_all,
+                    revision,
+                    fingerprint,
+                )?,
+            };
+            (tot, t0.elapsed().as_millis(), filtered_reps)
+        } else {
+            let tot = self.conv_total(
+                tx,
+                request,
+                from,
+                before,
+                readable_all,
+                revision,
+                fingerprint,
+            )?;
+            let t_tot = t0.elapsed().as_millis();
+            let r = match &scope {
+                Some((folder, trashed)) => self.folder_conv_reps(
+                    tx, request, folder, *trashed, from, before, cursor, size, revision,
+                )?,
+                None => conv_fast_reps(tx, request, from, before, readable_all, cursor, size)?,
+            };
+            (tot, t_tot, r)
         };
         let t_reps = t0.elapsed().as_millis();
         let more = reps.len() > size;
@@ -2923,9 +3189,9 @@ impl Store {
             };
             let t_rows = std::time::Instant::now();
             let _searching = !request.query.search.trim().is_empty();
-            // 侧栏统计必须和当前 revision 一致：读信/新到/隔离都会改 revision，
-            // 旧缓存只在 revision 未变时命中（同一轮翻页命中），不能用「上一版
-            // 也行」的陈旧值冒充实时。重算成本在 release 下单独测量。
+            // Sidebar counts stay exact with current revision now that
+            // `local_folders::merged_names` (0.06ms), `totals_cache`, and
+            // `search_unread_active` (<2ms) make `snapshot_metadata` fast.
             let snapshot = self.snapshot_metadata(&tx, messages, matched, false)?;
             // 搜索分段计时：一次 13 秒的搜索到底花在「分组 CTE / 主查询 /
             // 逐行解析 / 侧栏统计」哪一段，靠这个分辨，不靠推断。
@@ -3004,8 +3270,157 @@ impl Store {
         let q = &request.query;
         let need_listing_join = !q.tag.trim().is_empty();
         let (need_sent, need_drafts) = role_needs(q);
-        let mut values = bindings(request, from, before, false);
         let role_filters = resolve_role_predicates(db, readable_all, need_sent, need_drafts, 17)?;
+        // Subtraction fast path for default `view=all` + `exclude_sent=true`:
+        // compute `(all_known, all_count) - (sent_known, sent_count)` via the
+        // `search_listing_meta` covering index instead of running `NOT EXISTS`
+        // across 358k rows (391–2,113ms -> ~21ms).
+        if readable_all
+            && q.view == "all"
+            && q.exclude_sent
+            && q.remote_folder.is_empty()
+            && q.folder.is_empty()
+            && q.tag.is_empty()
+            && !q.unread_only
+            && !q.starred_only
+            && !q.attachments_only
+            && !q.exclude_drafts
+            && role_filters.helper_ctes.is_empty()
+        {
+            let mut base_params: Vec<Value> = vec![q.account_id.clone().into(), from.into(), before.into()];
+            let (all_known, all_total): (u64, u64) = db
+                .query_row(
+                    "SELECT COALESCE(SUM(d.body_known),0), COUNT(*)
+                     FROM search_documents d
+                     WHERE d.trashed=0
+                       AND (?1='' OR d.account_id=?1)
+                       AND (?2 IS NULL OR d.instant>=?2)
+                       AND (?3 IS NULL OR d.instant<?3)",
+                    params_from_iter(base_params.iter()),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(err)?;
+            let mut sent_sql_expr = role_filters.sent_sql.clone();
+            let (sent_known, sent_total): (u64, u64) = if sent_sql_expr == "0" {
+                (0, 0)
+            } else {
+                // Rebind `resolve_role_predicates` params (?17..) after `bindings(false)` (?1..=?16)
+                // by querying all matching `d.mail_id` rows using `sent_sql_expr`? Even faster:
+                // check `sent_pairs` + `outbox`/`fallback` IDs via indexed UNION!
+                let mut sent_vals: Vec<Value> =
+                    vec![q.account_id.clone().into(), from.into(), before.into()];
+                let mut union_parts: Vec<String> = Vec::new();
+                let mut p_idx = 4usize;
+                let rf_rows: Vec<(String, String)> = db
+                    .prepare_cached(
+                        "SELECT account_id,name FROM remote_folders WHERE EXISTS(SELECT 1 FROM json_each(data,'$.roles') WHERE value='sent')",
+                    )
+                    .map_err(err)?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                for (acc, name) in rf_rows {
+                    let pa = format!("?{p_idx}");
+                    sent_vals.push(acc.into());
+                    p_idx += 1;
+                    let pf = format!("?{p_idx}");
+                    sent_vals.push(name.into());
+                    p_idx += 1;
+                    union_parts.push(format!(
+                        "SELECT s.mail_id FROM sources s WHERE s.account_id={pa} AND s.folder={pf} AND s.active=1"
+                    ));
+                }
+                let accounts: Vec<String> = db
+                    .prepare_cached("SELECT id FROM accounts")
+                    .map_err(err)?
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                let has_sent_row: std::collections::HashSet<String> = db
+                    .prepare_cached("SELECT DISTINCT account_id FROM remote_folders WHERE name='Sent'")
+                    .map_err(err)?
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(err)?
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(err)?;
+                let mut extra_ids: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                match outbox_sent_mail_ids(db, &accounts)? {
+                    Some(ob_ids) => extra_ids.extend(ob_ids),
+                    None => sent_sql_expr.clear(),
+                }
+                if !sent_sql_expr.is_empty() {
+                    for acc in &accounts {
+                        if !has_sent_row.contains(acc) {
+                            let ids: Vec<String> = db
+                                .prepare_cached(
+                                    "SELECT mail_id FROM search_documents WHERE account_id=?1 AND source_folder='Sent' LIMIT 501",
+                                )
+                                .map_err(err)?
+                                .query_map([acc], |r| r.get::<_, String>(0))
+                                .map_err(err)?
+                                .collect::<std::result::Result<Vec<_>, _>>()
+                                .map_err(err)?;
+                            if ids.len() <= 500 && extra_ids.len() + ids.len() <= 500 {
+                                extra_ids.extend(ids);
+                            } else {
+                                sent_sql_expr.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !extra_ids.is_empty() && !sent_sql_expr.is_empty() {
+                    let ph: Vec<String> = extra_ids
+                        .into_iter()
+                        .map(|id| {
+                            let pi = format!("?{p_idx}");
+                            sent_vals.push(id.into());
+                            p_idx += 1;
+                            pi
+                        })
+                        .collect();
+                    union_parts.push(format!(
+                        "SELECT d2.mail_id FROM search_documents d2 WHERE d2.mail_id IN ({})",
+                        ph.join(",")
+                    ));
+                }
+                if union_parts.is_empty() || sent_sql_expr.is_empty() {
+                    (0, 0)
+                } else {
+                    let _ = &mut base_params;
+                    db.query_row(
+                        &format!(
+                            "SELECT COALESCE(SUM(d.body_known),0), COUNT(*)
+                             FROM ({}) sm
+                             JOIN search_documents d ON d.mail_id=sm.mail_id
+                             WHERE d.trashed=0
+                               AND (?1='' OR d.account_id=?1)
+                               AND (?2 IS NULL OR d.instant>=?2)
+                               AND (?3 IS NULL OR d.instant<?3)",
+                            union_parts.join(" UNION ")
+                        ),
+                        params_from_iter(sent_vals.iter()),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(err)?
+                }
+            };
+            if !sent_sql_expr.is_empty() {
+                let known = all_known.saturating_sub(sent_known);
+                let total = all_total.saturating_sub(sent_total);
+                let coverage = Coverage {
+                    known,
+                    unknown: total.saturating_sub(known),
+                };
+                *self.coverage_cache.lock().map_err(err)? =
+                    Some((cov_key.to_string(), revision, coverage.clone()));
+                return Ok(coverage);
+            }
+        }
+        let mut values = bindings(request, from, before, false);
         values.extend(role_filters.extra_params);
         let folder_scope = !q.remote_folder.trim().is_empty()
             && !q.account_id.trim().is_empty()
@@ -5641,5 +6056,89 @@ mod tests {
             (lpage.body_coverage.known, lpage.body_coverage.unknown),
             (40, 0)
         );
+    }
+
+    #[test]
+    fn selective_filtered_views_and_body_coverage_subtraction_match_legacy() {
+        let (_dir, store) = seed_with_distribution(80, true);
+        let db = store.db().unwrap();
+        // Verify unread, starred, trash, local, and unread_only return exact counts immediately.
+        for (view, unread_only) in [
+            ("unread", false),
+            ("all", true),
+            ("starred", false),
+            ("local", false),
+            ("trash", false),
+            ("sent", false),
+        ] {
+            let mut req = request(ListMode::Conversations, 20);
+            req.query.view = view.into();
+            req.query.unread_only = unread_only;
+            let page = store.mail_page(&req).unwrap();
+            let expected = compute_conv_total(&db, &req, None, None, true).unwrap();
+            assert!(!page.total_pending, "view={view} unread_only={unread_only}");
+            assert_eq!(
+                page.snapshot.matched, expected,
+                "view={view} unread_only={unread_only}"
+            );
+            assert_eq!(
+                page.snapshot.messages.len() as u64,
+                expected.min(20),
+                "view={view} unread_only={unread_only}"
+            );
+        }
+        // Verify body_coverage subtraction with exclude_sent=true and a sent folder.
+        let a = account();
+        store
+            .save_remote_folders(
+                &a.id,
+                &[
+                    folder(&a, "INBOX"),
+                    RemoteFolder {
+                        account_id: a.id.clone(),
+                        detected_roles: None,
+                        name: "SentBox".into(),
+                        display_name: "SentBox".into(),
+                        delimiter: None,
+                        selectable: true,
+                        sync_error: None,
+                        roles: vec![FolderRole::Sent],
+                    },
+                ],
+            )
+            .unwrap();
+        let sent_id: String = db
+            .query_row("SELECT id FROM message_listing LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES(?1,'SentBox','1:99',?2,1)",
+            params![a.id, sent_id],
+        )
+        .unwrap();
+        let mut sreq = request(ListMode::Conversations, 20);
+        sreq.query.view = "all".into();
+        sreq.query.exclude_sent = true;
+        sreq.query.search = "项目通知".into();
+        let spage = store.mail_page(&sreq).unwrap();
+        assert_eq!(
+            spage.body_coverage.known + spage.body_coverage.unknown,
+            79,
+            "subtraction must exclude the 1 sent message"
+        );
+    }
+
+    #[test]
+    fn folder_first_scoped_search_matches_full_scan() {
+        let (_dir, store) = seed_with_distribution(50, true);
+        let a = account();
+        store.save_remote_folders(&a.id, &[folder(&a, "INBOX")]).unwrap();
+        let mut req = request(ListMode::Conversations, 50);
+        req.query.account_id = a.id.clone();
+        req.query.remote_folder = "INBOX".into();
+        req.query.view = "remote".into();
+        req.query.search = "稀有预算审核".into();
+        let page = store.mail_page(&req).unwrap();
+        assert_eq!(page.snapshot.matched, 1);
+        assert!(page.snapshot.messages[0].subject.contains("稀有预算审核"));
     }
 }

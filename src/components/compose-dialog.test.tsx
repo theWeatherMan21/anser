@@ -887,4 +887,59 @@ describe("Apple Mail compose shortcuts and format bar toggle", () => {
     await act(async () => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("remembers moved and resized floating compose window position and size across reopen", async () => {
+    localStorage.removeItem("anser-compose-window-size");
+    seed = { ...seed, id: "persist-rect-1" };
+    await renderHarness();
+    const workspace = document.querySelector<HTMLElement>(".compose-workspace")!;
+    const heading = document.querySelector<HTMLElement>(".compose-heading")!;
+    const startLeft = Number.parseInt(workspace.style.left, 10);
+    const startTop = Number.parseInt(workspace.style.top, 10);
+    await act(async () => {
+      heading.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: startLeft + 40,
+          clientY: startTop + 12,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: startLeft + 100,
+          clientY: startTop + 52,
+          bubbles: true,
+        }),
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    const movedLeft = Number.parseInt(workspace.style.left, 10);
+    const movedTop = Number.parseInt(workspace.style.top, 10);
+    expect(movedLeft).not.toBe(startLeft);
+    expect(movedTop).not.toBe(startTop);
+
+    // Close and reopen: must restore saved position & size instead of recentering
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "w",
+          code: "KeyW",
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    seed = { ...seed, id: "persist-rect-2" };
+    await renderHarness();
+    const reopened = document.querySelector<HTMLElement>(".compose-workspace")!;
+    expect(Number.parseInt(reopened.style.left, 10)).toBe(movedLeft);
+    expect(Number.parseInt(reopened.style.top, 10)).toBe(movedTop);
+  });
 });

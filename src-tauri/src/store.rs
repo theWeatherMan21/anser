@@ -160,6 +160,8 @@ pub struct Store {
     totals_cache: Arc<Mutex<Option<(i64, u64, u64, u64)>>>,
     /// `(conversation_revision, account_id, folder, primary_cfi_count)` 32-slot LRU cache.
     pub(crate) folder_cfi_count_cache: Arc<Mutex<Vec<(i64, String, String, u64)>>>,
+    /// `(query_revision, account_id_or_empty, pairs_fingerprint, SyncTotals)` cache so 5s polls skip scanning 390k sources.
+    sync_totals_cache: Arc<Mutex<Option<(i64, String, String, SyncTotals)>>>,
 }
 
 /// server-total 键的两种形态：
@@ -317,11 +319,25 @@ pub struct SyncTotals {
 
 impl Store {
     pub fn sync_progress_totals(&self) -> Result<SyncTotals> {
+        self.sync_progress_totals_for_account(None)
+    }
+    pub fn sync_progress_totals_for_account(&self, account_id: Option<&str>) -> Result<SyncTotals> {
         let mut db = self.db()?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(err)?;
-        let (all_accounts, enabled_accounts) = read_account_enabled_map(&tx).map_err(err)?;
+        let cache_key = account_id.unwrap_or("");
+        let revision: i64 = tx
+            .query_row("SELECT version FROM query_revision WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let (all_accounts, mut enabled_accounts) = read_account_enabled_map(&tx).map_err(err)?;
+        if let Some(target) = account_id.filter(|s| !s.is_empty()) {
+            if all_accounts.iter().any(|a| a == target) {
+                enabled_accounts.retain(|a| a == target);
+            }
+        }
         if enabled_accounts.is_empty() {
             return Ok(SyncTotals {
                 server_total: 0,
@@ -375,7 +391,9 @@ impl Store {
                 .map_err(err)?;
             for row in frows {
                 let (acc, folder) = row.map_err(err)?;
-                expected.insert((acc, folder));
+                if enabled_accounts.contains(&acc) {
+                    expected.insert((acc, folder));
+                }
             }
         }
         let any_account_unknown = enabled_accounts
@@ -426,6 +444,19 @@ impl Store {
             }
         }
 
+        let complete = !any_account_unknown && !has_legacy && expected.is_subset(&covered_pairs);
+        let meta_fp = format!(
+            "{complete}|{any_account_unknown}|{has_legacy}|{server_total}|{}|{:?}",
+            enabled_accounts.len(),
+            pairs
+        );
+        if let Ok(guard) = self.sync_totals_cache.lock() {
+            if let Some((cached_rev, cached_key, cached_fp, cached)) = guard.as_ref() {
+                if *cached_rev == revision && cached_key == cache_key && cached_fp == &meta_fp {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         let local_count = if pairs.is_empty() && !any_account_unknown {
             // 所有启用账号都已完成 LIST 且确实没有可选目录：两侧均为 0，不把本地独有夹算进来。
             0
@@ -434,12 +465,15 @@ impl Store {
                 .map(|n| n.max(0) as u32)
                 .map_err(err)?
         };
-        let complete = !any_account_unknown && !has_legacy && expected.is_subset(&covered_pairs);
-        Ok(SyncTotals {
+        let result = SyncTotals {
             server_total: server_total.min(u32::MAX as u64) as u32,
             local_count,
             complete,
-        })
+        };
+        if let Ok(mut guard) = self.sync_totals_cache.lock() {
+            *guard = Some((revision, cache_key.to_string(), meta_fp, result.clone()));
+        }
+        Ok(result)
     }
 
     /// Open an already initialized desktop profile without running startup
@@ -470,6 +504,7 @@ impl Store {
             large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             totals_cache: Arc::new(Mutex::new(None)),
             folder_cfi_count_cache: Arc::new(Mutex::new(Vec::new())),
+            sync_totals_cache: Arc::new(Mutex::new(None)),
         }
     }
     pub fn new(root: PathBuf) -> Result<Self> {
@@ -493,6 +528,7 @@ impl Store {
             large_library: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             totals_cache: Arc::new(Mutex::new(None)),
             folder_cfi_count_cache: Arc::new(Mutex::new(Vec::new())),
+            sync_totals_cache: Arc::new(Mutex::new(None)),
         };
         let db = s.db()?;
         // Ensure local-only pinned mails and auto_contacts tables exist without bumping SCHEMA_VERSION
@@ -810,7 +846,7 @@ impl Store {
                 .unwrap_or(false);
             let has_unread_idx: bool = db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='search_unread_active')",
+                    "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('search_unread_active','search_starred_active','search_trashed_time')) = 3",
                     [],
                     |r| r.get(0),
                 )
@@ -955,7 +991,9 @@ impl Store {
         if create_unread_idx {
             let db = store.db()?;
             db.execute_batch(
-                "CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;",
+                "CREATE INDEX IF NOT EXISTS search_unread_active ON search_documents(mail_id,account_id,starred,source_folder) WHERE is_read=0 AND trashed=0;
+                 CREATE INDEX IF NOT EXISTS search_starred_active ON search_documents(instant DESC,mail_id,account_id) WHERE starred=1 AND trashed=0;
+                 CREATE INDEX IF NOT EXISTS search_trashed_time ON search_documents(instant DESC,mail_id,account_id) WHERE trashed=1;",
             )
             .map_err(err)?;
             store
@@ -4606,6 +4644,50 @@ mod progress_count_tests {
         assert!(t.complete);
         assert_eq!(t.server_total, 1, "已移出范围的 OldArchive 旧键不得继续计入");
         assert_eq!(t.local_count, 1, "已移出范围的 OldArchive 本地来源不得继续计入");
+    }
+
+    #[test]
+    fn sync_progress_totals_scopes_to_single_account_and_caches_by_revision() {
+        let root = temp_root("single-account-totals");
+        let store = Store::new(root).unwrap();
+        let mut a = crate::tests::account();
+        a.id = "acc-a".into();
+        a.email = "a@example.com".into();
+        let mut b = a.clone();
+        b.id = "acc-b".into();
+        b.email = "b@example.com".into();
+        store.save_account(&a).unwrap();
+        store.save_account(&b).unwrap();
+        store
+            .save_remote_folders(&a.id, &[test_remote_folder(&a.id, "INBOX", true)])
+            .unwrap();
+        store
+            .save_remote_folders(&b.id, &[test_remote_folder(&b.id, "INBOX", true)])
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources(account_id,folder,remote_id,mail_id,active) VALUES
+                 ('acc-a','INBOX','1','m1',1),('acc-a','INBOX','2','m2',1),
+                 ('acc-b','INBOX','1','m3',1)",
+                [],
+            )
+            .unwrap();
+        store.set_setting("server-total:acc-a:INBOX", "10").unwrap();
+        store.set_setting("server-total:acc-b:INBOX", "20").unwrap();
+
+        let ta = store.sync_progress_totals_for_account(Some("acc-a")).unwrap();
+        assert!(ta.complete);
+        assert_eq!((ta.local_count, ta.server_total), (2, 10));
+
+        let tb = store.sync_progress_totals_for_account(Some("acc-b")).unwrap();
+        assert!(tb.complete);
+        assert_eq!((tb.local_count, tb.server_total), (1, 20));
+
+        let all = store.sync_progress_totals().unwrap();
+        assert!(all.complete);
+        assert_eq!((all.local_count, all.server_total), (3, 30));
     }
 
     /// §4.3 反例 5：mark_reconnect_pending 不得覆盖非断线错误，且不得覆盖并发修改的账号配置。

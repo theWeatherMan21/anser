@@ -518,6 +518,10 @@ kbd {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.sync-overlay-text > span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .sync-overlay-title {
   font-weight: 500;
   overflow: hidden;
