@@ -1058,7 +1058,9 @@ impl Store {
             UPDATE work_items SET data=json_remove(data,'$.estimatedMinutes','$.actualMinutes')
             WHERE json_valid(data) AND (json_type(data,'$.estimatedMinutes') IS NOT NULL OR json_type(data,'$.actualMinutes') IS NOT NULL);",
         )
-        .map_err(err)
+        .map_err(err)?;
+        crate::rule_runs::requeue_false_positive_content_changed(db);
+        Ok(())
     }
     /// Older builds filled `preview` with MIME structure ("This is a
     /// multi-part message…", boundary lines) because the snippet was cut from

@@ -3,6 +3,11 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-26 · v0.2.2-fix3（确保已存在数据库启动时自动重排误拦规则任务）
+
+- **启动自动恢复补齐**（`src-tauri/src/rule_runs.rs`、`src-tauri/src/store.rs`）：实库在线验证发现 `Store::new` 在 `PRAGMA user_version == SCHEMA_VERSION` 时会跳过 `rule_runs::initialize` 而走 `recover_after_restart`。现已提取 `rule_runs::requeue_false_positive_content_changed(db)` 并在 `recover_after_restart` 中调用，确保重启即自动重排当前配置下 `cursor=0` 的 `规则原件内容已变化，未执行后续动作` 误拦任务。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.2-fix2 → 0.2.2-fix3`。
+
 ## 2026-12-26 · v0.2.2-fix2（根治多收件人规则误拦、INBOX 优先调度、重复记录自愈与规则健康诊断面板）
 
 - **根治 `规则原件内容已变化，未执行后续动作` 误拦**（`src-tauri/src/archive.rs`、`src-tauri/src/rule_runs.rs`）：

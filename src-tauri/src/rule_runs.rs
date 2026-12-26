@@ -54,10 +54,7 @@ pub struct RuleRunView {
     pub error: String,
     pub updated_at: String,
 }
-pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS rule_runs(id TEXT PRIMARY KEY,mail_id TEXT NOT NULL UNIQUE,data TEXT NOT NULL,status TEXT NOT NULL,cursor INTEGER NOT NULL,revision INTEGER NOT NULL,error TEXT NOT NULL,updated_at TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS rule_runs_pending ON rule_runs(status,updated_at);
-    UPDATE rule_runs SET status='queued',revision=revision+1,error='应用退出后继续规则处理' WHERE status='running';").map_err(err)?;
+pub(crate) fn requeue_false_positive_content_changed(db: &rusqlite::Connection) {
     if let Ok(cfg) = current_configuration(db) {
         let _ = db.execute(
             "UPDATE rule_runs
@@ -72,6 +69,12 @@ pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
             [cfg],
         );
     }
+}
+pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS rule_runs(id TEXT PRIMARY KEY,mail_id TEXT NOT NULL UNIQUE,data TEXT NOT NULL,status TEXT NOT NULL,cursor INTEGER NOT NULL,revision INTEGER NOT NULL,error TEXT NOT NULL,updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS rule_runs_pending ON rule_runs(status,updated_at);
+    UPDATE rule_runs SET status='queued',revision=revision+1,error='应用退出后继续规则处理' WHERE status='running';").map_err(err)?;
+    requeue_false_positive_content_changed(db);
     Ok(())
 }
 pub(crate) fn configuration(rs: &[Rule]) -> Result<String> {
@@ -1763,7 +1766,8 @@ mod tests {
         assert_eq!(next.source.folder, "INBOX");
         assert_eq!(next.mail_id, id);
 
-        // Auto-recovery on initialize requeues cursor=0 false-positive blocked rows matching current config.
+        // Auto-recovery on initialize AND Store::new reopen (user_version == SCHEMA_VERSION)
+        // requeues cursor=0 false-positive blocked rows matching current config.
         let cfg = current_configuration(&*store.db().unwrap()).unwrap();
         store
             .db()
@@ -1776,5 +1780,18 @@ mod tests {
         initialize(&*store.db().unwrap()).unwrap();
         assert_eq!(store.rule_run(&next.id).unwrap().status, "queued");
         assert_eq!(store.rule_run(&next.id).unwrap().error, "");
+
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_runs SET status='blocked', cursor=0, error='规则原件内容已变化，未执行后续动作', data=json_set(data,'$.configuration',?2) WHERE id=?1",
+                params![next.id, cfg],
+            )
+            .unwrap();
+        drop(store);
+        let reopened = Store::new(_dir.path().into()).unwrap();
+        assert_eq!(reopened.rule_run(&next.id).unwrap().status, "queued");
+        assert_eq!(reopened.rule_run(&next.id).unwrap().error, "");
     }
 }
