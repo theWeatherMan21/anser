@@ -1125,21 +1125,57 @@ pub fn header_fields_matches(raw: &[u8], expected_hash: &str) -> bool {
     false
 }
 
+fn normalized_header_emails(header: &str) -> Vec<String> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut emails: Vec<String> = addresses(trimmed)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.email.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    if emails.is_empty() {
+        let collapsed = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if !collapsed.is_empty() {
+            emails.push(collapsed);
+        }
+    }
+    emails.sort();
+    emails.dedup();
+    emails
+}
+
 /// Checks whether fetched full raw MIME matches an existing local `Mail` record.
 /// For online header-only records (`!old.saved_locally`), also tolerates IMAP servers
-/// that reorder or reformat `BODY.PEEK[HEADER.FIELDS (...)]` responses when the core
-/// message identity (`message_id`, `subject`, `sender`, `recipients`, `cc`) matches.
+/// that reorder, refold (`\r\n\t` vs `\r\n `), or reformat `BODY.PEEK[HEADER.FIELDS (...)]`
+/// responses when the core message identity (`message_id` and normalized sender/recipient
+/// email sets, or subject/date/addresses when `message_id` is absent) matches.
 pub fn raw_matches_expected(raw: &[u8], parsed: &Mail, old: &Mail, expected_hash: &str) -> bool {
     if header_fields_matches(raw, expected_hash) {
         return true;
     }
     if !old.saved_locally {
-        return !old.message_id.is_empty()
-            && parsed.message_id == old.message_id
-            && parsed.subject == old.subject
-            && parsed.sender == old.sender
-            && parsed.recipients == old.recipients
-            && parsed.cc == old.cc;
+        let addresses_match = normalized_header_emails(&parsed.sender)
+            == normalized_header_emails(&old.sender)
+            && normalized_header_emails(&parsed.recipients)
+                == normalized_header_emails(&old.recipients)
+            && normalized_header_emails(&parsed.cc) == normalized_header_emails(&old.cc);
+        if !addresses_match {
+            return false;
+        }
+        if !old.message_id.is_empty() {
+            return parsed.message_id == old.message_id;
+        }
+        let norm_subj = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        return !norm_subj(&old.subject).is_empty()
+            && norm_subj(&parsed.subject) == norm_subj(&old.subject)
+            && parsed.date == old.date;
     }
     false
 }
@@ -1179,13 +1215,54 @@ mod header_match_tests {
 
         assert!(raw_matches_expected(&raw, &parsed, &online, &reordered_hash));
 
-        // Different subject must fail even for online header-only mail
-        let mut wrong_subject = online.clone();
-        wrong_subject.subject = "Completely different".into();
+        // Tab-folded To/Cc + quoted display names + differing 8-bit decoded subject on online mail must match
+        let mut tab_folded = online.clone();
+        tab_folded.recipients = "\"Bob\"\t<BOB@example.com>".into();
+        tab_folded.cc = "Carol Display\t<carol@example.com>".into();
+        tab_folded.subject = "Decoded differently from 8-bit header".into();
+        assert!(raw_matches_expected(
+            &raw,
+            &parsed,
+            &tab_folded,
+            &reordered_hash
+        ));
+
+        // Different Message-ID must fail even if addresses match
+        let mut wrong_msgid = online.clone();
+        wrong_msgid.message_id = "<different@example.com>".into();
         assert!(!raw_matches_expected(
             &raw,
             &parsed,
-            &wrong_subject,
+            &wrong_msgid,
+            &reordered_hash
+        ));
+
+        // Different sender/recipient email must fail even if Message-ID matches
+        let mut wrong_sender = online.clone();
+        wrong_sender.sender = "Eve <eve@example.com>".into();
+        assert!(!raw_matches_expected(
+            &raw,
+            &parsed,
+            &wrong_sender,
+            &reordered_hash
+        ));
+        let mut wrong_recipient = online.clone();
+        wrong_recipient.recipients = "Dave <dave@example.com>".into();
+        assert!(!raw_matches_expected(
+            &raw,
+            &parsed,
+            &wrong_recipient,
+            &reordered_hash
+        ));
+
+        // Without Message-ID, different subject must still fail
+        let mut no_msgid_wrong_subject = online.clone();
+        no_msgid_wrong_subject.message_id.clear();
+        no_msgid_wrong_subject.subject = "Completely different".into();
+        assert!(!raw_matches_expected(
+            &raw,
+            &parsed,
+            &no_msgid_wrong_subject,
             &reordered_hash
         ));
 

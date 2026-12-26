@@ -18,6 +18,7 @@ pub fn uses_contact_groups(rules: &[Rule]) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub fn uses_body(rules: &[Rule]) -> bool {
     rules.iter().any(|rule| {
         rule.enabled

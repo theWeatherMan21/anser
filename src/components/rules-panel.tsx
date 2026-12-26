@@ -1,4 +1,4 @@
-import { calendarLocale, t, type TranslationKey } from "@/lib/i18n";
+import { calendarLocale, formatMailListTime, t, type TranslationKey } from "@/lib/i18n";
 import { useConfirmation } from "@/hooks/use-confirmation";
 import {
   Empty,
@@ -14,16 +14,20 @@ import { useEffect, useRef, useState } from "react";
 import { format } from "date-fns";
 import {
   Plus,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpToLine,
   ArrowRight,
   CalendarDays,
+  CheckCircle2,
+  Clock3,
   Copy,
   Download,
   GripVertical,
   History,
   LoaderCircle,
+  RefreshCw,
   SlidersHorizontal,
   Trash2,
   Folder,
@@ -57,7 +61,10 @@ import type {
   ContactGroup,
   Rule,
   RuleAction,
+  RuleBlockReason,
+  RuleDiagnostics,
   RuleHistorySummary,
+  RuleRunPerRuleCount,
   Snapshot,
   FolderSettings,
 } from "@/lib/types";
@@ -171,7 +178,32 @@ const conditionValueLabel = (c: Condition, contactGroups: ContactGroup[]) => {
   );
   return choice ? t(choice[1]) : t("common.format.quoted", { value0: c.value });
 };
-// This suffix is part of the existing preview_rule response.
+const reasonTitleKey: Record<string, TranslationKey> = {
+  content_changed: "rules.diagnostics.code.contentChanged.title",
+  duplicate_source: "rules.diagnostics.code.duplicateSource.title",
+  target_conflict: "rules.diagnostics.code.targetConflict.title",
+  network: "rules.diagnostics.code.network.title",
+  folder_isolated: "rules.diagnostics.code.folderIsolated.title",
+  config_changed: "rules.diagnostics.code.configChanged.title",
+  decode_error: "rules.diagnostics.code.decodeError.title",
+  other: "rules.diagnostics.code.other.title",
+};
+const reasonHintKey: Record<string, TranslationKey> = {
+  content_changed: "rules.diagnostics.code.contentChanged.hint",
+  duplicate_source: "rules.diagnostics.code.duplicateSource.hint",
+  target_conflict: "rules.diagnostics.code.targetConflict.hint",
+  network: "rules.diagnostics.code.network.hint",
+  folder_isolated: "rules.diagnostics.code.folderIsolated.hint",
+  config_changed: "rules.diagnostics.code.configChanged.hint",
+  decode_error: "rules.diagnostics.code.decodeError.hint",
+  other: "rules.diagnostics.code.other.hint",
+};
+const reasonSourceLabel = (source: RuleBlockReason["source"]) => {
+  if (source === "rule_run") return t("rules.diagnostics.sourceRuleRun");
+  if (source === "directory_operation") return t("rules.diagnostics.sourceDirOp");
+  return t("rules.diagnostics.sourceExecution");
+};
+
 const waitingPreviewSuffix = "（等待完整邮件核对）";
 const conditionOperators: Record<string, string> = {
   get contains() {
@@ -395,6 +427,8 @@ export function RulesPanel({
   const [historySummaries, setHistorySummaries] = useState<
     Record<string, RuleHistorySummary>
   >({});
+  const [diagnostics, setDiagnostics] = useState<RuleDiagnostics | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
   const [expandedRuleHistoryId, setExpandedRuleHistoryId] = useState<
     string | null
   >(null);
@@ -463,6 +497,14 @@ export function RulesPanel({
       } catch {
         summaryRows = undefined;
       }
+      try {
+        const diag = await call<RuleDiagnostics>("rule_diagnostics");
+        if (live && diag && Array.isArray(diag.blockedReasons)) {
+          setDiagnostics(diag);
+        }
+      } catch {
+        // ignore if unsupported in mock
+      }
       if (!Array.isArray(summaryRows)) {
         try {
           const fallback = await call<RuleExecution[]>("rule_executions");
@@ -505,6 +547,88 @@ export function RulesPanel({
       live = false;
     };
   }, [historyRefreshKey, rulesList.length]);
+  const hasActiveQueue =
+    (diagnostics?.runsQueued ?? 0) +
+      (diagnostics?.runsRunning ?? 0) +
+      (diagnostics?.dirOpsQueued ?? 0) >
+    0;
+  useEffect(() => {
+    if (!hasActiveQueue) return;
+    const timer = setInterval(() => {
+      setHistoryRefreshKey((k) => k + 1);
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [hasActiveQueue]);
+  async function retryBlockedRunsFromBanner() {
+    if (diagBusy) return;
+    setDiagBusy(true);
+    try {
+      const count = await call<number>("rule_run_bulk_action", {
+        action: "retry_blocked",
+      });
+      toast.success(t("rules.run.retriedAllToast", { value0: count }));
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+  async function retryBlockedServerTasksFromBanner() {
+    if (diagBusy) return;
+    setDiagBusy(true);
+    try {
+      const count = await call<number>("retry_blocked_directory_operations");
+      toast.success(
+        t("rules.diagnostics.retriedServerTasksToast", { value0: count }),
+      );
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+  async function dismissAllBlockedExecsFromBanner() {
+    if (diagBusy || !diagnostics?.execBlocked) return;
+    const ok = await askConfirmation({
+      title: t("rules.execution.dismissAllConfirmTitle"),
+      description: t("rules.execution.dismissAllConfirmDesc", {
+        value0: diagnostics.execBlocked,
+      }),
+      action: t("rules.execution.dismiss"),
+    });
+    if (!ok) return;
+    setDiagBusy(true);
+    try {
+      const n = await call<number>("dismiss_blocked_rule_executions", {
+        ruleId: null,
+      });
+      toast.success(t("rules.execution.dismissedToast", { value0: n }));
+      setHistoryRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+  const perRuleRunMap: Record<string, RuleRunPerRuleCount> = {};
+  if (diagnostics) {
+    for (const row of diagnostics.perRuleRuns) {
+      perRuleRunMap[row.ruleId] = row;
+    }
+  }
+  const totalBlockedCount = diagnostics
+    ? diagnostics.runsBlocked +
+      diagnostics.dirOpsBlocked +
+      diagnostics.execBlocked
+    : 0;
+  const totalPendingRuns = diagnostics
+    ? diagnostics.runsQueued + diagnostics.runsRunning + diagnostics.runsPaused
+    : 0;
+  const completed24hTotal = diagnostics
+    ? diagnostics.runsCompleted24h + diagnostics.dirOpsCompleted24h
+    : 0;
   async function loadRuleHistory(ruleId: string) {
     setRuleHistoryLoading(ruleId);
     try {
@@ -851,6 +975,194 @@ export function RulesPanel({
           </Tooltip>
         </TooltipProvider>
       </div>
+      {diagnostics && rulesList.length > 0 && (
+        <div
+          className={`rule-diagnostics-card${totalBlockedCount > 0 ? " is-blocked" : totalPendingRuns === 0 && diagnostics.dirOpsQueued === 0 ? " is-healthy" : ""}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {totalBlockedCount > 0 ? (
+                <AlertTriangle
+                  size={15}
+                  className="shrink-0 text-destructive"
+                  aria-hidden="true"
+                />
+              ) : totalPendingRuns > 0 || diagnostics.dirOpsQueued > 0 ? (
+                <Clock3
+                  size={15}
+                  className="shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              ) : (
+                <CheckCircle2
+                  size={15}
+                  className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="text-[13px] font-medium">
+                {totalBlockedCount > 0
+                  ? t("rules.diagnostics.blockedTitle", {
+                      value0: totalBlockedCount,
+                    })
+                  : totalPendingRuns > 0 || diagnostics.dirOpsQueued > 0
+                    ? t("rules.diagnostics.queueTitle")
+                    : t("rules.diagnostics.healthyTitle")}
+              </span>
+              {totalBlockedCount === 0 &&
+                totalPendingRuns === 0 &&
+                diagnostics.dirOpsQueued === 0 && (
+                  <span className="text-xs text-muted-foreground">
+                    {t("rules.diagnostics.healthyDetail", {
+                      value0: completed24hTotal,
+                    })}
+                  </span>
+                )}
+              {(totalPendingRuns > 0 || diagnostics.dirOpsQueued > 0) && (
+                <span className="text-xs text-muted-foreground">
+                  {totalPendingRuns > 0
+                    ? t("rules.diagnostics.queueDetail", {
+                        value0: totalPendingRuns,
+                        value1: diagnostics.runsRunning,
+                      })
+                    : ""}
+                  {diagnostics.activeRunStep
+                    ? ` · ${t("rules.diagnostics.queueCurrent", {
+                        value0: diagnostics.activeRunFolder
+                          ? `${diagnostics.activeRunStep} / ${diagnostics.activeRunFolder}`
+                          : diagnostics.activeRunStep,
+                      })}`
+                    : ""}
+                  {diagnostics.dirOpsQueued > 0
+                    ? ` · ${t("rules.diagnostics.queueDirOps", {
+                        value0: diagnostics.dirOpsQueued,
+                      })}`
+                    : ""}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {diagnostics.runsBlocked > 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={diagBusy}
+                  onClick={() => void retryBlockedRunsFromBanner()}
+                >
+                  {t("rules.diagnostics.retryBlockedRuns", {
+                    value0: diagnostics.runsBlocked,
+                  })}
+                </Button>
+              )}
+              {diagnostics.dirOpsBlocked > 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={diagBusy}
+                  onClick={() => void retryBlockedServerTasksFromBanner()}
+                >
+                  {t("rules.diagnostics.retryServerTasks", {
+                    value0: diagnostics.dirOpsBlocked,
+                  })}
+                </Button>
+              )}
+              {diagnostics.execBlocked > 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={diagBusy}
+                  onClick={() => void dismissAllBlockedExecsFromBanner()}
+                >
+                  {t("rules.diagnostics.dismissBlockedExecs", {
+                    value0: diagnostics.execBlocked,
+                  })}
+                </Button>
+              )}
+              {diagnostics.dirOpsBlocked > 0 && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={onShowTasks}
+                >
+                  {t("rules.diagnostics.viewTasks")}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={diagBusy}
+                onClick={() => setHistoryRefreshKey((k) => k + 1)}
+              >
+                <RefreshCw size={12} aria-hidden="true" />
+                <span>{t("rules.diagnostics.refresh")}</span>
+              </Button>
+            </div>
+          </div>
+          {diagnostics.blockedReasons.length > 0 && (
+            <>
+              <p className="m-0 text-xs text-muted-foreground">
+                {t("rules.diagnostics.blockedSubtitle")}
+              </p>
+              <div className="flex flex-col gap-2">
+                {diagnostics.blockedReasons.map((reason) => (
+                  <div
+                    key={`${reason.source}:${reason.rawError}`}
+                    className="rule-diagnostics-reason"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <Badge variant="destructive">
+                          {t("rules.diagnostics.reasonCount", {
+                            value0: reason.count,
+                          })}
+                        </Badge>
+                        <Badge variant="outline">
+                          {reasonSourceLabel(reason.source)}
+                        </Badge>
+                        <span className="text-[12.5px] font-medium">
+                          {t(reasonTitleKey[reason.code] ?? reasonTitleKey.other)}
+                        </span>
+                      </div>
+                      {reason.latestAt && (
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
+                          {formatMailListTime(reason.latestAt)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="rule-diagnostics-raw-error">
+                      {reason.rawError}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
+                      <span>
+                        {t(reasonHintKey[reason.code] ?? reasonHintKey.other)}
+                      </span>
+                      {reason.affectedRules.length > 0 && (
+                        <span>
+                          {t("rules.diagnostics.affectedRules", {
+                            value0: reason.affectedRules.join("、"),
+                          })}
+                        </span>
+                      )}
+                      {reason.sampleFolders.length > 0 && (
+                        <span>
+                          {t("rules.diagnostics.sampleFolders", {
+                            value0: reason.sampleFolders.join("、"),
+                          })}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
       <div
         className={`rule-list ${rulesList.length ? "" : "rule-list-empty"}`}
       >
@@ -869,6 +1181,14 @@ export function RulesPanel({
                   step.destination.toLowerCase()),
           );
           const summary = historySummaries[r.id];
+          const runCount = perRuleRunMap[r.id];
+          const hasBodyAllFoldersRisk =
+            r.enabled &&
+            r.conditions.some((c) => c.field === "body") &&
+            steps.some(
+              (s) => remoteAction(s) && s.sourceFolder === ALL_SOURCE_FOLDERS,
+            ) &&
+            rulesList.slice(i + 1).some((later) => later.enabled);
           const isHistoryOpen = expandedRuleHistoryId === r.id;
           const isDragging = draggedRuleId === r.id;
           const isDropTarget =
@@ -1045,7 +1365,56 @@ export function RulesPanel({
                       })}
                     </Badge>
                   )}
+                  {runCount && runCount.blocked > 0 && (
+                    <Badge variant="destructive" className="text-[11px]">
+                      {t("rules.history.blockedRuns", {
+                        value0: runCount.blocked,
+                      })}
+                    </Badge>
+                  )}
+                  {runCount && runCount.queued > 0 && (
+                    <Badge variant="outline" className="text-[11px]">
+                      {t("rules.history.queuedRuns", {
+                        value0: runCount.queued,
+                      })}
+                    </Badge>
+                  )}
+                  {summary && (summary.completed24h ?? 0) > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="rule-health-pill-24h text-[11px]"
+                    >
+                      {t("rules.history.completed24h", {
+                        value0: summary.completed24h ?? 0,
+                      })}
+                    </Badge>
+                  )}
+                  {summary && summary.completed > 0 && summary.lastAt && (
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      {t("rules.history.lastHit", {
+                        value0: formatMailListTime(summary.lastAt),
+                      })}
+                    </span>
+                  )}
+                  {hasBodyAllFoldersRisk && (
+                    <Badge
+                      variant="outline"
+                      className="rule-scope-hint-pill text-[11px]"
+                    >
+                      {t("rules.history.bodyScopeHint")}
+                    </Badge>
+                  )}
                 </div>
+                {summary?.topError && (
+                  <p className="rule-card-error-hint">
+                    <AlertTriangle
+                      size={12}
+                      className="mt-0.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{summary.topError}</span>
+                  </p>
+                )}
               </div>
               <div className="rule-controls">
                 <Switch
@@ -1187,7 +1556,11 @@ export function RulesPanel({
         onOpenMail={onOpenMail}
         defaultCollapsed={true}
       />
-      <RuleRunsPanel refreshKey={historyRefreshKey} />
+      <RuleRunsPanel
+        refreshKey={historyRefreshKey}
+        diagnostics={diagnostics}
+        onMutated={() => setHistoryRefreshKey((k) => k + 1)}
+      />
       <Dialog
         open={!!editing}
         onOpenChange={(v) => {

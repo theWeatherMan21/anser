@@ -827,3 +827,126 @@ it("allows selecting all folders as the source for remote move rules", async () 
     ],
   });
 });
+
+it("renders grouped blocking diagnostics, per-rule 24h health, inline topError, and recovery actions", async () => {
+  const bodyRule: Rule = {
+    id: "rule-body-direct",
+    name: "Direct",
+    accountId: account.id,
+    enabled: true,
+    mode: "all",
+    conditions: [{ field: "body", operator: "contains", value: "Dear Russo" }],
+    action: "serverMove",
+    sourceFolder: "*",
+    destination: "Direct",
+    actions: [
+      { action: "serverMove", sourceFolder: "*", destination: "Direct" },
+    ],
+    stop: true,
+  };
+  const laterRule: Rule = {
+    id: "rule-later-jevon",
+    name: "Jevon",
+    accountId: account.id,
+    enabled: true,
+    mode: "any",
+    conditions: [{ field: "subject", operator: "contains", value: "KTL" }],
+    action: "serverMove",
+    sourceFolder: "*",
+    destination: "Archive",
+    actions: [
+      { action: "serverMove", sourceFolder: "*", destination: "Archive" },
+    ],
+    stop: false,
+  };
+  vi.spyOn(api, "call").mockImplementation(async <T,>(command: string) => {
+    if (command === "folder_settings") return settings as T;
+    if (command === "rule_history_summary")
+      return [
+        {
+          ruleId: bodyRule.id,
+          total: 240,
+          completed: 239,
+          completed24h: 12,
+          pending: 0,
+          attention: 1,
+          lastAt: "2026-12-26T05:00:00Z",
+          topError: "目标邮件编号已指向其他本地记录，请重新收取核对",
+        },
+      ] as T;
+    if (command === "rule_diagnostics")
+      return {
+        runsQueued: 497,
+        runsRunning: 1,
+        runsPaused: 0,
+        runsBlocked: 86,
+        runsCompleted24h: 30,
+        dirOpsQueued: 1,
+        dirOpsBlocked: 2,
+        dirOpsCompleted24h: 5,
+        execBlocked: 0,
+        activeRunStep: "Direct",
+        activeRunFolder: "Jevon 组",
+        blockedReasons: [
+          {
+            source: "rule_run",
+            code: "content_changed",
+            rawError: "规则原件内容已变化，未执行后续动作",
+            count: 86,
+            affectedRules: ["Direct"],
+            sampleFolders: ["Jevon 组"],
+            latestAt: "2026-12-26T05:25:00Z",
+          },
+          {
+            source: "directory_operation",
+            code: "target_conflict",
+            rawError: "目标邮件编号已指向其他本地记录，请重新收取核对",
+            count: 2,
+            affectedRules: ["Direct"],
+            sampleFolders: ["收件箱"],
+            latestAt: "2026-12-26T05:20:00Z",
+          },
+        ],
+        perRuleRuns: [
+          {
+            ruleId: bodyRule.id,
+            ruleName: "Direct",
+            queued: 497,
+            blocked: 86,
+          },
+        ],
+      } as T;
+    if (command === "rule_runs") return [] as T;
+    if (command === "rule_run_bulk_action") return 86 as T;
+    if (command === "retry_blocked_directory_operations") return 2 as T;
+    return undefined as T;
+  });
+
+  await act(async () =>
+    root.render(
+      <SidebarProvider>
+        <RulesPanel
+          data={{ ...data, rules: [bodyRule, laterRule] }}
+          onChange={vi.fn()}
+          onShowTasks={vi.fn()}
+        />
+      </SidebarProvider>,
+    ),
+  );
+
+  expect(document.body.textContent).toContain("检测到 88 项阻塞");
+  expect(document.body.textContent).toContain("在线邮件头格式与原件校验不一致");
+  expect(document.body.textContent).toContain("规则原件内容已变化，未执行后续动作");
+  expect(document.body.textContent).toContain("近24h完成 12 封");
+  expect(document.body.textContent).toContain("排队核对 497 封");
+  expect(document.body.textContent).toContain("核对阻塞 86 封");
+  expect(document.body.textContent).toContain("正文+全部文件夹");
+  expect(document.body.textContent).toContain("目标邮件编号已指向其他本地记录，请重新收取核对");
+
+  await click("重试阻塞核对 (86)");
+  expect(api.call).toHaveBeenCalledWith("rule_run_bulk_action", {
+    action: "retry_blocked",
+  });
+  await click("重试服务器任务 (2)");
+  expect(api.call).toHaveBeenCalledWith("retry_blocked_directory_operations");
+});

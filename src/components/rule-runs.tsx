@@ -12,10 +12,12 @@ import { Skeleton } from "./ui/skeleton";
 import { TaskCellText, TaskDataTable } from "./task-data-table";
 import { TaskPanelHeader } from "./task-panel-header";
 import { Card, CardContent } from "./ui/card";
+import type { RuleDiagnostics } from "@/lib/types";
 export type RuleRun = {
   id: string;
   accountEmail: string;
   subject: string;
+  sourceFolder?: string;
   step: string;
   cursor: number;
   total: number;
@@ -44,7 +46,15 @@ const states: Record<string, string> = {
     return t("common.canceled");
   },
 };
-export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
+export function RuleRunsPanel({
+  refreshKey = 0,
+  diagnostics,
+  onMutated,
+}: {
+  refreshKey?: number;
+  diagnostics?: RuleDiagnostics | null;
+  onMutated?: () => void;
+}) {
   const { askConfirmation, confirmationDialog } = useConfirmation();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<RuleRun[] | null>(null),
@@ -57,6 +67,13 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
       .length ?? 0;
   const blockedCount =
     items?.filter((item) => item.status === "blocked").length ?? 0;
+  const truePending = diagnostics
+    ? diagnostics.runsQueued +
+      diagnostics.runsRunning +
+      diagnostics.runsPaused +
+      diagnostics.runsBlocked
+    : pendingCount;
+  const trueBlocked = diagnostics ? diagnostics.runsBlocked : blockedCount;
   useEffect(() => {
     let live = true;
     const update = coalesceRefresh(async () => {
@@ -90,6 +107,7 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
     try {
       await call("rule_run_action", { id, action: kind });
       await reload.current();
+      onMutated?.();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -120,6 +138,7 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
           : t("rules.run.cancelledAllToast", { value0: count }),
       );
       await reload.current();
+      onMutated?.();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -134,21 +153,29 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
           <TaskPanelHeader
             title={t("rules.run.ruleProcessingTasks")}
             badge={
-              <Badge
-                variant={
-                  items?.some((item) => item.status === "blocked")
-                    ? "destructive"
-                    : "secondary"
-                }
-              >
-                {items?.filter(
-                  (item) => !["completed", "cancelled"].includes(item.status),
-                ).length ?? 0}{" "}
-                {t("rules.run.itemsPending")}
-              </Badge>
+              <div className="flex items-center gap-1.5">
+                <Badge variant={trueBlocked > 0 ? "destructive" : "secondary"}>
+                  {diagnostics && truePending > (items?.length ?? 0)
+                    ? t("rules.diagnostics.pendingCountTrue", {
+                        value0: truePending,
+                        value1: pendingCount,
+                      })
+                    : `${truePending} ${t("rules.run.itemsPending")}`}
+                </Badge>
+                {diagnostics && trueBlocked > 0 && (
+                  <Badge variant="destructive">
+                    {t("rules.diagnostics.blockedBadge", {
+                      value0: trueBlocked,
+                    })}
+                  </Badge>
+                )}
+              </div>
             }
             description={t("rules.run.latestTasksFailuresStop")}
-            onRefresh={() => reload.current()}
+            onRefresh={async () => {
+              await reload.current();
+              onMutated?.();
+            }}
           />
           {error && !open && (
             <div className="px-4">
@@ -159,9 +186,9 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
           )}
           <CollapsibleContent>
             <CardContent className="flex flex-col gap-4">
-              {(blockedCount > 0 || pendingCount > 0) && (
+              {(trueBlocked > 0 || truePending > 0) && (
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                  {blockedCount > 0 && (
+                  {trueBlocked > 0 && (
                     <Button
                       size="xs"
                       variant="outline"
@@ -171,7 +198,7 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
                       {t("rules.run.retryAllBlocked")}
                     </Button>
                   )}
-                  {pendingCount > 0 && (
+                  {truePending > 0 && (
                     <Button
                       size="xs"
                       variant="ghost"
@@ -227,7 +254,12 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
                     ),
                     step: (
                       <TaskCellText
-                        text={`${item.status === "completed" ? t("rules.run.last") : t("rules.run.currentStep")}：${step}`}
+                        text={`${item.status === "completed" ? t("rules.run.last") : t("rules.run.currentStep")}：${step}${item.sourceFolder ? ` · ${item.sourceFolder}` : ""}`}
+                        detail={
+                          item.sourceFolder
+                            ? `${step} · ${item.sourceFolder}`
+                            : step
+                        }
                       />
                     ),
                     progress: (
@@ -243,7 +275,9 @@ export function RuleRunsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
                         {states[item.status] || item.status}
                       </Badge>
                     ),
-                    reason: item.error && <TaskCellText text={item.error} />,
+                    reason: item.error && (
+                      <TaskCellText text={item.error} detail={item.error} />
+                    ),
                     time: item.updatedAt ? (
                       <TaskCellText
                         text={formatMailListTime(item.updatedAt)}

@@ -90,6 +90,34 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<DirectoryOperation> {
     Ok(op)
 }
 const COLUMNS: &str = "data,status,error,content_hash,receipt";
+fn same_message_identity(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    mail_a: &str,
+    mail_b: &str,
+) -> Result<bool> {
+    if mail_a == mail_b {
+        return Ok(true);
+    }
+    let id_a: Option<String> = db
+        .query_row(
+            "SELECT COALESCE(json_extract(data,'$.messageId'),'') FROM messages WHERE id=?1 AND account_id=?2",
+            params![mail_a, account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let id_b: Option<String> = db
+        .query_row(
+            "SELECT COALESCE(json_extract(data,'$.messageId'),'') FROM messages WHERE id=?1 AND account_id=?2",
+            params![mail_b, account_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    Ok(matches!((id_a, id_b), (Some(a), Some(b)) if !a.is_empty() && a == b))
+}
+
 fn check_other_move(db: &rusqlite::Connection, op: &DirectoryOperation) -> Result<()> {
     let moving:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM directory_operations WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND id!=?4 AND kind='move' AND status NOT IN ('completed','cancelled','blocked'))",params![op.account_id,op.folder,op.remote_id,op.id],|r|r.get(0)).map_err(err)?;
     if moving {
@@ -558,8 +586,12 @@ impl Store {
             )
             .optional()
             .map_err(err)?;
-        if linked.is_some_and(|mail| mail != current.mail_id) {
-            return Err("目标编号已关联其他邮件，不能移除原目录邮件".into());
+        if let Some(mail) = linked {
+            if mail != current.mail_id
+                && !same_message_identity(&tx, &current.account_id, &mail, &current.mail_id)?
+            {
+                return Err("目标编号已关联其他邮件，不能移除原目录邮件".into());
+            }
         }
         let mut source_check = current.clone();
         source_check.status = "queued".into();
@@ -599,8 +631,31 @@ impl Store {
             )
             .optional()
             .map_err(err)?;
-        if exists.as_ref().is_some_and(|id| id != &op.mail_id) {
-            return Err("目标邮件编号已指向其他本地记录，请重新收取核对".into());
+        if let Some(other) = exists.as_deref() {
+            if other != op.mail_id {
+                if same_message_identity(&tx, &op.account_id, other, &op.mail_id)? {
+                    tx.execute(
+                        "UPDATE sources SET active=1 WHERE account_id=?1 AND folder=?2 AND remote_id=?3",
+                        params![op.account_id, op.target, remote],
+                    )
+                    .map_err(err)?;
+                    if op.kind == "move" {
+                        tx.execute(
+                            "UPDATE sources SET active=0 WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND mail_id=?4",
+                            params![op.account_id, op.folder, op.remote_id, op.mail_id],
+                        )
+                        .map_err(err)?;
+                    }
+                    tx.execute(
+                        "UPDATE directory_operations SET status='completed',error='',updated_at=?2 WHERE id=?1",
+                        params![op.id, chrono::Utc::now().timestamp()],
+                    )
+                    .map_err(err)?;
+                    tx.commit().map_err(err)?;
+                    return Ok(());
+                }
+                return Err("目标邮件编号已指向其他本地记录，请重新收取核对".into());
+            }
         }
         if tx.execute("INSERT INTO sources(account_id,folder,remote_id,mail_id,active) SELECT ?1,?2,?3,id,1 FROM messages WHERE id=?4 AND account_id=?1 ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET active=1",params![op.account_id,op.target,remote,op.mail_id]).map_err(err)? != 1 {
             return Err("原本地邮件记录已不存在；服务器确认保留，请核对目标目录".into());
@@ -620,6 +675,40 @@ impl Store {
         // missing receipt after submission cannot be safely resent.
         self.db()?.execute("UPDATE directory_operations SET status=CASE WHEN status='cleanup_submitted' THEN 'cleanup_uncertain' WHEN status='cleanup_running' THEN 'cleanup_blocked' WHEN status IN ('confirmed','verifying') THEN 'confirmed' WHEN status='submitted' AND (?3=0 OR kind='move') THEN 'uncertain' ELSE 'blocked' END,error=?2,next_attempt=?4,updated_at=?5 WHERE id=?1 AND status IN ('preparing','submitted','confirmed','verifying','cleanup_running','cleanup_submitted')",params![id,reason,definite_rejection,chrono::Utc::now().timestamp()+60,chrono::Utc::now().timestamp()]).map_err(err)?;
         Ok(())
+    }
+    pub fn retry_blocked_directory_operations(&self) -> Result<u64> {
+        let ids: Vec<(String, String)> = {
+            let db = self.db()?;
+            let mut st = db
+                .prepare(
+                    "SELECT id, status FROM directory_operations
+                     WHERE status IN ('blocked', 'cleanup_blocked', 'cleanup_uncertain')",
+                )
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            rows
+        };
+        let mut retried = 0u64;
+        for (id, status) in ids {
+            let ok = if status == "blocked" {
+                self.directory_action(&id, "retry").is_ok()
+            } else {
+                self.directory_action(&id, "continue_move")
+                    .or_else(|_| self.directory_action(&id, "verify"))
+                    .is_ok()
+            };
+            if ok {
+                retried += 1;
+            }
+        }
+        if retried > 0 {
+            self.wake.directory_operations.notify();
+        }
+        Ok(retried)
     }
     pub(crate) fn due_copies(&self, account: &str) -> Result<Vec<DirectoryOperation>> {
         let db = self.db()?;
@@ -1269,5 +1358,146 @@ pub(crate) mod tests {
         assert_eq!(observed.receipt.unwrap().uid, 34);
         assert_eq!(store.due_copies(&a.id).unwrap()[0].status, "confirmed");
         assert!(store.directory_action(&job, "retry").is_err());
+    }
+
+    #[test]
+    fn complete_copy_self_heals_duplicate_local_record_with_same_message_id_only() {
+        let (_temp, store, a, _) = fixture();
+        let raw_with_id = format!(
+            "Message-ID: <same-id@example.com>\r\n{}",
+            String::from_utf8(crate::tests::raw()).unwrap()
+        );
+        store
+            .ingest(&a, "INBOX", "7:20", raw_with_id.as_bytes(), false)
+            .unwrap();
+        let id: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT mail_id FROM sources WHERE account_id=?1 AND folder='INBOX' AND remote_id='7:20'",
+                [&a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orig_msgid: String = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(data,'$.messageId') FROM messages WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orig_msgid, "<same-id@example.com>");
+
+        // Insert a second local message row with the SAME Message-ID linked to target 9:34
+        let same_data = store
+            .db()
+            .unwrap()
+            .query_row("SELECT data FROM messages WHERE id=?1", [&id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap();
+        let mut same_mail: Mail = serde_json::from_str(&same_data).unwrap();
+        same_mail.id = "dup-same-msgid".into();
+        same_mail.hash = "hash-same-msgid".into();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages(id,account_id,hash,data,parser_version) VALUES(?1,?2,?3,?4,1)",
+                params![
+                    same_mail.id,
+                    a.id,
+                    same_mail.hash,
+                    serde_json::to_string(&same_mail).unwrap()
+                ],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources VALUES(?1,'Archive','9:34',?2,0)",
+                params![a.id, same_mail.id],
+            )
+            .unwrap();
+
+        let job = store.queue_move(&id, "INBOX", "Archive").unwrap();
+        let op = store.directory_operation(&job).unwrap();
+        store.claim_copy(&op).unwrap();
+        store.submit_copy(&op, "full-hash").unwrap();
+        store
+            .save_copy_receipt(
+                &op,
+                &CopyReceipt {
+                    validity: 9,
+                    uid: 34,
+                },
+            )
+            .unwrap();
+        let confirmed = store.directory_operation(&job).unwrap();
+        store.complete_copy(&confirmed).unwrap();
+        assert_eq!(store.directory_operation(&job).unwrap().status, "completed");
+        let target_active: bool = store
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT active FROM sources WHERE account_id=?1 AND folder='Archive' AND remote_id='9:34'",
+                [&a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(target_active);
+
+        // Different Message-ID must STILL be rejected
+        let mut diff_mail = same_mail.clone();
+        diff_mail.id = "dup-diff-msgid".into();
+        diff_mail.hash = "hash-diff-msgid".into();
+        diff_mail.message_id = "<completely-different@example.com>".into();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages(id,account_id,hash,data,parser_version) VALUES(?1,?2,?3,?4,1)",
+                params![
+                    diff_mail.id,
+                    a.id,
+                    diff_mail.hash,
+                    serde_json::to_string(&diff_mail).unwrap()
+                ],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources VALUES(?1,'INBOX','7:55',?2,1)",
+                params![a.id, id],
+            )
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sources VALUES(?1,'Archive','9:99',?2,1)",
+                params![a.id, diff_mail.id],
+            )
+            .unwrap();
+        let job2 = store.queue_move(&id, "INBOX", "Archive").unwrap();
+        let op2 = store.directory_operation(&job2).unwrap();
+        store.claim_copy(&op2).unwrap();
+        store.submit_copy(&op2, "full-hash-2").unwrap();
+        store
+            .save_copy_receipt(
+                &op2,
+                &CopyReceipt {
+                    validity: 9,
+                    uid: 99,
+                },
+            )
+            .unwrap();
+        let confirmed2 = store.directory_operation(&job2).unwrap();
+        assert!(store.complete_copy(&confirmed2).is_err());
     }
 }

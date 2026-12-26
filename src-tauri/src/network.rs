@@ -4059,14 +4059,8 @@ mod tests {
         );
         responses.extend_from_slice(raw);
         responses.extend_from_slice(
-            format!(
-                ")\r\na3 OK Original\r\n* 1 FETCH (UID 12 BODY[HEADER] {{{}}}\r\n",
-                header.len()
-            )
-            .as_bytes(),
+            b")\r\na3 OK Original\r\n* 1 FETCH (UID 12 FLAGS ())\r\na4 OK Fetch\r\na5 OK Stored\r\n* 1 FETCH (UID 12 FLAGS (\\Flagged))\r\na6 OK Confirmed\r\n",
         );
-        responses.extend_from_slice(header);
-        responses.extend_from_slice(b")\r\na4 OK Headers\r\n* 1 FETCH (UID 12 FLAGS ())\r\na5 OK Fetch\r\na6 OK Stored\r\n* 1 FETCH (UID 12 FLAGS (\\Flagged))\r\na7 OK Confirmed\r\n");
         let (result, written) = flag_round(
             &responses,
             &format!("content:12:{}", archive::digest(header)),
@@ -4074,7 +4068,7 @@ mod tests {
             true,
         );
         assert!(result.is_ok());
-        assert!(written.contains("BODY.PEEK[HEADER]"));
+        assert!(!written.contains("BODY.PEEK[HEADER]"));
         assert!(written.contains("+FLAGS.SILENT (\\Flagged)"));
     }
     fn discovery_round(responses: &[u8]) -> (Result<Vec<RemoteFolder>>, String) {

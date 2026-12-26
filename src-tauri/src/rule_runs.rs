@@ -44,6 +44,8 @@ pub struct RuleRunView {
     pub id: String,
     pub account_email: String,
     pub subject: String,
+    #[serde(default)]
+    pub source_folder: String,
     pub step: String,
     pub cursor: usize,
     pub total: usize,
@@ -55,7 +57,22 @@ pub struct RuleRunView {
 pub fn initialize(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS rule_runs(id TEXT PRIMARY KEY,mail_id TEXT NOT NULL UNIQUE,data TEXT NOT NULL,status TEXT NOT NULL,cursor INTEGER NOT NULL,revision INTEGER NOT NULL,error TEXT NOT NULL,updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS rule_runs_pending ON rule_runs(status,updated_at);
-    UPDATE rule_runs SET status='queued',revision=revision+1,error='应用退出后继续规则处理' WHERE status='running';").map_err(err)
+    UPDATE rule_runs SET status='queued',revision=revision+1,error='应用退出后继续规则处理' WHERE status='running';").map_err(err)?;
+    if let Ok(cfg) = current_configuration(db) {
+        let _ = db.execute(
+            "UPDATE rule_runs
+             SET status='queued',
+                 error='',
+                 revision=revision+1,
+                 data=json_set(data,'$.status','queued','$.error','','$.revision',revision+1)
+             WHERE status='blocked'
+               AND cursor=0
+               AND error='规则原件内容已变化，未执行后续动作'
+               AND json_extract(data,'$.configuration')=?1",
+            [cfg],
+        );
+    }
+    Ok(())
 }
 pub(crate) fn configuration(rs: &[Rule]) -> Result<String> {
     let mut rs = rules::expand(rs);
@@ -374,6 +391,7 @@ impl Store {
                     id: job.id,
                     account_email: job.source.account_email,
                     subject: job.source.subject,
+                    source_folder: crate::remote::display_name(&job.source.folder),
                     step: job
                         .rules
                         .get(if job.status == "completed" {
@@ -792,11 +810,27 @@ impl Store {
         Ok(())
     }
 }
+pub(crate) fn next_queued_run(db: &rusqlite::Connection) -> Result<Option<RuleRun>> {
+    db.query_row(
+        &format!(
+            "SELECT {COLUMNS} FROM rule_runs
+             WHERE status='queued'
+             ORDER BY (json_extract(data,'$.source.folder') = 'INBOX' COLLATE NOCASE) DESC,
+                      updated_at DESC
+             LIMIT 1"
+        ),
+        [],
+        decode,
+    )
+    .optional()
+    .map_err(err)
+}
+
 pub fn start(store: Store, app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         let seen = store.wake.rule_runs.snapshot();
         let next = (|| -> Result<Option<RuleRun>> {
-            store.db()?.query_row(&format!("SELECT {COLUMNS} FROM rule_runs WHERE status='queued' ORDER BY updated_at LIMIT 1"),[],decode).optional().map_err(err)
+            next_queued_run(&*store.db()?)
         })();
         match next {
             Ok(Some(job)) => {
@@ -1678,5 +1712,69 @@ mod tests {
             .unwrap();
         assert_eq!(store.rule_run_bulk_action("retry_blocked").unwrap(), 0);
         assert_eq!(store.rule_run(&job.id).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn defer_skips_unmatched_rules_prioritizes_inbox_and_autorequeues_content_changed() {
+        let (_dir, store, account, id, _) = fixture();
+        let mut unmatched = rule(&account, "star");
+        unmatched.id = "soa-unmatched".into();
+        unmatched.name = "SOA".into();
+        unmatched.conditions = vec![Condition {
+            field: "subject".into(),
+            operator: "contains".into(),
+            value: "does-not-match-anything".into(),
+        }];
+        let mut body_rule = rule(&account, "read");
+        body_rule.id = "direct-body".into();
+        body_rule.name = "Direct".into();
+        body_rule.conditions = vec![Condition {
+            field: "body".into(),
+            operator: "contains".into(),
+            value: "Please keep".into(),
+        }];
+        store.save_rules(&[unmatched, body_rule]).unwrap();
+
+        // Add a second older-queued non-INBOX mail to verify INBOX priority ordering.
+        let other_raw = b"From: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: Other\r\nDate: Tue, 29 Sep 2026 10:00:00 +0800\r\nMessage-ID: <other-folder-1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlease keep other.\r\n";
+        store
+            .ingest(&account, "Jevon &fsQ-", "8:1", other_raw, false)
+            .unwrap();
+        store.run_rules().unwrap();
+
+        let views = store.rule_runs().unwrap();
+        let inbox_view = views
+            .iter()
+            .find(|v| v.source_folder == "收件箱")
+            .expect("inbox run view");
+        assert_eq!(inbox_view.step, "Direct");
+        assert_eq!(inbox_view.total, 1);
+
+        // Even when the non-INBOX run has a newer timestamp, INBOX must dequeue first.
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_runs SET updated_at='2099-01-01T00:00:00+00:00' WHERE json_extract(data,'$.source.folder')='Jevon &fsQ-'",
+                [],
+            )
+            .unwrap();
+        let next = next_queued_run(&*store.db().unwrap()).unwrap().unwrap();
+        assert_eq!(next.source.folder, "INBOX");
+        assert_eq!(next.mail_id, id);
+
+        // Auto-recovery on initialize requeues cursor=0 false-positive blocked rows matching current config.
+        let cfg = current_configuration(&*store.db().unwrap()).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE rule_runs SET status='blocked', cursor=0, error='规则原件内容已变化，未执行后续动作', data=json_set(data,'$.configuration',?2) WHERE id=?1",
+                params![next.id, cfg],
+            )
+            .unwrap();
+        initialize(&*store.db().unwrap()).unwrap();
+        assert_eq!(store.rule_run(&next.id).unwrap().status, "queued");
+        assert_eq!(store.rule_run(&next.id).unwrap().error, "");
     }
 }

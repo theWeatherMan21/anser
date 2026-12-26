@@ -638,6 +638,22 @@ async fn rule_history_summary(
         .map_err(err)?
 }
 #[tauri::command]
+async fn rule_diagnostics(
+    state: tauri::State<'_, AppState>,
+) -> Result<rule_operations::RuleDiagnostics> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.rule_diagnostics())
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
+async fn retry_blocked_directory_operations(state: tauri::State<'_, AppState>) -> Result<u64> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.retry_blocked_directory_operations())
+        .await
+        .map_err(err)?
+}
+#[tauri::command]
 async fn rule_runs(state: tauri::State<'_, AppState>) -> Result<Vec<rule_runs::RuleRunView>> {
     let store = state.store.clone();
     tauri::async_runtime::spawn_blocking(move || store.rule_runs())
@@ -4128,6 +4144,8 @@ pub fn run() {
             rule_executions,
             rule_history,
             rule_history_summary,
+            rule_diagnostics,
+            retry_blocked_directory_operations,
             rule_runs,
             rule_run_action,
             rule_run_bulk_action,

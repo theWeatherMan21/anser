@@ -532,7 +532,51 @@ export interface RuleHistorySummary {
   ruleId: string;
   total: number;
   completed: number;
+  completed24h?: number;
   pending: number;
   attention: number;
   lastAt: string;
+  topError?: string;
+}
+
+export interface RuleBlockReason {
+  source: "rule_run" | "directory_operation" | "rule_execution" | string;
+  code:
+    | "content_changed"
+    | "duplicate_source"
+    | "target_conflict"
+    | "network"
+    | "folder_isolated"
+    | "config_changed"
+    | "decode_error"
+    | "other"
+    | string;
+  rawError: string;
+  count: number;
+  affectedRules: string[];
+  sampleFolders: string[];
+  latestAt: string;
+}
+
+export interface RuleRunPerRuleCount {
+  ruleId: string;
+  ruleName: string;
+  queued: number;
+  blocked: number;
+}
+
+export interface RuleDiagnostics {
+  runsQueued: number;
+  runsRunning: number;
+  runsPaused: number;
+  runsBlocked: number;
+  runsCompleted24h: number;
+  dirOpsQueued: number;
+  dirOpsBlocked: number;
+  dirOpsCompleted24h: number;
+  execBlocked: number;
+  activeRunStep: string;
+  activeRunFolder: string;
+  blockedReasons: RuleBlockReason[];
+  perRuleRuns: RuleRunPerRuleCount[];
 }

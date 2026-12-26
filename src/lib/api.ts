@@ -1071,7 +1071,25 @@ export async function call<T = void>(
       case "rule_run_action":
         throw new Error(t("demo.samplePreviewNotRun"));
       case "rule_run_bulk_action":
+      case "retry_blocked_directory_operations":
         result = 0;
+        break;
+      case "rule_diagnostics":
+        result = {
+          runsQueued: 0,
+          runsRunning: 0,
+          runsPaused: 0,
+          runsBlocked: 0,
+          runsCompleted24h: 0,
+          dirOpsQueued: 0,
+          dirOpsBlocked: 0,
+          dirOpsCompleted24h: 0,
+          execBlocked: 0,
+          activeRunStep: "",
+          activeRunFolder: "",
+          blockedReasons: [],
+          perRuleRuns: [],
+        };
         break;
       case "folder_health":
       case "sync_failures":
@@ -1998,6 +2016,7 @@ export async function call<T = void>(
         "rule_executions",
         "rule_history",
         "rule_history_summary",
+        "rule_diagnostics",
         "folder_settings",
         "retention_settings",
         "archive_jobs",

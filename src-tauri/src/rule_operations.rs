@@ -32,9 +32,85 @@ pub struct RuleHistorySummary {
     pub rule_id: String,
     pub total: u64,
     pub completed: u64,
+    #[serde(default)]
+    pub completed_24h: u64,
     pub pending: u64,
     pub attention: u64,
     pub last_at: String,
+    #[serde(default)]
+    pub top_error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleBlockReason {
+    pub source: String,
+    pub code: String,
+    pub raw_error: String,
+    pub count: u64,
+    pub affected_rules: Vec<String>,
+    pub sample_folders: Vec<String>,
+    pub latest_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleRunPerRuleCount {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub queued: u64,
+    pub blocked: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleDiagnostics {
+    pub runs_queued: u64,
+    pub runs_running: u64,
+    pub runs_paused: u64,
+    pub runs_blocked: u64,
+    pub runs_completed_24h: u64,
+    pub dir_ops_queued: u64,
+    pub dir_ops_blocked: u64,
+    pub dir_ops_completed_24h: u64,
+    pub exec_blocked: u64,
+    pub active_run_step: String,
+    pub active_run_folder: String,
+    pub blocked_reasons: Vec<RuleBlockReason>,
+    pub per_rule_runs: Vec<RuleRunPerRuleCount>,
+}
+
+fn classify_block_reason(raw_error: &str) -> &'static str {
+    let lower = raw_error.to_ascii_lowercase();
+    if raw_error.contains("内容已变化") || raw_error.contains("原件") {
+        "content_changed"
+    } else if raw_error.contains("多个来源")
+        || raw_error.contains("多个邮件来源")
+        || raw_error.contains("多个邮件编号")
+    {
+        "duplicate_source"
+    } else if raw_error.contains("已指向其他本地记录") || raw_error.contains("已关联其他邮件") {
+        "target_conflict"
+    } else if raw_error.contains("TLS")
+        || raw_error.contains("连接")
+        || lower.contains("timeout")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("network")
+        || lower.contains("disconnected")
+    {
+        "network"
+    } else if raw_error.contains("隔离") {
+        "folder_isolated"
+    } else if raw_error.contains("配置已变化")
+        || raw_error.contains("已删除")
+        || raw_error.contains("停用")
+    {
+        "config_changed"
+    } else if raw_error.contains("解码") {
+        "decode_error"
+    } else {
+        "other"
+    }
 }
 
 pub(crate) fn base_rule_id(id: &str) -> String {
@@ -593,22 +669,37 @@ impl Store {
     pub fn rule_history_summary(&self) -> Result<Vec<RuleHistorySummary>> {
         let db = self.db()?;
         ensure_history_tables(&db)?;
+        let cutoff_24h = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
         let mut by_rule: std::collections::BTreeMap<String, RuleHistorySummary> =
             std::collections::BTreeMap::new();
-        let record = |map: &mut std::collections::BTreeMap<String, RuleHistorySummary>,
-                      rule_id: String,
-                      status: &str,
-                      updated_at: String| {
+        let mut errors_by_rule: std::collections::BTreeMap<
+            String,
+            std::collections::HashMap<String, u64>,
+        > = std::collections::BTreeMap::new();
+        let mut record = |rule_id: String, status: &str, error: &str, updated_at: String| {
             let key = base_rule_id(&rule_id);
-            let entry = map.entry(key.clone()).or_insert_with(|| RuleHistorySummary {
-                rule_id: key,
+            let entry = by_rule.entry(key.clone()).or_insert_with(|| RuleHistorySummary {
+                rule_id: key.clone(),
                 ..Default::default()
             });
             entry.total += 1;
             match status {
-                "completed" => entry.completed += 1,
+                "completed" => {
+                    entry.completed += 1;
+                    if updated_at >= cutoff_24h {
+                        entry.completed_24h += 1;
+                    }
+                }
                 "blocked" | "uncertain" | "cleanup_uncertain" | "cleanup_blocked" => {
-                    entry.attention += 1
+                    entry.attention += 1;
+                    let trimmed = error.trim();
+                    if !trimmed.is_empty() {
+                        *errors_by_rule
+                            .entry(key)
+                            .or_default()
+                            .entry(trimmed.to_string())
+                            .or_insert(0) += 1;
+                    }
                 }
                 "cancelled" => {}
                 _ => entry.pending += 1,
@@ -623,6 +714,7 @@ impl Store {
                 .prepare(
                     "SELECT e.rule_id,
                             CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN 'blocked' ELSE COALESCE(d.status,e.status) END,
+                            CASE WHEN e.operation_id IS NOT NULL AND d.id IS NULL THEN '关联服务器任务已移除，请核对目录状态；不会自动重发' ELSE COALESCE(NULLIF(d.error,''),e.error,'') END,
                             e.updated_at
                      FROM rule_executions e
                      LEFT JOIN directory_operations d ON d.id=e.operation_id",
@@ -634,18 +726,19 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(err)?;
             for row in rows {
-                let (rid, status, updated_at) = row.map_err(err)?;
-                record(&mut by_rule, rid, &status, updated_at);
+                let (rid, status, error, updated_at) = row.map_err(err)?;
+                record(rid, &status, &error, updated_at);
             }
         }
 
         {
             let mut st = db
-                .prepare("SELECT rule_id, status, updated_at FROM rule_local_history")
+                .prepare("SELECT rule_id, status, error, updated_at FROM rule_local_history")
                 .map_err(err)?;
             let rows = st
                 .query_map([], |r| {
@@ -653,16 +746,292 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(err)?;
             for row in rows {
-                let (rid, status, updated_at) = row.map_err(err)?;
-                record(&mut by_rule, rid, &status, updated_at);
+                let (rid, status, error, updated_at) = row.map_err(err)?;
+                record(rid, &status, &error, updated_at);
+            }
+        }
+
+        for (rid, counts) in errors_by_rule {
+            if let Some(entry) = by_rule.get_mut(&rid) {
+                if let Some((top, _)) = counts
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+                {
+                    entry.top_error = top;
+                }
             }
         }
 
         Ok(by_rule.into_values().collect())
+    }
+
+    pub fn rule_diagnostics(&self) -> Result<RuleDiagnostics> {
+        let db = self.db()?;
+        ensure_history_tables(&db)?;
+        let now = chrono::Utc::now();
+        let cutoff_24h_rfc3339 = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let cutoff_24h_ts = now.timestamp() - 86_400;
+
+        let mut diag = RuleDiagnostics::default();
+        let mut reason_map: std::collections::HashMap<(String, String), RuleBlockReason> =
+            std::collections::HashMap::new();
+        let mut per_rule_map: std::collections::BTreeMap<String, RuleRunPerRuleCount> =
+            std::collections::BTreeMap::new();
+
+        let add_reason = |map: &mut std::collections::HashMap<(String, String), RuleBlockReason>,
+                          source: &str,
+                          raw_error: &str,
+                          rule_name: &str,
+                          folder: &str,
+                          updated_at: &str| {
+            let trimmed = raw_error.trim();
+            let normalized = if trimmed.is_empty() {
+                "未知阻塞原因"
+            } else {
+                trimmed
+            };
+            let key = (source.to_string(), normalized.to_string());
+            let entry = map.entry(key).or_insert_with(|| RuleBlockReason {
+                source: source.to_string(),
+                code: classify_block_reason(normalized).to_string(),
+                raw_error: normalized.to_string(),
+                count: 0,
+                affected_rules: Vec::new(),
+                sample_folders: Vec::new(),
+                latest_at: String::new(),
+            });
+            entry.count += 1;
+            if !rule_name.is_empty()
+                && entry.affected_rules.len() < 6
+                && !entry.affected_rules.iter().any(|r| r == rule_name)
+            {
+                entry.affected_rules.push(rule_name.to_string());
+            }
+            if !folder.is_empty()
+                && entry.sample_folders.len() < 6
+                && !entry.sample_folders.iter().any(|f| f == folder)
+            {
+                entry.sample_folders.push(folder.to_string());
+            }
+            if updated_at > entry.latest_at.as_str() {
+                entry.latest_at = updated_at.to_string();
+            }
+        };
+
+        // 1. Active/blocked rule_runs (indexed via rule_runs_pending(status, updated_at)).
+        let mut top_queued: Option<(bool, String, String, String)> = None;
+        {
+            let mut st = db
+                .prepare(
+                    "SELECT status,
+                            cursor,
+                            error,
+                            updated_at,
+                            COALESCE(json_extract(data,'$.source.folder'),''),
+                            COALESCE(json_extract(data,'$.rules[' || cursor || '].id'),''),
+                            COALESCE(json_extract(data,'$.rules[' || cursor || '].name'),'')
+                     FROM rule_runs
+                     WHERE status IN ('queued','running','paused','blocked')",
+                )
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (status, _cursor, error, updated_at, raw_folder, raw_rule_id, rule_name) =
+                    row.map_err(err)?;
+                let folder = crate::remote::display_name(&raw_folder);
+                let rid = base_rule_id(&raw_rule_id);
+                match status.as_str() {
+                    "queued" => {
+                        diag.runs_queued += 1;
+                        let is_inbox = raw_folder.eq_ignore_ascii_case("INBOX");
+                        let replace = match &top_queued {
+                            None => true,
+                            Some((prev_inbox, prev_at, _, _)) => {
+                                (is_inbox && !*prev_inbox)
+                                    || (is_inbox == *prev_inbox && updated_at > *prev_at)
+                            }
+                        };
+                        if replace {
+                            top_queued = Some((
+                                is_inbox,
+                                updated_at.clone(),
+                                rule_name.clone(),
+                                folder.clone(),
+                            ));
+                        }
+                    }
+                    "running" => {
+                        diag.runs_running += 1;
+                        if diag.active_run_step.is_empty() {
+                            diag.active_run_step = rule_name.clone();
+                            diag.active_run_folder = folder.clone();
+                        }
+                    }
+                    "paused" => diag.runs_paused += 1,
+                    "blocked" => {
+                        diag.runs_blocked += 1;
+                        add_reason(
+                            &mut reason_map,
+                            "rule_run",
+                            &error,
+                            &rule_name,
+                            &folder,
+                            &updated_at,
+                        );
+                    }
+                    _ => {}
+                }
+                if !rid.is_empty() {
+                    let entry = per_rule_map
+                        .entry(rid.clone())
+                        .or_insert_with(|| RuleRunPerRuleCount {
+                            rule_id: rid,
+                            rule_name: rule_name.clone(),
+                            queued: 0,
+                            blocked: 0,
+                        });
+                    if entry.rule_name.is_empty() && !rule_name.is_empty() {
+                        entry.rule_name = rule_name;
+                    }
+                    if status == "blocked" {
+                        entry.blocked += 1;
+                    } else {
+                        entry.queued += 1;
+                    }
+                }
+            }
+        }
+        if diag.active_run_step.is_empty() {
+            if let Some((_, _, step, folder)) = top_queued {
+                diag.active_run_step = step;
+                diag.active_run_folder = folder;
+            }
+        }
+
+        // 2. rule_runs completed in the last 24h (indexed via rule_runs_pending).
+        diag.runs_completed_24h = db
+            .query_row(
+                "SELECT COUNT(*) FROM rule_runs WHERE status='completed' AND updated_at>=?1",
+                [&cutoff_24h_rfc3339],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap_or(0);
+
+        // 3. directory_operations counts & grouped reasons.
+        {
+            let mut st = db
+                .prepare(
+                    "SELECT d.status,
+                            d.error,
+                            d.updated_at,
+                            d.folder,
+                            COALESCE((SELECT json_extract(e.data,'$.ruleName') FROM rule_executions e WHERE e.operation_id=d.id LIMIT 1),'')
+                     FROM directory_operations d",
+                )
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (status, error, ts, raw_folder, rule_name) = row.map_err(err)?;
+                match status.as_str() {
+                    "completed" => {
+                        if ts >= cutoff_24h_ts {
+                            diag.dir_ops_completed_24h += 1;
+                        }
+                    }
+                    "cancelled" => {}
+                    "blocked" | "uncertain" | "cleanup_uncertain" | "cleanup_blocked" => {
+                        diag.dir_ops_blocked += 1;
+                        let updated_at = chrono::DateTime::from_timestamp(ts, 0)
+                            .map(|dt| dt.to_rfc3339())
+                            .unwrap_or_default();
+                        let folder = crate::remote::display_name(&raw_folder);
+                        add_reason(
+                            &mut reason_map,
+                            "directory_operation",
+                            &error,
+                            &rule_name,
+                            &folder,
+                            &updated_at,
+                        );
+                    }
+                    _ => diag.dir_ops_queued += 1,
+                }
+            }
+        }
+
+        // 4. Unqueued blocked rule_executions.
+        {
+            let mut st = db
+                .prepare(
+                    "SELECT error,
+                            updated_at,
+                            COALESCE(json_extract(data,'$.ruleName'),''),
+                            COALESCE(json_extract(data,'$.source'),'')
+                     FROM rule_executions
+                     WHERE operation_id IS NULL AND status='blocked'",
+                )
+                .map_err(err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (error, updated_at, rule_name, raw_folder) = row.map_err(err)?;
+                diag.exec_blocked += 1;
+                let folder = crate::remote::display_name(&raw_folder);
+                add_reason(
+                    &mut reason_map,
+                    "rule_execution",
+                    &error,
+                    &rule_name,
+                    &folder,
+                    &updated_at,
+                );
+            }
+        }
+
+        let mut reasons: Vec<RuleBlockReason> = reason_map.into_values().collect();
+        reasons.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.latest_at.cmp(&a.latest_at))
+        });
+        diag.blocked_reasons = reasons;
+        diag.per_rule_runs = per_rule_map.into_values().collect();
+        Ok(diag)
     }
 }
 
@@ -1124,5 +1493,143 @@ mod tests {
         let history = reopened.rule_history(Some("reopen-local"), Some(20)).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].status, "completed");
+    }
+
+    #[test]
+    fn rule_diagnostics_groups_reasons_reports_true_totals_and_summary_metrics() {
+        let (_temp, store, a, id) = crate::directory_operations::tests::fixture();
+        let r = remote_rule(&a, "serverMove");
+        store.save_rules(&[r.clone()]).unwrap();
+        let db = store.db().unwrap();
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        let old_rfc = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        // Insert 120 queued rule_runs (> LIMIT 100) and 2 blocked rule_runs with same error
+        for i in 0..120 {
+            let data = serde_json::json!({
+                "source": {"folder": "INBOX"},
+                "rules": [{"id": r.id, "name": r.name}]
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO rule_runs(id,mail_id,data,status,cursor,revision,error,updated_at) VALUES(?1,?2,?3,'queued',0,1,'',?4)",
+                params![format!("q-{i}"), format!("m-{i}"), data, now_rfc],
+            )
+            .unwrap();
+        }
+        for i in 0..2 {
+            let data = serde_json::json!({
+                "source": {"folder": "Jevon &fsQ-"},
+                "rules": [{"id": r.id, "name": r.name}]
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO rule_runs(id,mail_id,data,status,cursor,revision,error,updated_at) VALUES(?1,?2,?3,'blocked',0,1,'规则原件内容已变化，未执行后续动作',?4)",
+                params![format!("b-{i}"), format!("mb-{i}"), data, now_rfc],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO rule_runs(id,mail_id,data,status,cursor,revision,error,updated_at) VALUES('c-1','mc-1','{}','completed',1,1,'',?1)",
+            [&now_rfc],
+        )
+        .unwrap();
+        // Local history: 1 recent, 1 old
+        db.execute(
+            "INSERT INTO rule_local_history(id,rule_id,rule_name,mail_id,account_email,sender,subject,action,source,target,status,error,updated_at) VALUES('lh-1',?1,?2,?3,'a@b','','','read','','','completed','',?4)",
+            params![r.id, r.name, id, now_rfc],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rule_local_history(id,rule_id,rule_name,mail_id,account_email,sender,subject,action,source,target,status,error,updated_at) VALUES('lh-2',?1,?2,?3,'a@b','','','read','','','completed','',?4)",
+            params![r.id, r.name, id, old_rfc],
+        )
+        .unwrap();
+        // One unqueued blocked execution
+        let exec_data = serde_json::json!({
+            "id": "ex-1",
+            "ruleId": r.id,
+            "ruleName": r.name,
+            "mailId": id,
+            "accountEmail": a.email,
+            "sender": "",
+            "subject": "Test",
+            "action": "serverMove",
+            "source": "INBOX",
+            "target": "Archive",
+            "status": "blocked",
+            "error": "来源目录包含多个邮件来源，无法确定规则操作对象，请先核对",
+            "operationId": serde_json::Value::Null,
+            "updatedAt": now_rfc
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO rule_executions(id,rule_id,mail_id,fingerprint,rule_data,data,operation_id,status,error,updated_at) VALUES('ex-1',?1,?2,'fp','{}',?3,NULL,'blocked','来源目录包含多个邮件来源，无法确定规则操作对象，请先核对',?4)",
+            params![r.id, id, exec_data, now_rfc],
+        )
+        .unwrap();
+        // One cleanup_blocked directory operation
+        let op_data = serde_json::json!({
+            "kind": "move",
+            "id": "op-1",
+            "accountId": a.id,
+            "accountEmail": a.email,
+            "mailId": id,
+            "subject": "Move",
+            "folder": "INBOX",
+            "remoteId": "1:1",
+            "target": "Archive",
+            "identity": "id",
+            "status": "cleanup_blocked",
+            "error": "目标邮件编号已指向其他本地记录，请重新收取核对",
+            "contentHash": "h",
+            "receipt": serde_json::Value::Null
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO directory_operations(id,account_id,folder,remote_id,target,kind,data,status,error,content_hash,receipt,next_attempt,updated_at) VALUES('op-1',?1,'INBOX','1:1','Archive','move',?2,'cleanup_blocked','目标邮件编号已指向其他本地记录，请重新收取核对','h',NULL,0,?3)",
+            params![a.id, op_data, now_ts],
+        )
+        .unwrap();
+        drop(db);
+
+        let diag = store.rule_diagnostics().unwrap();
+        assert_eq!(diag.runs_queued, 120);
+        assert_eq!(diag.runs_blocked, 2);
+        assert_eq!(diag.runs_completed_24h, 1);
+        assert_eq!(diag.exec_blocked, 1);
+        assert_eq!(diag.dir_ops_blocked, 1);
+        assert_eq!(diag.active_run_step, r.name);
+        assert_eq!(diag.active_run_folder, "收件箱");
+        assert_eq!(diag.blocked_reasons.len(), 3);
+        assert_eq!(diag.blocked_reasons[0].code, "content_changed");
+        assert_eq!(diag.blocked_reasons[0].count, 2);
+        assert!(diag
+            .blocked_reasons
+            .iter()
+            .any(|b| b.code == "duplicate_source" && b.source == "rule_execution"));
+        assert!(diag
+            .blocked_reasons
+            .iter()
+            .any(|b| b.code == "target_conflict" && b.source == "directory_operation"));
+
+        let pr = diag
+            .per_rule_runs
+            .iter()
+            .find(|p| p.rule_id == r.id)
+            .unwrap();
+        assert_eq!(pr.queued, 120);
+        assert_eq!(pr.blocked, 2);
+
+        let summaries = store.rule_history_summary().unwrap();
+        let sum = summaries.iter().find(|s| s.rule_id == r.id).unwrap();
+        assert_eq!(sum.completed, 2);
+        assert_eq!(sum.completed_24h, 1);
+        assert_eq!(sum.attention, 1);
+        assert_eq!(
+            sum.top_error,
+            "来源目录包含多个邮件来源，无法确定规则操作对象，请先核对"
+        );
     }
 }

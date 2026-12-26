@@ -3,6 +3,23 @@
 > 已完成并提交验证的里程碑汇总（按时间倒序）。
 > 未完成项见 [ToDo.md](ToDo.md)；项目目标见 [Goal.md](Goal.md)。
 
+## 2026-12-26 · v0.2.2-fix2（根治多收件人规则误拦、INBOX 优先调度、重复记录自愈与规则健康诊断面板）
+
+- **根治 `规则原件内容已变化，未执行后续动作` 误拦**（`src-tauri/src/archive.rs`、`src-tauri/src/rule_runs.rs`）：
+  - 实库核查 94/94 阻塞项均为多收件人邮件在企业邮 `HEADER.FIELDS`（`\r\n\t`）与 `BODY.PEEK[]`（`\r\n `）间的折叠换行差异所致。
+  - `archive::raw_matches_expected` 在在线纯头邮件（`!saved_locally`）下改为按 `Message-ID` 与规范化邮箱集合（大小写无关、排序去重）校验；启动 `rule_runs::initialize` 时自动将当前配置下 `cursor=0` 的此类误拦项重新入队。
+- **修复规则步骤归因与 `INBOX` 队列饥饿**（`src-tauri/src/store.rs`、`src-tauri/src/rule_runs.rs`）：
+  - `apply_configured_rules_with_groups` 改为传入首个实际待核对/命中的规则偏移，避免命中 `Direct` 却误显示为第 1 条 `SOA`。
+  - `rule_runs::start` 改为优先消费 `INBOX` 及最新邮件；`RuleRunView` 增加解码后的 `sourceFolder`。
+- **并发同步重复记录移动自愈与批量重试**（`src-tauri/src/directory_operations.rs`、`src-tauri/src/lib.rs`）：
+  - `submit_move_cleanup` 与 `complete_copy` 在目标 UID 已关联另一本地记录时校验相同 `Message-ID`，一致则自动合并收尾；新增 `retry_blocked_directory_operations`。
+- **规则健康与阻塞原因诊断面板**（`src-tauri/src/rule_operations.rs`、`src/components/rules-panel.tsx`、`src/components/rule-runs.tsx`、`src/locales/{zh-CN,en}.json`）：
+  - 新增 `rule_diagnostics` 命令（按索引统计真实总数、近 24h 完成数、当前运行步骤与目录、按错误原因归类并附涉及规则/目录），以及每条规则的近 24h 完成数、排队/阻塞计数、最近命中时间、内联顶部错误与“正文+全部文件夹”性能提示。
+  - `RuleRunsPanel` 显示真实待处理/阻塞总数（不再误显 `100` 上限）并支持来源目录与完整错误提示；顶部诊断卡提供一键重试阻塞核对、重试服务器任务与忽略阻塞记录。
+- **恢复 3 项既有测试完整性**（`src-tauri/src/store.rs`、`src-tauri/src/network.rs`）：
+  - 恢复命中/执行规则时对本地已存档原件的完整性校验（不影响纯在线账户性能），并更新 `online_content_identity_can_match_headers_without_matching_the_full_body` 反映 `header_fields_matches` 省略冗余 `BODY.PEEK[HEADER]` 请求。
+- 按全局 ONLYOFFICE 版本规范执行 `./scripts/bump-version.sh fix`：`0.2.2-fix1 → 0.2.2-fix2`。
+
 ## 2026-12-25 · v0.2.2-fix1（全面优化邮件移动与规则执行性能：复用 IMAP 会话、批量入队与本地事务合并）
 
 - **服务器文件夹移动/复制复用 IMAP 会话与批量执行**（`src-tauri/src/directory_operations.rs`、`src-tauri/src/network.rs`）：

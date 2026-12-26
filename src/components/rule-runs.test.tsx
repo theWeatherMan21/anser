@@ -120,3 +120,38 @@ it("reports loading failures even when collapsed", async () => {
   await render();
   expect(host.textContent).toContain("无法读取任务");
 });
+
+it("shows true total pending and blocked counts from diagnostics beyond the 100-row slice", async () => {
+  items = [task("queued"), task("blocked")];
+  const onMutated = vi.fn();
+  await act(async () =>
+    root.render(
+      <RuleRunsPanel
+        diagnostics={{
+          runsQueued: 497,
+          runsRunning: 1,
+          runsPaused: 0,
+          runsBlocked: 86,
+          runsCompleted24h: 42,
+          dirOpsQueued: 0,
+          dirOpsBlocked: 0,
+          dirOpsCompleted24h: 0,
+          execBlocked: 0,
+          activeRunStep: "Direct",
+          activeRunFolder: "Jevon 组",
+          blockedReasons: [],
+          perRuleRuns: [],
+        }}
+        onMutated={onMutated}
+      />,
+    ),
+  );
+  expect(host.textContent).toContain("584 项待处理（显示最近 2 项）");
+  expect(host.textContent).toContain("86 项阻塞");
+  await click("展开或收起规则处理任务");
+  await click("重试全部阻塞");
+  expect(api.call).toHaveBeenCalledWith("rule_run_bulk_action", {
+    action: "retry_blocked",
+  });
+  expect(onMutated).toHaveBeenCalled();
+});

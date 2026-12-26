@@ -2401,7 +2401,7 @@ impl Store {
         configured: &[Rule],
         remote_only: bool,
     ) -> Result<u32> {
-        self.apply_configured_rules_with_groups(m, configured, remote_only, None, None)
+        self.apply_configured_rules_with_groups(m, configured, remote_only, None)
     }
     fn apply_configured_rules_with_groups(
         &self,
@@ -2409,7 +2409,6 @@ impl Store {
         configured: &[Rule],
         remote_only: bool,
         preloaded_groups: Option<&rules::ContactGroupMap>,
-        precomputed_needs_body: Option<bool>,
     ) -> Result<u32> {
         let expanded = rules::expand(configured);
         let configured = expanded.as_slice();
@@ -2420,8 +2419,7 @@ impl Store {
         if Self::rule_blocks_move(&*self.db()?, &m.id)? {
             return Ok(0);
         }
-        let needs_body = precomputed_needs_body.unwrap_or_else(|| rules::uses_body(configured));
-        if m.saved_locally && !remote_only && needs_body {
+        if m.saved_locally && !remote_only {
             archive::read_raw(&self.root, &m.hash)?;
         }
         let non_unread = crate::search::is_non_unread_mail(&*self.db()?, &m.id)?;
@@ -2436,7 +2434,8 @@ impl Store {
         // Determine all required reads/saves before scheduling any earlier MOVE.
         // The continuation owns the full chain and keeps directory tasks held
         // until every ordered step has finished successfully.
-        for rule in configured {
+        let mut first_active_idx: Option<usize> = None;
+        for (idx, rule) in configured.iter().enumerate() {
             if non_unread && rule.action == "unread" {
                 continue;
             }
@@ -2451,6 +2450,11 @@ impl Store {
                 continue;
             }
             let applicable = !remote_only || rules::remote(rule) || rules::saves(rule) || rule.stop;
+            if applicable
+                && matches!(state, rules::MatchState::Match | rules::MatchState::NeedsBody)
+            {
+                first_active_idx.get_or_insert(idx);
+            }
             let concrete_save_folder = if rule.action == "serverMove" {
                 Self::resolve_rule_source_folder_in(&*self.db()?, rule, &m)?
             } else {
@@ -2465,7 +2469,7 @@ impl Store {
                                 self.should_save_folder(&self.account(&m.account_id)?, folder)
                             })?)))
             {
-                self.defer_rules(&m, observed, configured, 0, remote_only)?;
+                self.defer_rules(&m, observed, configured, first_active_idx.unwrap_or(idx), remote_only)?;
                 return Ok(1);
             }
             if state == rules::MatchState::Match && rule.stop {
@@ -2858,7 +2862,6 @@ impl Store {
         }
         let groups = self.contact_group_map_for_rules(&configured)?;
         let expanded = rules::expand(&configured);
-        let needs_body = rules::uses_body(&expanded);
         let candidates = {
             let db = self.db()?;
             Self::scoped_rule_candidates(&db, &configured)?
@@ -2890,7 +2893,6 @@ impl Store {
                     &configured,
                     false,
                     Some(&groups),
-                    Some(needs_body),
                 )?;
             }
         }
@@ -2906,7 +2908,6 @@ impl Store {
         let single = vec![target];
         let groups = self.contact_group_map_for_rules(&single)?;
         let expanded = rules::expand(&single);
-        let needs_body = rules::uses_body(&expanded);
         let candidates = {
             let db = self.db()?;
             Self::scoped_rule_candidates(&db, &single)?
@@ -2936,7 +2937,6 @@ impl Store {
                     &single,
                     false,
                     Some(&groups),
-                    Some(needs_body),
                 )?;
             }
         }
